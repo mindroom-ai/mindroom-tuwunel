@@ -664,8 +664,18 @@ with `M_FORBIDDEN` after consuming all matches when no carried account,
 existing link, or assignment takes precedence. Pending entries expire after
 `ASSOCIATION_PENDING_LIFETIME` (30 minutes), `remove_user_association_pending`
 now removes across all providers when `idp_id` is `None`, and
-`!admin query oauth associate` reports the expiry window. Upstream `v2.1.0` has
-the same bug. Files: `src/service/oauth/sessions/association.rs`,
+`!admin query oauth associate` reports the expiry window.
+
+Pending approvals use `UserInfo::meets` with the provider's trust setting.
+`email` matches ignoring ASCII case only if the provider verifies it or omits
+`email_verified` on a `trusted = true` provider. An unverified attempt leaves
+an email-based approval unconsumed and logs a warning if the address matches.
+The admin command rejects unsupported claim names, explains this verification
+requirement when `email` is used, and recommends `sub` when neither `sub` nor
+`email` is used. Unit tests cover the verification and trust cases; an SSO test
+checks that a verified sign-in can still use the approval after an unverified
+attempt. Upstream `v2.1.0` shares both the stale-approval and unverified-email
+bugs. Files: `src/service/oauth/sessions/association.rs`,
 `src/api/client/session/sso.rs`, `src/admin/query/oauth/associate.rs`,
 `docs/authentication/providers.md`; tests in
 `src/service/oauth/sessions/association.rs` and
