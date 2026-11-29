@@ -1,11 +1,12 @@
 use futures::StreamExt;
 use ruma::OwnedUserId;
 use tuwunel_core::{
-	Err, Result, apply, err,
-	itertools::Itertools,
+	Err, Result,
+	config::REGISTRATION_RULE_CLAIMS,
+	err,
 	utils::{BoolExt, stream::ReadyExt},
 };
-use tuwunel_service::oauth::sessions::association::ASSOCIATION_PENDING_LIFETIME;
+use tuwunel_service::oauth::sessions::association::{ASSOCIATION_PENDING_LIFETIME, Claims};
 
 use crate::admin_command;
 
@@ -39,14 +40,30 @@ pub(super) async fn oauth_associate(
 				.split_once('=')
 				.ok_or_else(|| err!("Missing '=' in --claim {kv}=???"))?;
 
-			if !key.is_empty() && !val.is_empty() {
-				Ok((key, val))
-			} else {
-				Err!("Missing key or value in --claim=key=value argument")
+			if key.is_empty() || val.is_empty() {
+				return Err!("Missing key or value in --claim=key=value argument");
 			}
+
+			if !REGISTRATION_RULE_CLAIMS.contains(&key) {
+				return Err!(
+					"Unsupported claim {key:?}; use one of: {}",
+					REGISTRATION_RULE_CLAIMS.join(", ")
+				);
+			}
+
+			Ok((key.to_owned(), val.to_owned()))
 		})
-		.map_ok(apply!(2, ToOwned::to_owned))
-		.collect::<Result<_>>()?;
+		.collect::<Result<Claims>>()?;
+
+	let guidance = if claim.contains_key("email") {
+		"\nNote: `email` matches only when verified by the provider (only a `trusted = true` \
+		 provider may omit or send null for `email_verified`). Unverified sign-ins do not \
+		 consume the approval."
+	} else if !claim.contains_key("sub") {
+		"\nWarning: Do not rely on user-editable or non-unique claims alone; include `sub`."
+	} else {
+		""
+	};
 
 	let committed = self
 		.services
@@ -99,7 +116,8 @@ pub(super) async fn oauth_associate(
 	let expires_mins = ASSOCIATION_PENDING_LIFETIME.as_secs() / 60;
 	writeln!(
 		self,
-		"{lead} for {user_id} on provider {provider_id} (expires in {expires_mins} minutes)."
+		"{lead} for {user_id} on provider {provider_id} (expires in {expires_mins} \
+		 minutes).{guidance}"
 	)
 	.await
 }

@@ -9,6 +9,8 @@ mod appservice;
 )]
 mod client;
 mod fixture;
+#[path = "admin/reply.rs"]
+mod reply;
 
 use std::{collections::HashMap, net::TcpListener, pin::pin, sync::Mutex, time::Duration};
 
@@ -34,6 +36,7 @@ use tracing::{
 use tracing_subscriber::fmt::{MakeWriter, fmt, format::FmtSpan};
 use tuwunel_core::{
 	Err, Result, err,
+	itertools::Itertools,
 	result::NotFound,
 	ruma::{
 		OwnedUserId, UserId,
@@ -54,6 +57,7 @@ use self::{
 	admin::{accepted, refused},
 	appservice::{Bridge, register_appservice},
 	fixture::boot,
+	reply::replied,
 };
 
 type TokenForm = HashMap<String, String>;
@@ -66,6 +70,7 @@ struct SignIn<'a> {
 	sub: &'a str,
 	username: &'a str,
 	mailbox: &'a str,
+	email_verified: bool,
 }
 
 const IDP: &str = "test-idp";
@@ -94,7 +99,8 @@ static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 /// sign-in skips the usernames an appservice reserves, local policy forbids,
 /// strict syntax rejects or another server owns, and last, admin-approved
 /// pending associations are consumed once even when shadowed by an existing
-/// link or refused as overlapping.
+/// link or refused as overlapping. An unverified email does not consume an
+/// email-based approval.
 #[test]
 fn sso_fallback_account() -> Result {
 	let provider = TcpListener::bind(("127.0.0.1", 0))?;
@@ -161,6 +167,9 @@ fn sso_fallback_account() -> Result {
 				.await?;
 			overlapping_pending_associations(services, base, &client)
 				.boxed_local()
+				.await?;
+			email_pending_association(services, base, &client)
+				.boxed_local()
 				.await
 		};
 
@@ -173,11 +182,10 @@ fn sso_fallback_account() -> Result {
 
 /// Serve the identity provider endpoints until the test is done.
 ///
-/// A callback's code is `sub.username.mailbox`, which the token endpoint returns
-/// as the access token and userinfo splits into `sub`, `preferred_username` and
-/// the mailbox of an address at the mixed-case domain `Example.ORG`, sent with
-/// `email_verified` as the string `"true"`. So each callback names the identity
-/// it signs in as. Serving stops only on failure.
+/// A callback's code is `sub.username.email_verified.mailbox`, which the token
+/// endpoint returns as the access token. Userinfo reports `sub`,
+/// `preferred_username`, `email_verified` (string `"true"` or boolean `false`),
+/// and an `email` of `mailbox@Example.ORG`. Serving stops only on failure.
 async fn serve_provider(listener: TcpListener, issuer: String) -> Result {
 	let app = Router::new()
 		.route("/.well-known/openid-configuration", get(discover))
@@ -213,22 +221,25 @@ async fn token(Form(form): Form<TokenForm>) -> Json<Value> {
 }
 
 async fn userinfo(headers: HeaderMap) -> Json<Value> {
-	let (sub, claims) = headers[AUTHORIZATION]
+	let (sub, username, email_verified, mailbox) = headers[AUTHORIZATION]
 		.to_str()
 		.expect("bearer token")
 		.trim_start_matches("Bearer ")
-		.split_once('.')
-		.expect("subject and claims");
+		.splitn(4, '.')
+		.collect_tuple()
+		.expect("sub.username.email_verified.mailbox");
 
-	let (username, mailbox) = claims
-		.split_once('.')
-		.expect("username and mailbox");
+	let email_verified = match email_verified {
+		| "true" => json!("true"),
+		| "false" => json!(false),
+		| _ => panic!("expected email verification flag"),
+	};
 
 	Json(json!({
 		"sub": sub,
 		"preferred_username": username,
 		"email": format_args!("{mailbox}@Example.ORG"),
-		"email_verified": "true",
+		"email_verified": email_verified,
 	}))
 }
 
@@ -398,6 +409,7 @@ async fn reauthenticate(services: &Services, base: &str, client: &Client) -> Res
 		sub: "erin",
 		username: "erin",
 		mailbox: "erin",
+		email_verified: true,
 	};
 
 	let response = sign_in_to(client, base, erin).await?;
@@ -481,6 +493,7 @@ async fn reserved_usernames(services: &Services, base: &str, client: &Client) ->
 		sub: "henry",
 		username: "reserved_henry",
 		mailbox: "henry",
+		email_verified: true,
 	};
 
 	let response = sign_in_to(client, base, henry).await?;
@@ -562,6 +575,7 @@ async fn skipped_usernames(services: &Services, base: &str, client: &Client) -> 
 		sub: "mia",
 		username: "forbidden_mia",
 		mailbox: "mia",
+		email_verified: true,
 	};
 
 	let response = sign_in_to(client, base, mia).await?;
@@ -688,6 +702,7 @@ async fn pending_association(services: &Services, base: &str, client: &Client) -
 		sub: "zoe-owner",
 		username: "zoe",
 		mailbox: "zoe",
+		email_verified: true,
 	};
 
 	let response = sign_in_to(client, base, zoe_owner).await?;
@@ -806,6 +821,7 @@ async fn overlapping_pending_associations(
 		sub: "overlap-sub",
 		username: "overlap",
 		mailbox: "overlap",
+		email_verified: true,
 	};
 
 	let response = sign_in_to(client, base, overlap).await?;
@@ -841,6 +857,67 @@ async fn overlapping_pending_associations(
 	let account = signed_in(services, &response).await?;
 
 	assert_eq!(account.localpart(), "overlap", "later sign-in proceeds cleanly");
+
+	Ok(())
+}
+
+/// An unverified email neither links the target account nor burns the approval.
+/// A forced association with an unsupported claim leaves the verified link intact.
+async fn email_pending_association(services: &Services, base: &str, client: &Client) -> Result {
+	let yara = register_password_user(services, "yara").await?;
+
+	let cmd = format!("query oauth associate {IDP} {yara} --claim email=yara@Example.ORG");
+	let output = replied(services, &cmd).await?;
+	assert!(output.contains("Note: `email` matches only when verified"), "{output}");
+
+	let impostor = SignIn {
+		idp: IDP,
+		callback: CALLBACK,
+		destination: CLIENT,
+		sub: "yara-impostor",
+		username: "yara-impostor",
+		mailbox: "yara",
+		email_verified: false,
+	};
+	let response = sign_in_to(client, base, impostor).await?;
+	let account = signed_in(services, &response).await?;
+	let pending = services
+		.oauth
+		.sessions
+		.is_user_association_pending(&yara);
+
+	assert_ne!(account, yara, "unverified identity must not link to yara");
+	assert!(pending, "unverified sign-in leaves the approval pending");
+
+	let owner = SignIn {
+		sub: "yara-owner",
+		username: "yara",
+		mailbox: "Yara",
+		email_verified: true,
+		..impostor
+	};
+	let response = sign_in_to(client, base, owner).await?;
+	let account = signed_in(services, &response).await?;
+	let pending = services
+		.oauth
+		.sessions
+		.is_user_association_pending(&yara);
+
+	assert_eq!(account, yara, "verified email links to yara despite case");
+	assert!(!pending, "verified sign-in consumes the approval");
+
+	let cmd = format!("query oauth associate {IDP} {yara} --claim email_verified=true --force");
+	refused(services, &cmd, "Unsupported claim").await?;
+
+	let provider = services.oauth.providers.get(IDP).await?;
+	let identity = unique_id_sub((&provider, owner.sub))?;
+	let session = services
+		.oauth
+		.sessions
+		.get_by_unique_id(&identity)
+		.await?;
+
+	assert_eq!(session.user_id.as_ref(), Some(&yara), "forced refusal keeps the link");
 
 	Ok(())
 }
@@ -898,6 +975,7 @@ async fn sign_in(
 		sub,
 		username,
 		mailbox: username,
+		email_verified: true,
 	};
 
 	sign_in_to(client, base, sign_in).await
@@ -918,6 +996,7 @@ async fn sign_in_to(
 		sub,
 		username,
 		mailbox,
+		email_verified,
 	}: SignIn<'_>,
 ) -> Result<Response> {
 	let url = format!("{base}/_matrix/client/v3/login/sso/redirect/{idp}");
@@ -938,7 +1017,7 @@ async fn sign_in_to(
 		.expect("cookie pair");
 
 	let url = format!("{base}/{callback}/{idp}");
-	let code = format!("{sub}.{username}.{mailbox}");
+	let code = format!("{sub}.{username}.{email_verified}.{mailbox}");
 
 	client
 		.get(url)

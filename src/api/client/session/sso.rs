@@ -847,7 +847,7 @@ async fn select_account(
 	let associated = services
 		.oauth
 		.sessions
-		.take_user_associations_pending(provider.id(), userinfo);
+		.take_user_associations_pending(provider.id(), userinfo, provider.trusted);
 
 	let unverified = userinfo.email_verified == Some(false);
 	match (carried_user_id, old_user_id) {

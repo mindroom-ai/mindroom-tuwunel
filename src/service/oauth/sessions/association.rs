@@ -4,8 +4,7 @@ use std::{
 };
 
 use ruma::{OwnedUserId, UserId};
-use serde_json::{Map, Value};
-use tuwunel_core::{debug, implement, trace};
+use tuwunel_core::{debug, implement, trace, warn};
 
 use super::{Sessions, UserInfo};
 
@@ -60,35 +59,50 @@ impl Pending {
 			.map(|previous| previous.claims)
 	}
 
-	fn take(&mut self, idp_id: &str, userinfo: &UserInfo, now: Instant) -> Vec<OwnedUserId> {
+	fn take(
+		&mut self,
+		idp_id: &str,
+		userinfo: &UserInfo,
+		trusted: bool,
+		now: Instant,
+	) -> Vec<OwnedUserId> {
 		self.prune(now);
 
 		let Some(claimants) = self.0.get_mut(idp_id) else {
 			return Vec::new();
 		};
 
-		let claiming = serde_json::to_value(userinfo)
-			.expect("Failed to transform user_info into serde_json::Value");
+		debug!(idp_id, sub = %userinfo.sub, "taking pending associations");
 
-		let claiming = claiming
-			.as_object()
-			.expect("Failed to interpret user_info as object");
-
-		assert!(
-			!claiming.is_empty(),
-			"Expecting at least one claim from user_info such as `sub`"
-		);
-
-		debug!(?idp_id, ?claiming, "taking pending associations");
+		let as_verified = (userinfo.email.is_some()
+			&& userinfo.verified_email(trusted).is_none())
+		.then(|| UserInfo {
+			email_verified: Some(true),
+			..userinfo.clone()
+		});
 
 		let mut matched = Vec::new();
 		claimants.retain(|user_id, entry| {
 			let claimant = &entry.claims;
 			trace!(?user_id, ?claimant, "checking against pending association");
 
-			if claims_match(claiming, claimant) {
+			if userinfo.meets(claimant, trusted) {
 				matched.push(user_id.clone());
 				return false;
+			}
+
+			if as_verified
+				.as_ref()
+				.is_some_and(|verified| verified.meets(claimant, true))
+			{
+				warn!(
+					idp_id,
+					%user_id,
+					sub = %userinfo.sub,
+					email_verified = ?userinfo.email_verified,
+					trusted,
+					"Left pending association unconsumed: the provider did not verify the email."
+				);
 			}
 
 			true
@@ -121,21 +135,6 @@ impl Pending {
 	}
 }
 
-fn claims_match(claiming: &Map<String, Value>, claimant: &Claims) -> bool {
-	assert!(
-		!claimant.is_empty(),
-		"Must not match empty set of claims; should not exist in association_pending."
-	);
-
-	for (claim, value) in claimant {
-		if claiming.get(claim).and_then(Value::as_str) != Some(value) {
-			return false;
-		}
-	}
-
-	true
-}
-
 #[implement(Sessions)]
 pub fn set_user_association_pending(
 	&self,
@@ -155,11 +154,12 @@ pub fn take_user_associations_pending(
 	&self,
 	idp_id: &str,
 	userinfo: &UserInfo,
+	trusted: bool,
 ) -> Vec<OwnedUserId> {
 	self.association_pending
 		.lock()
 		.expect("locked")
-		.take(idp_id, userinfo, Instant::now())
+		.take(idp_id, userinfo, trusted, Instant::now())
 }
 
 #[implement(Sessions)]
@@ -221,12 +221,70 @@ mod tests {
 		assert_eq!(pending.set("idp", alice, rule, now), None, "initial set replaces nothing");
 		assert!(pending.is_pending(alice, now), "association is pending before take");
 
-		let taken = pending.take("idp", &info, now);
+		let taken = pending.take("idp", &info, false, now);
 
 		assert_eq!(taken, vec![alice.to_owned()], "first take matches and consumes");
-		assert!(pending.take("idp", &info, now).is_empty(), "second take must not match");
+		assert!(pending.take("idp", &info, false, now).is_empty(), "second take must not match");
 		assert!(!pending.is_pending(alice, now), "consumed association is no longer pending");
 		assert!(pending.0.is_empty(), "emptied provider map is removed after take");
+	}
+
+	#[test]
+	fn take_leaves_explicitly_unverified_email_pending() {
+		let mut pending = Pending::default();
+		let now = Instant::now();
+		let alice = user_id!("@alice:example.com");
+		let bob = user_id!("@bob:example.com");
+		let address = "alice@example.com";
+		let info = UserInfo {
+			email: Some(address.to_owned()),
+			email_verified: Some(false),
+			..userinfo("alice-1", "alice")
+		};
+
+		let combined = claims(&[("email", address), ("preferred_username", "alice")]);
+		pending.set("idp", alice, claims(&[("email", address)]), now);
+		pending.set("idp", bob, combined, now);
+
+		for trusted in [false, true] {
+			let taken = pending.take("idp", &info, trusted, now);
+
+			assert!(taken.is_empty(), "explicitly unverified email never matches");
+			assert!(pending.is_pending(alice, now), "email-only approval stays pending");
+			assert!(pending.is_pending(bob, now), "another matching claim does not consume it");
+		}
+	}
+
+	#[test]
+	fn take_accepts_omitted_email_verification_only_when_trusted() {
+		let mut pending = Pending::default();
+		let now = Instant::now();
+		let alice = user_id!("@alice:example.com");
+		let mut info = UserInfo {
+			email: Some("Alice@EXAMPLE.com".to_owned()),
+			..userinfo("alice-1", "alice")
+		};
+		let rule = claims(&[("email", "alice@example.com")]);
+
+		pending.set("idp", alice, rule.clone(), now);
+
+		let taken = pending.take("idp", &info, false, now);
+
+		assert!(taken.is_empty(), "untrusted provider must verify the email");
+		assert!(pending.is_pending(alice, now), "unverified sign-in leaves it pending");
+
+		let taken = pending.take("idp", &info, true, now);
+
+		assert_eq!(taken, vec![alice.to_owned()], "trusted provider vouches for the email");
+		assert!(!pending.is_pending(alice, now), "successful match consumes the approval");
+
+		pending.set("idp", alice, rule, now);
+		info.email_verified = Some(true);
+
+		let taken = pending.take("idp", &info, false, now);
+
+		assert_eq!(taken, vec![alice.to_owned()], "verified email matches despite case");
+		assert!(!pending.is_pending(alice, now), "successful match consumes the approval");
 	}
 
 	#[test]
@@ -240,7 +298,7 @@ mod tests {
 		pending.set("idp", alice, claims(&[("sub", "alice-1")]), now);
 		pending.set("idp", bob, claims(&[("preferred_username", "alice")]), now);
 
-		let taken = pending.take("idp", &info, now);
+		let taken = pending.take("idp", &info, false, now);
 
 		assert_eq!(
 			taken,
@@ -250,7 +308,7 @@ mod tests {
 		assert!(!pending.is_pending(alice, now), "alice association is consumed");
 		assert!(!pending.is_pending(bob, now), "bob association is consumed");
 		assert!(pending.0.is_empty(), "emptied provider map is removed after take");
-		assert!(pending.take("idp", &info, now).is_empty(), "second take returns nothing");
+		assert!(pending.take("idp", &info, false, now).is_empty(), "second take returns nothing");
 	}
 
 	#[test]
@@ -275,13 +333,13 @@ mod tests {
 
 		assert!(pending.is_pending(alice, before_expiry), "pending before expiry");
 
-		let taken = pending.take("idp", &info, before_expiry);
+		let taken = pending.take("idp", &info, false, before_expiry);
 
 		assert_eq!(taken, vec![alice.to_owned()], "association matches just before expiry");
 
 		pending.set("idp", alice, initial.clone(), now);
 
-		let expired = pending.take("idp", &info, at_expiry);
+		let expired = pending.take("idp", &info, false, at_expiry);
 
 		assert!(expired.is_empty(), "take ignores expired entry");
 
@@ -317,7 +375,7 @@ mod tests {
 		pending.remove_user(alice, Some("idp-a"));
 
 		assert!(!pending.0.contains_key("idp-a"), "emptied provider map is removed");
-		let removed = pending.take("idp-a", &alice_info, now);
+		let removed = pending.take("idp-a", &alice_info, false, now);
 
 		assert!(removed.is_empty(), "removed from idp-a");
 		assert!(pending.is_pending(alice, now), "other provider entry stays intact");
@@ -328,6 +386,10 @@ mod tests {
 		assert!(!pending.is_pending(alice, now), "None removes user across all providers");
 		assert!(!pending.0.contains_key("idp-a"), "emptied provider map is removed for None");
 		assert!(pending.is_pending(bob, now), "other users on shared provider stay pending");
-		assert_eq!(pending.take("idp-b", &bob_info, now), vec![bob.to_owned()], "bob remains");
+		assert_eq!(
+			pending.take("idp-b", &bob_info, false, now),
+			vec![bob.to_owned()],
+			"bob remains"
+		);
 	}
 }

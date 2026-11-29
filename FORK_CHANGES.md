@@ -664,11 +664,18 @@ with `M_FORBIDDEN` after consuming all matches when no carried account,
 existing link, or assignment takes precedence. Pending entries expire after
 `ASSOCIATION_PENDING_LIFETIME` (30 minutes), `remove_user_association_pending`
 now removes across all providers when `idp_id` is `None`, and
-`!admin query oauth associate` reports the expiry window. Upstream `v2.1.0` has
-the same bug. Files: `src/service/oauth/sessions/association.rs`,
-`src/api/client/session/sso.rs`, `src/admin/query/oauth/associate.rs`,
-`docs/authentication/providers.md`; tests in
-`src/service/oauth/sessions/association.rs` and
+`!admin query oauth associate` reports the expiry window.
+
+Pending approvals use `UserInfo::meets` with the provider's trust setting:
+`email` and `hd` ignore ASCII case, and `email` must pass `verified_email`.
+An unverified email leaves the approval pending; the server warns only when
+verification is the sole reason an approval didn't match. The admin command
+accepts only `REGISTRATION_RULE_CLAIMS`, explains verification for `email` claims,
+and recommends `sub` when neither `sub` nor `email` is used. Upstream `v2.1.0`
+shares the stale-approval and unverified-email bugs. Files:
+`src/service/oauth/sessions/association.rs`, `src/api/client/session/sso.rs`,
+`src/admin/query/oauth/associate.rs`, `docs/authentication/providers.md`;
+tests in `src/service/oauth/sessions/association.rs` and
 `src/main/tests/sso_fallback_account.rs`.
 
 ### SSO sign-in can be assigned an account created ahead of it
