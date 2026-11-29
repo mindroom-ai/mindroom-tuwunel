@@ -9,6 +9,8 @@ mod appservice;
 )]
 mod client;
 mod fixture;
+#[path = "admin/reply.rs"]
+mod reply;
 
 use std::{collections::HashMap, net::TcpListener, pin::pin, sync::Mutex, time::Duration};
 
@@ -34,6 +36,7 @@ use tracing::{
 use tracing_subscriber::fmt::{MakeWriter, fmt, format::FmtSpan};
 use tuwunel_core::{
 	Err, Result, err,
+	itertools::Itertools,
 	result::NotFound,
 	ruma::{
 		OwnedUserId, UserId,
@@ -54,6 +57,7 @@ use self::{
 	admin::{accepted, refused},
 	appservice::{Bridge, register_appservice},
 	fixture::boot,
+	reply::replied,
 };
 
 type TokenForm = HashMap<String, String>;
@@ -179,9 +183,9 @@ fn sso_fallback_account() -> Result {
 /// Serve the identity provider endpoints until the test is done.
 ///
 /// A callback's code is `sub.username.email_verified.mailbox`, which the token
-/// endpoint returns as the access token. Userinfo splits out the identity, the
-/// mailbox of an address at `Example.ORG`, and the verification flag, reported
-/// as the string `"true"` or boolean `false`. Serving stops only on failure.
+/// endpoint returns as the access token. Userinfo reports `sub`,
+/// `preferred_username`, `email_verified` (string `"true"` or boolean `false`),
+/// and an `email` of `mailbox@Example.ORG`. Serving stops only on failure.
 async fn serve_provider(listener: TcpListener, issuer: String) -> Result {
 	let app = Router::new()
 		.route("/.well-known/openid-configuration", get(discover))
@@ -217,20 +221,13 @@ async fn token(Form(form): Form<TokenForm>) -> Json<Value> {
 }
 
 async fn userinfo(headers: HeaderMap) -> Json<Value> {
-	let (sub, claims) = headers[AUTHORIZATION]
+	let (sub, username, email_verified, mailbox) = headers[AUTHORIZATION]
 		.to_str()
 		.expect("bearer token")
 		.trim_start_matches("Bearer ")
-		.split_once('.')
-		.expect("subject and claims");
-
-	let (username, email) = claims
-		.split_once('.')
-		.expect("username and email claims");
-
-	let (email_verified, mailbox) = email
-		.split_once('.')
-		.expect("verification flag and mailbox");
+		.splitn(4, '.')
+		.collect_tuple()
+		.expect("sub.username.email_verified.mailbox");
 
 	let email_verified = match email_verified {
 		| "true" => json!("true"),
@@ -865,11 +862,13 @@ async fn overlapping_pending_associations(
 }
 
 /// An unverified email neither links the target account nor burns the approval.
+/// A forced association with an unsupported claim leaves the verified link intact.
 async fn email_pending_association(services: &Services, base: &str, client: &Client) -> Result {
 	let yara = register_password_user(services, "yara").await?;
 
 	let cmd = format!("query oauth associate {IDP} {yara} --claim email=yara@Example.ORG");
-	accepted(services, &cmd).await?;
+	let output = replied(services, &cmd).await?;
+	assert!(output.contains("Note: `email` matches only when verified"), "{output}");
 
 	let impostor = SignIn {
 		idp: IDP,
@@ -907,8 +906,20 @@ async fn email_pending_association(services: &Services, base: &str, client: &Cli
 	assert_eq!(account, yara, "verified email links to yara despite case");
 	assert!(!pending, "verified sign-in consumes the approval");
 
-	let cmd = format!("query oauth associate {IDP} {yara} --claim email_verified=true");
-	refused(services, &cmd, "Unsupported claim").await
+	let cmd = format!("query oauth associate {IDP} {yara} --claim email_verified=true --force");
+	refused(services, &cmd, "Unsupported claim").await?;
+
+	let provider = services.oauth.providers.get(IDP).await?;
+	let identity = unique_id_sub((&provider, owner.sub))?;
+	let session = services
+		.oauth
+		.sessions
+		.get_by_unique_id(&identity)
+		.await?;
+
+	assert_eq!(session.user_id.as_ref(), Some(&yara), "forced refusal keeps the link");
+
+	Ok(())
 }
 
 async fn register_password_user(services: &Services, localpart: &str) -> Result<OwnedUserId> {

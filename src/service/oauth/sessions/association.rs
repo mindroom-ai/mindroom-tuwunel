@@ -74,26 +74,26 @@ impl Pending {
 
 		debug!(idp_id, sub = %userinfo.sub, "taking pending associations");
 
+		let as_verified = (userinfo.email.is_some()
+			&& userinfo.verified_email(trusted).is_none())
+		.then(|| UserInfo {
+			email_verified: Some(true),
+			..userinfo.clone()
+		});
+
 		let mut matched = Vec::new();
 		claimants.retain(|user_id, entry| {
 			let claimant = &entry.claims;
 			trace!(?user_id, ?claimant, "checking against pending association");
-
-			assert!(
-				!claimant.is_empty(),
-				"Must not match empty set of claims; should not exist in association_pending."
-			);
 
 			if userinfo.meets(claimant, trusted) {
 				matched.push(user_id.clone());
 				return false;
 			}
 
-			if userinfo.verified_email(trusted).is_none()
-				&& claimant
-					.get("email")
-					.zip(userinfo.email.as_deref())
-					.is_some_and(|(want, have)| have.eq_ignore_ascii_case(want))
+			if as_verified
+				.as_ref()
+				.is_some_and(|verified| verified.meets(claimant, true))
 			{
 				warn!(
 					idp_id,
@@ -101,8 +101,7 @@ impl Pending {
 					sub = %userinfo.sub,
 					email_verified = ?userinfo.email_verified,
 					trusted,
-					"Skipped pending association and left it pending because the provider did not \
-					 verify the email."
+					"Left pending association unconsumed: the provider did not verify the email."
 				);
 			}
 
@@ -236,15 +235,16 @@ mod tests {
 		let now = Instant::now();
 		let alice = user_id!("@alice:example.com");
 		let bob = user_id!("@bob:example.com");
-		let email = ("email", "alice@example.com");
+		let address = "alice@example.com";
 		let info = UserInfo {
-			email: Some(email.1.to_owned()),
+			email: Some(address.to_owned()),
 			email_verified: Some(false),
 			..userinfo("alice-1", "alice")
 		};
 
-		pending.set("idp", alice, claims(&[email]), now);
-		pending.set("idp", bob, claims(&[email, ("preferred_username", "alice")]), now);
+		let combined = claims(&[("email", address), ("preferred_username", "alice")]);
+		pending.set("idp", alice, claims(&[("email", address)]), now);
+		pending.set("idp", bob, combined, now);
 
 		for trusted in [false, true] {
 			let taken = pending.take("idp", &info, trusted, now);
@@ -260,12 +260,13 @@ mod tests {
 		let mut pending = Pending::default();
 		let now = Instant::now();
 		let alice = user_id!("@alice:example.com");
-		let info = UserInfo {
-			email: Some("alice@example.com".to_owned()),
+		let mut info = UserInfo {
+			email: Some("Alice@EXAMPLE.com".to_owned()),
 			..userinfo("alice-1", "alice")
 		};
+		let rule = claims(&[("email", "alice@example.com")]);
 
-		pending.set("idp", alice, claims(&[("email", "alice@example.com")]), now);
+		pending.set("idp", alice, rule.clone(), now);
 
 		let taken = pending.take("idp", &info, false, now);
 
@@ -276,20 +277,9 @@ mod tests {
 
 		assert_eq!(taken, vec![alice.to_owned()], "trusted provider vouches for the email");
 		assert!(!pending.is_pending(alice, now), "successful match consumes the approval");
-	}
 
-	#[test]
-	fn take_matches_verified_email_ignoring_ascii_case() {
-		let mut pending = Pending::default();
-		let now = Instant::now();
-		let alice = user_id!("@alice:example.com");
-		let info = UserInfo {
-			email: Some("Alice@EXAMPLE.com".to_owned()),
-			email_verified: Some(true),
-			..userinfo("alice-1", "alice")
-		};
-
-		pending.set("idp", alice, claims(&[("email", "alice@example.com")]), now);
+		pending.set("idp", alice, rule, now);
+		info.email_verified = Some(true);
 
 		let taken = pending.take("idp", &info, false, now);
 

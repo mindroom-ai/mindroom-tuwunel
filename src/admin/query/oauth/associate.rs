@@ -1,10 +1,9 @@
 use futures::StreamExt;
 use ruma::OwnedUserId;
 use tuwunel_core::{
-	Err, Result, apply,
+	Err, Result,
 	config::REGISTRATION_RULE_CLAIMS,
 	err,
-	itertools::Itertools,
 	utils::{BoolExt, stream::ReadyExt},
 };
 use tuwunel_service::oauth::sessions::association::{ASSOCIATION_PENDING_LIFETIME, Claims};
@@ -52,16 +51,16 @@ pub(super) async fn oauth_associate(
 				);
 			}
 
-			Ok((key, val))
+			Ok((key.to_owned(), val.to_owned()))
 		})
-		.map_ok(apply!(2, ToOwned::to_owned))
 		.collect::<Result<Claims>>()?;
 
 	let guidance = if claim.contains_key("email") {
-		"\nNote: `email` matches only if the provider verifies it, or if a `trusted = true` \
-		 provider omits `email_verified`. Unverified sign-ins do not consume the approval."
+		"\nNote: `email` matches only when verified by the provider (only a `trusted = true` \
+		 provider may omit or send null for `email_verified`). Unverified sign-ins do not \
+		 consume the approval."
 	} else if !claim.contains_key("sub") {
-		"\nWarning: Do not rely on user-editable or non-unique claims alone. Use `sub` instead."
+		"\nWarning: Do not rely on user-editable or non-unique claims alone; include `sub`."
 	} else {
 		""
 	};

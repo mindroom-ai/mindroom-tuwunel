@@ -327,15 +327,13 @@ consumed.
 ```
 
 Claim names and matching follow [registration rules](#letting-only-some-people-register).
-Prefer `sub`, which an OIDC provider guarantees is stable and unique per user.
+Prefer `sub`, the user's stable, unique identifier within that provider.
 Do not rely on user-editable or non-unique claims such as `name`, `nickname`,
 `preferred_username`, or `login` on their own.
 
-An `email` claim matches ignoring ASCII case, and only when the provider reports
-`email_verified: true` or omits `email_verified` and is configured with
-`trusted = true`. An explicit `email_verified: false` never matches, even on a
-trusted provider. Presenting an unverified address leaves the email-based
-approval pending for a verified sign-in.
+`email` matches ignoring ASCII case and only when verified; only a
+`trusted = true` provider may omit or send `null` for `email_verified`.
+An unverified sign-in leaves the email-based approval pending.
 
 **Pending approvals are single-use and held in memory, not the database.**
 Each approval expires after 30 minutes (or on server restart, whichever comes
