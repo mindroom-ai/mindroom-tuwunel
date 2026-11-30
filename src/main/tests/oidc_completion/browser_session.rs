@@ -17,7 +17,7 @@ use tuwunel_core::{
 use tuwunel_database::Interfix;
 use tuwunel_service::{
 	Services,
-	users::{DeactivationReason, Register},
+	users::{DeactivationReason, LoginTokenPurpose, Register},
 };
 
 use super::{PASSWORD, USERNAME, location, parameter, post_form, register_client};
@@ -289,7 +289,7 @@ async fn wrong_code_keeps_session(
 
 	services
 		.users
-		.find_from_login_token(&parameter(&callback, "loginToken"))
+		.find_from_login_token(&parameter(&callback, "loginToken"), LoginTokenPurpose::OidcDevice)
 		.await
 		.expect_err("a failed verify burns the login token");
 
@@ -358,7 +358,10 @@ async fn switch_account(
 	assert!(response.text().await?.contains("Device approved"));
 
 	let resolved = "browser-session-resolved-switch";
-	let _expires_in = services.users.create_login_token(other, resolved);
+	let _expires_in =
+		services
+			.users
+			.create_login_token(other, resolved, LoginTokenPurpose::OidcDevice);
 	let response = decide(harness, &grant.user_code, resolved, "switch").await?;
 
 	assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -396,13 +399,18 @@ async fn switch_releases_only_its_binding(
 	consent(harness, &redirect(harness, &response)?).await?;
 
 	let provider = "browser-session-provider-switch";
+	let _expires_in = services.users.create_login_token_with_provider(
+		user,
+		provider,
+		Some("first-idp"),
+		LoginTokenPurpose::OidcDevice,
+	);
+
+	let foreign = "browser-session-foreign-switch";
 	let _expires_in =
 		services
 			.users
-			.create_login_token_with_provider(user, provider, Some("first-idp"));
-
-	let foreign = "browser-session-foreign-switch";
-	let _expires_in = services.users.create_login_token(other, foreign);
+			.create_login_token(other, foreign, LoginTokenPurpose::OidcDevice);
 
 	for token in [provider, foreign] {
 		let response = decide(harness, &grant.user_code, token, "switch").await?;
@@ -411,7 +419,10 @@ async fn switch_releases_only_its_binding(
 	}
 
 	let foreign = "browser-session-foreign-consent";
-	let _expires_in = services.users.create_login_token(other, foreign);
+	let _expires_in =
+		services
+			.users
+			.create_login_token(other, foreign, LoginTokenPurpose::OidcDevice);
 	let callback = callback_url(harness, &grant.user_code, foreign)?;
 	let response = client.get(callback.as_str()).send().await?;
 
@@ -448,9 +459,10 @@ async fn settings_turn_sessions_off(
 	assert_ignored(harness, &code, cookie).await?;
 
 	let login_token = "browser-session-no-native";
-	let _expires_in = services
-		.users
-		.create_login_token(user, login_token);
+	let _expires_in =
+		services
+			.users
+			.create_login_token(user, login_token, LoginTokenPurpose::OidcDevice);
 
 	let callback = callback_url(harness, &code, login_token)?;
 

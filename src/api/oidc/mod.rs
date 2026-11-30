@@ -28,7 +28,10 @@ use tuwunel_core::{
 	Result, err, mod_ctor, mod_dtor,
 	utils::{html::escape as html_escape, random_string},
 };
-use tuwunel_service::{Services, users::LoginToken};
+use tuwunel_service::{
+	Services,
+	users::{LoginToken, LoginTokenPurpose},
+};
 use url::Url;
 
 pub(crate) use self::{
@@ -74,19 +77,25 @@ async fn require_account_usable(services: &Services, user_id: &UserId) -> Result
 /// Mints the single-use login token our own pages hand to their callbacks.
 ///
 /// It carries no provider, as for a user authenticated by password.
-fn mint_login_token(services: &Services, user_id: &UserId) -> String {
+fn mint_login_token(services: &Services, user_id: &UserId, purpose: LoginTokenPurpose) -> String {
 	let token = random_string(LOGIN_TOKEN_LENGTH);
-	let _expires_in = services.users.create_login_token(user_id, &token);
+	let _expires_in = services
+		.users
+		.create_login_token(user_id, &token, purpose);
 
 	token
 }
 
-async fn consume_login_token(services: &Services, token: Option<&str>) -> Result<OwnedUserId> {
+async fn consume_login_token(
+	services: &Services,
+	token: Option<&str>,
+	purpose: LoginTokenPurpose,
+) -> Result<OwnedUserId> {
 	let token = token.ok_or_else(|| err!(Request(Forbidden("Missing login token"))))?;
 
 	services
 		.users
-		.find_from_login_token(token)
+		.find_from_login_token(token, purpose)
 		.await
 		.map_err(|_| err!(Request(Forbidden("Invalid or expired login token"))))
 }
@@ -94,24 +103,29 @@ async fn consume_login_token(services: &Services, token: Option<&str>) -> Result
 async fn consume_login_token_with_provider(
 	services: &Services,
 	token: Option<&str>,
+	purpose: LoginTokenPurpose,
 ) -> Result<LoginToken> {
 	let token = token.ok_or_else(|| err!(Request(Forbidden("Missing login token"))))?;
 
 	services
 		.users
-		.find_login_token_with_provider(token)
+		.find_login_token_with_provider(token, purpose)
 		.await
 		.map_err(|_| err!(Request(Forbidden("Invalid or expired login token"))))
 }
 
 /// Verify a login token without consuming it; it is consumed later when the
 /// confirmation form is submitted.
-async fn peek_login_token(services: &Services, token: Option<&str>) -> Result<OwnedUserId> {
+async fn peek_login_token(
+	services: &Services,
+	token: Option<&str>,
+	purpose: LoginTokenPurpose,
+) -> Result<OwnedUserId> {
 	let token = token.ok_or_else(|| err!(Request(Forbidden("Missing login token"))))?;
 
 	services
 		.users
-		.peek_login_token(token)
+		.peek_login_token(token, purpose)
 		.await
 		.map_err(|_| err!(Request(Forbidden("Invalid or expired login token"))))
 }
@@ -119,12 +133,13 @@ async fn peek_login_token(services: &Services, token: Option<&str>) -> Result<Ow
 async fn peek_login_token_with_provider(
 	services: &Services,
 	token: Option<&str>,
+	purpose: LoginTokenPurpose,
 ) -> Result<LoginToken> {
 	let token = token.ok_or_else(|| err!(Request(Forbidden("Missing login token"))))?;
 
 	services
 		.users
-		.peek_login_token_with_provider(token)
+		.peek_login_token_with_provider(token, purpose)
 		.await
 		.map_err(|_| err!(Request(Forbidden("Invalid or expired login token"))))
 }

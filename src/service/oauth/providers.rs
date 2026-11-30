@@ -79,6 +79,21 @@ pub fn find_config(&self, id: &str) -> Result<&Provider> {
 		.ok_or_else(|| err!(Request(NotFound("Unrecognized Identity Provider"))))
 }
 
+/// Providers the browser SSO flow visits after the configured starting provider.
+#[implement(Providers)]
+pub fn sso_chain_after<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
+	let config = &self.services.config;
+	let single_sso = config.authentication.login.single_sso;
+
+	config
+		.identity_provider
+		.values()
+		.filter(move |provider| provider.default || single_sso)
+		.map(Provider::id)
+		.skip_while(move |&provider| provider != id)
+		.skip(1)
+}
+
 /// Get the ID of the provider considered "default" as selected by the admin or
 /// by fallback.
 #[implement(Providers)]

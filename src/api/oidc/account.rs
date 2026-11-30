@@ -34,7 +34,7 @@ use tuwunel_core::{
 		stream::{IterStream, WidebandExt},
 	},
 };
-use tuwunel_service::Services;
+use tuwunel_service::{Services, users::LoginTokenPurpose};
 use url::Url;
 
 use self::{
@@ -267,8 +267,9 @@ async fn handle_account_callback(
 	// consumes only once its selection resolves, so a refused one keeps the token.
 	let user_id = match method {
 		| Method::POST if action != "org.matrix.session_end" =>
-			consume_login_token(services, login_token).await?,
-		| Method::GET | Method::POST => peek_login_token(services, login_token).await?,
+			consume_login_token(services, login_token, LoginTokenPurpose::OidcAccount).await?,
+		| Method::GET | Method::POST =>
+			peek_login_token(services, login_token, LoginTokenPurpose::OidcAccount).await?,
 		| _ =>
 			return Err!(HttpJson(METHOD_NOT_ALLOWED, {
 				"errcode": "M_UNRECOGNIZED",

@@ -139,6 +139,21 @@ highest available core ID (`986f447cd`), a Playwright Dockerfile tweak
 adaptations; the CI formatter pin stays `nightly-2026-11-20`.
 See the [v2.1.0 rebase record](docs/rebase-v2.1.0-2026-11-25.md).
 
+## SSO redirect scopes and single-use login tokens
+
+Same-origin Matrix SSO only skips confirmation for the exact built-in OIDC
+callbacks, unless an operator explicitly allows other redirects.
+`authentication.oidc.registration_allowed_redirect_hosts` accepts exact URL
+paths and terminal `/*` prefixes as well as existing host and private-use
+scheme rules. Path-scoped rules apply to dynamic OIDC registration and approval
+waivers too. Startup and reload warn about malformed entries and rules trusting
+all paths on `well_known.client`.
+
+Login tokens are redeemable only by their issuing flow. OIDC authorization also
+checks the selected authentication branch before showing approval or retiring
+its request. Unspent login tokens and ongoing SSO redirects from the old format
+require restarting sign-in after upgrading; established sessions are unaffected.
+
 ## How To Inspect
 - Fork commits: `git log --reverse --oneline <upstream-base>..HEAD`
 - Files changed in the fork: `git diff --stat <upstream-base>..HEAD`

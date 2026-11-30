@@ -68,6 +68,35 @@ pub struct Moderation {
 	pub by: OwnedUserId,
 }
 
+/// The flow allowed to redeem a single-use login token.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum LoginTokenPurpose {
+	ClientLogin = 1,
+	OidcAuthorize = 2,
+	OidcAccount = 3,
+	OidcDevice = 4,
+}
+
+impl LoginTokenPurpose {
+	#[expect(
+		clippy::as_conversions,
+		reason = "LoginTokenPurpose has a fixed u8 representation"
+	)]
+	const fn as_u8(self) -> u8 { self as u8 }
+
+	#[must_use]
+	pub const fn from_u8(tag: u8) -> Option<Self> {
+		match tag {
+			| 1 => Some(Self::ClientLogin),
+			| 2 => Some(Self::OidcAuthorize),
+			| 3 => Some(Self::OidcAccount),
+			| 4 => Some(Self::OidcDevice),
+			| _ => None,
+		}
+	}
+}
+
 /// An authenticated login-token owner and the provider that authenticated it.
 ///
 /// Native and password authentication carry no provider. SSO tokens preserve
@@ -770,11 +799,15 @@ impl Service {
 			.map_err(|e| err!(Database("User ID in openid_userid is invalid. {e}")))
 	}
 
-	/// Creates a short-lived login token, which can be used to log in using the
-	/// `m.login.token` mechanism.
+	/// Creates a short-lived login token for the specified flow.
 	#[must_use]
-	pub fn create_login_token(&self, user_id: &UserId, token: &str) -> u64 {
-		self.create_login_token_with_provider(user_id, token, None)
+	pub fn create_login_token(
+		&self,
+		user_id: &UserId,
+		token: &str,
+		purpose: LoginTokenPurpose,
+	) -> u64 {
+		self.create_login_token_with_provider(user_id, token, None, purpose)
 	}
 
 	/// Creates a short-lived login token carrying authenticated SSO provenance.
@@ -787,6 +820,7 @@ impl Service {
 		user_id: &UserId,
 		token: &str,
 		idp_id: Option<&str>,
+		purpose: LoginTokenPurpose,
 	) -> u64 {
 		use std::num::Saturating as Sat;
 
@@ -800,8 +834,8 @@ impl Service {
 
 		let expires_at = Sat(utils::millis_since_unix_epoch()) + Sat(expires_in);
 
-		// A trailing Option is additive under the workspace KV codec evolution rule.
-		let value = (expires_at.0, user_id, idp_id);
+		// Optional trailing fields decode older rows; missing purposes cannot redeem them.
+		let value = (expires_at.0, user_id, idp_id, purpose.as_u8());
 		self.db
 			.logintoken_expiresatuserid
 			.raw_put(token, value);
@@ -812,8 +846,12 @@ impl Service {
 	/// Verify a login token is valid and return its owner without consuming it.
 	/// Unlike `find_from_login_token`, the token remains in the database
 	/// after this call and can still be consumed later.
-	pub async fn peek_login_token(&self, token: &str) -> Result<OwnedUserId> {
-		self.peek_login_token_with_provider(token)
+	pub async fn peek_login_token(
+		&self,
+		token: &str,
+		purpose: LoginTokenPurpose,
+	) -> Result<OwnedUserId> {
+		self.peek_login_token_with_provider(token, purpose)
 			.map_ok(|login| login.user_id)
 			.await
 	}
@@ -821,32 +859,22 @@ impl Service {
 	/// Verify a login token and its provider without consuming it.
 	///
 	/// The token remains available for the later consent submission.
-	pub async fn peek_login_token_with_provider(&self, token: &str) -> Result<LoginToken> {
-		let Ok(value) = self
-			.db
-			.logintoken_expiresatuserid
-			.get(token)
-			.await
-		else {
-			return Err!(Request(Forbidden("Login token is unrecognised")));
-		};
-
-		let (expires_at, user_id, idp_id): (u64, OwnedUserId, Option<LoginProviderId>) =
-			value.deserialized()?;
-
-		if expires_at < utils::millis_since_unix_epoch() {
-			trace!(?user_id, ?token, "Removing expired login token");
-			self.db.logintoken_expiresatuserid.remove(token);
-			return Err!(Request(Forbidden("Login token is expired")));
-		}
-
-		Ok(LoginToken { user_id, idp_id })
+	pub async fn peek_login_token_with_provider(
+		&self,
+		token: &str,
+		purpose: LoginTokenPurpose,
+	) -> Result<LoginToken> {
+		self.check_login_token(token, purpose).await
 	}
 
 	/// Find out which user a login token belongs to.
 	/// Removes the token to prevent double-use attacks.
-	pub async fn find_from_login_token(&self, token: &str) -> Result<OwnedUserId> {
-		self.find_login_token_with_provider(token)
+	pub async fn find_from_login_token(
+		&self,
+		token: &str,
+		purpose: LoginTokenPurpose,
+	) -> Result<OwnedUserId> {
+		self.find_login_token_with_provider(token, purpose)
 			.map_ok(|login| login.user_id)
 			.await
 	}
@@ -854,10 +882,25 @@ impl Service {
 	/// Consume a login token and return its owner and authenticated provider.
 	///
 	/// The token is removed before its authenticated identity is returned.
-	pub async fn find_login_token_with_provider(&self, token: &str) -> Result<LoginToken> {
+	pub async fn find_login_token_with_provider(
+		&self,
+		token: &str,
+		purpose: LoginTokenPurpose,
+	) -> Result<LoginToken> {
 		let token_id: LoginTokenId = token.into();
 		let _lock = self.login_token_mutex.lock(&token_id).await;
+		let login = self.check_login_token(token, purpose).await?;
 
+		self.db.logintoken_expiresatuserid.remove(token);
+
+		Ok(login)
+	}
+
+	async fn check_login_token(
+		&self,
+		token: &str,
+		purpose: LoginTokenPurpose,
+	) -> Result<LoginToken> {
 		let Ok(value) = self
 			.db
 			.logintoken_expiresatuserid
@@ -867,18 +910,25 @@ impl Service {
 			return Err!(Request(Forbidden("Login token is unrecognised")));
 		};
 
-		let (expires_at, user_id, idp_id): (u64, OwnedUserId, Option<LoginProviderId>) =
-			value.deserialized()?;
+		let (expires_at, user_id, idp_id, stored_purpose): (
+			u64,
+			OwnedUserId,
+			Option<LoginProviderId>,
+			Option<u8>,
+		) = value.deserialized()?;
+		let matches = stored_purpose.and_then(LoginTokenPurpose::from_u8) == Some(purpose);
+		let expired = expires_at < utils::millis_since_unix_epoch();
 
-		if expires_at < utils::millis_since_unix_epoch() {
-			trace!(?user_id, ?token, "Removing expired login token");
-
+		if expired {
+			trace!(?user_id, "Removing expired login token");
 			self.db.logintoken_expiresatuserid.remove(token);
-
+		}
+		if !matches {
+			return Err!(Request(Forbidden("Login token is unrecognised")));
+		}
+		if expired {
 			return Err!(Request(Forbidden("Login token is expired")));
 		}
-
-		self.db.logintoken_expiresatuserid.remove(token);
 
 		Ok(LoginToken { user_id, idp_id })
 	}

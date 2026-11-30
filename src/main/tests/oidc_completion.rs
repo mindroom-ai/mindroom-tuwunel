@@ -28,7 +28,11 @@ use serde_urlencoded::from_str;
 use tokio::task::{JoinSet, consume_budget, coop::has_budget_remaining};
 use tuwunel::{Args, Runtime, Server, async_run, async_start, async_stop};
 use tuwunel_core::{Config, Result, ruma::UserId};
-use tuwunel_service::{Services, oauth::server::AuthRequest, users::Register};
+use tuwunel_service::{
+	Services,
+	oauth::server::AuthRequest,
+	users::{LoginTokenPurpose, Register},
+};
 
 use self::{
 	browser_session::browser_session, client::wait_until_ready,
@@ -69,7 +73,7 @@ fn native_completion_ends_form_navigation() -> Result {
 		.with_option("rate_limiting.login.failed.per_second=0.000001")
 		.with_option(
 			"authentication.oidc.registration_allowed_redirect_hosts=[\"trusted.example\",\"127.\
-			 0.0.1\",\"io.allowed.app:\"]",
+			 0.0.1\",\"io.allowed.app:\",\"https://example.test/login/*\"]",
 		);
 
 	let args = [("first", "First SSO"), ("second", "Second SSO")]
@@ -144,7 +148,9 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	check_registration_claim(services, &client, base).await?;
 	concurrent_completion_only_once(services, &client, base).await?;
 	concurrent_authorization_code_exchange_is_single_use(services, &client, base, &user).await?;
-	stale_refusal_burns_token(services, &client, base).await?;
+	stale_refusal_preserves_token(services, &client, base).await?;
+	check_completion_binding(services, &client, base, &user).await?;
+	check_cross_purpose_refusal(services, &client, base, &user).await?;
 	account_state(services, &client, base, &user).await?;
 	session_selection(services, &client, base, &user).await?;
 	browser_session(services, base, &user).await?;
@@ -158,6 +164,8 @@ async fn exercise(services: &Services, base: &str) -> Result {
 		("trusted.example:/callback", true, false, false),
 		("io.allowed.app:/callback", true, true, false),
 		("https://io.allowed.app/callback", false, false, true),
+		("https://example.test/login/example", false, true, true),
+		("https://example.test/pages/user/", false, false, true),
 	] {
 		for mode in ["query", "fragment"] {
 			let case = Case { redirect, native, waived, automatic };
@@ -195,7 +203,10 @@ async fn exercise(services: &Services, base: &str) -> Result {
 
 		services
 			.users
-			.find_from_login_token(&parameter(&completion, "loginToken"))
+			.find_from_login_token(
+				&parameter(&completion, "loginToken"),
+				LoginTokenPurpose::OidcAuthorize,
+			)
 			.await
 			.expect_err("refused login token was consumed");
 	}
@@ -239,7 +250,10 @@ async fn exercise(services: &Services, base: &str) -> Result {
 		assert_eq!(
 			services
 				.users
-				.find_from_login_token(&parameter(&completion, "loginToken"))
+				.find_from_login_token(
+					&parameter(&completion, "loginToken"),
+					LoginTokenPurpose::OidcAuthorize
+				)
 				.await?,
 			user
 		);
@@ -255,6 +269,9 @@ async fn check_dcr_allowlist(client: &Client, base: &str) -> Result {
 		("io.allowed.app:/cb", "native", StatusCode::CREATED),
 		("trusted.example:/cb", "native", StatusCode::FORBIDDEN),
 		("https://io.allowed.app/cb", "web", StatusCode::FORBIDDEN),
+		("https://example.test/login/example", "web", StatusCode::CREATED),
+		("https://example.test/pages/user/", "web", StatusCode::FORBIDDEN),
+		("https://example.test/pages/../login/example", "web", StatusCode::FORBIDDEN),
 	] {
 		let response = client
 			.post(format!("{base}/_tuwunel/oidc/registration"))
@@ -554,7 +571,10 @@ async fn device_account_state(
 		("action", "approve"),
 	];
 
-	let _expires_in = services.users.create_login_token(user, token);
+	let _expires_in =
+		services
+			.users
+			.create_login_token(user, token, LoginTokenPurpose::OidcDevice);
 
 	services.users.set_locked(user, user);
 
@@ -931,22 +951,184 @@ async fn concurrent_completion_only_once(
 	Ok(())
 }
 
-async fn stale_refusal_burns_token(services: &Services, client: &Client, base: &str) -> Result {
+async fn stale_refusal_preserves_token(
+	services: &Services,
+	client: &Client,
+	base: &str,
+) -> Result {
 	let user = UserId::parse_with_server_name(USERNAME, services.globals.server_name())?;
 	let token = "oidc-stale-refusal-token";
 	let fields = [("oidc_req_id", "stale"), ("loginToken", token), ("action", "deny")];
 
-	_ = services.users.create_login_token(&user, token);
+	_ = services
+		.users
+		.create_login_token(&user, token, LoginTokenPurpose::OidcAuthorize);
 
 	let refused = post_form(client, base, "_complete", &fields).await?;
-	let burned = services
-		.users
-		.peek_login_token(token)
-		.await
-		.is_err();
+	assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+	assert_eq!(
+		services
+			.users
+			.find_from_login_token(token, LoginTokenPurpose::OidcAuthorize)
+			.await?,
+		user
+	);
 
-	assert_eq!(refused.status(), StatusCode::OK);
-	assert!(burned, "a refusal burns the login token even when the request is gone");
+	Ok(())
+}
+
+async fn check_completion_binding(
+	services: &Services,
+	client: &Client,
+	base: &str,
+	user: &UserId,
+) -> Result {
+	let purpose = LoginTokenPurpose::OidcAuthorize;
+	let redirect = "https://example.test/login";
+	let client_id = register_client(services, redirect).await?;
+	let req_id = new_native_request(client, base, &client_id, redirect).await?;
+	let unbound = peek_request(services, &req_id).await?;
+	let oidc = services.oauth.get_server()?;
+	let local = AuthRequest {
+		local_auth_selected: true,
+		..unbound.clone()
+	};
+	let upstream = AuthRequest {
+		idp_id: Some("first-idp".to_owned()),
+		..unbound.clone()
+	};
+	let url = format!("{base}/_tuwunel/oidc/_complete");
+	let token = "oidc-branch-token";
+	let query = [("oidc_req_id", req_id.as_str()), ("loginToken", token)];
+
+	for (request, provider) in [
+		(&unbound, None),
+		(&local, Some("first-idp")),
+		(&upstream, None),
+		(&upstream, Some("second-idp")),
+	] {
+		oidc.store_auth_request(&req_id, request);
+		_ = services
+			.users
+			.create_login_token_with_provider(user, token, provider, purpose);
+		let response = client.get(&url).query(&query).send().await?;
+		assert_eq!(response.status(), StatusCode::FORBIDDEN);
+		for action in ["approve", "deny"] {
+			let response = client
+				.post(&url)
+				.form(&[query[0], query[1], ("action", action)])
+				.send()
+				.await?;
+			assert_eq!(response.status(), StatusCode::FORBIDDEN);
+		}
+		assert_eq!(peek_request(services, &req_id).await?, *request);
+		assert_eq!(
+			services
+				.users
+				.find_from_login_token(token, purpose)
+				.await?,
+			user
+		);
+	}
+
+	let original = Config::clone(&services.server.config);
+	let mut chained = original.clone();
+	chained.authentication.login.single_sso = true;
+	services.config.replace(chained)?;
+	_ = services
+		.users
+		.create_login_token_with_provider(user, token, Some("second-idp"), purpose);
+	let response = client.get(&url).query(&query).send().await?;
+	assert_eq!(response.status(), StatusCode::OK);
+	assert!(
+		response
+			.text()
+			.await?
+			.contains("Authorize application")
+	);
+	let response = client
+		.post(&url)
+		.form(&[query[0], query[1], ("action", "deny")])
+		.send()
+		.await?;
+	assert_eq!(response.status(), StatusCode::OK);
+	services
+		.users
+		.peek_login_token(token, purpose)
+		.await
+		.expect_err("denied login token consumed");
+	peek_request(services, &req_id)
+		.await
+		.expect_err("denied request retired");
+	services.config.replace(original)?;
+
+	Ok(())
+}
+
+async fn check_cross_purpose_refusal(
+	services: &Services,
+	client: &Client,
+	base: &str,
+	user: &UserId,
+) -> Result {
+	use LoginTokenPurpose::{ClientLogin, OidcAccount, OidcAuthorize, OidcDevice};
+
+	let redirect = "https://example.test/login/purpose";
+	let client_id = register_client(services, redirect).await?;
+	let completion = login(client, base, &client_id, redirect, "query").await?;
+	let req_id = parameter(&completion, "oidc_req_id");
+	let oidc = services.oauth.get_server()?;
+	let grant = oidc.create_device_grant(&client_id, "openid");
+	let client = Client::builder()
+		.default_headers(
+			once((HeaderName::from_static("x-real-ip"), HeaderValue::from_static("127.0.0.66")))
+				.collect(),
+		)
+		.build()?;
+	let token = "oidc-purpose-test";
+
+	for purpose in [ClientLogin, OidcAuthorize, OidcAccount, OidcDevice] {
+		_ = services
+			.users
+			.create_login_token(user, token, purpose);
+		for (expected, route, key, value) in [
+			(OidcAuthorize, "_complete", "oidc_req_id", req_id.as_str()),
+			(OidcAccount, "account_callback", "action", "org.matrix.profile"),
+			(OidcDevice, "device_callback", "user_code", grant.user_code.as_str()),
+		] {
+			if expected != purpose {
+				let response = client
+					.get(format!("{base}/_tuwunel/oidc/{route}"))
+					.query(&[(key, value), ("loginToken", token)])
+					.send()
+					.await?;
+				assert_eq!(response.status(), StatusCode::FORBIDDEN, "{purpose:?} at {route}");
+			}
+		}
+		let matrix = client
+			.post(format!("{base}/_matrix/client/v3/login"))
+			.json(&json!({"type": "m.login.token", "token": token}))
+			.send()
+			.await?;
+		if purpose == ClientLogin {
+			assert_eq!(matrix.status(), StatusCode::OK);
+			services
+				.users
+				.peek_login_token(token, purpose)
+				.await
+				.expect_err("Matrix login consumed its token");
+		} else {
+			assert_eq!(matrix.status(), StatusCode::FORBIDDEN, "{purpose:?} at Matrix login");
+			assert_eq!(
+				services
+					.users
+					.find_from_login_token(token, purpose)
+					.await?,
+				user
+			);
+		}
+	}
+	peek_request(services, &req_id).await?;
 
 	Ok(())
 }
@@ -1087,7 +1269,10 @@ async fn complete(
 
 	services
 		.users
-		.find_from_login_token(&parameter(&completion, "loginToken"))
+		.find_from_login_token(
+			&parameter(&completion, "loginToken"),
+			LoginTokenPurpose::OidcAuthorize,
+		)
 		.await
 		.expect_err("completed login token was consumed");
 

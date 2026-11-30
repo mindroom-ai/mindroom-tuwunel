@@ -7,13 +7,17 @@ use ruma::UserId;
 use serde::Deserialize;
 use tuwunel_api::router::ACCOUNT_HEAD;
 use tuwunel_core::{Err, Result, err, utils::html::escape as html_escape};
-use tuwunel_service::{Services, oauth::server::AuthRequest};
+use tuwunel_service::{
+	Services,
+	oauth::server::AuthRequest,
+	users::{LoginToken, LoginTokenPurpose},
+};
 use url::{Url, form_urlencoded::Serializer};
 
 use super::{
 	account::{account_error_response, account_html_response},
-	consume_login_token, peek_login_token, redirect_allowlisted, refresh_html,
-	require_account_usable,
+	consume_login_token_with_provider, peek_login_token_with_provider, redirect_allowlisted,
+	refresh_html, require_account_usable,
 };
 use crate::ClientIp;
 
@@ -76,7 +80,7 @@ pub(crate) async fn complete_route(
 		return release_code(&services, &auth_req, &params).await;
 	}
 
-	let user_id = peek_login_token(&services, Some(&params.login_token)).await?;
+	let login = peek_completion_login(&services, &auth_req, &params).await?;
 	let client = oidc.get_client(&auth_req.client_id).await.ok();
 
 	let name = client
@@ -90,7 +94,7 @@ pub(crate) async fn complete_route(
 		.unwrap_or(&auth_req.redirect_uri);
 
 	let approval = Approval {
-		user_id: &user_id,
+		user_id: &login.user_id,
 		client_name: name,
 		client_uri: website,
 		redirect_uri: &auth_req.redirect_uri,
@@ -208,6 +212,69 @@ fn approval_waived(services: &Services, redirect_uri: &str) -> bool {
 		|| redirect_allowlisted(&config.registration_allowed_redirect_hosts, redirect_uri)
 }
 
+/// Check the selected authentication branch before showing or retiring a request.
+async fn peek_completion_login(
+	services: &Services,
+	auth_req: &AuthRequest,
+	params: &CompleteParams,
+) -> Result<LoginToken> {
+	let login = peek_login_token_with_provider(
+		services,
+		Some(&params.login_token),
+		LoginTokenPurpose::OidcAuthorize,
+	)
+	.await?;
+	let matches = match (
+		auth_req.local_auth_selected,
+		auth_req.idp_id.as_deref(),
+		login.idp_id.as_deref(),
+	) {
+		| (true, _, None) => true,
+		| (false, Some(selected), Some(actual)) =>
+			selected == actual
+				|| services
+					.oauth
+					.providers
+					.sso_chain_after(selected)
+					.last()
+					== Some(actual),
+		| _ => false,
+	};
+
+	if !matches {
+		return Err!(Request(Forbidden(
+			"Login token does not match the selected sign-in method"
+		)));
+	}
+
+	Ok(login)
+}
+
+/// Retire the request only after validating the token against its locked branch.
+async fn consume_completion_login(
+	services: &Services,
+	auth_req: &AuthRequest,
+	params: &CompleteParams,
+) -> Result<LoginToken> {
+	let validate = async {
+		peek_completion_login(services, auth_req, params)
+			.await
+			.map(drop)
+	};
+	services
+		.oauth
+		.get_server()?
+		.take_auth_request(&params.oidc_req_id, auth_req, validate)
+		.await?;
+
+	consume_login_token_with_provider(
+		services,
+		Some(&params.login_token),
+		LoginTokenPurpose::OidcAuthorize,
+	)
+	.await
+}
+
 /// Mint the authorization code for an approved sign-in.
 ///
 /// The pending request is read here rather than carried across from the page,
@@ -253,17 +320,13 @@ async fn release_code(
 			.as_deref()
 			== Some("native");
 
-	let auth_req = oidc
-		.take_auth_request(&params.oidc_req_id, auth_req)
-		.await?;
-
-	let user_id = consume_login_token(services, Some(&params.login_token)).await?;
+	let login = consume_completion_login(services, auth_req, params).await?;
 
 	// Account-state refusal also retires the request and spends the login token.
-	require_account_usable(services, &user_id).await?;
+	require_account_usable(services, &login.user_id).await?;
 
-	let code = oidc.create_auth_code(&auth_req, user_id);
-	let redirect_url = code_redirect(redirect_url, &auth_req, &code);
+	let code = oidc.create_auth_code(auth_req, login.user_id);
+	let redirect_url = code_redirect(redirect_url, auth_req, &code);
 	let html = if needs_interstitial(&redirect_url, native) {
 		complete_continue_html(redirect_url.as_str())
 	} else {
@@ -298,21 +361,13 @@ fn with_fragment(mut url: Url, fragment: &str) -> Url {
 	url
 }
 
-/// Discard a refused authorization.
-///
-/// Both single-use credentials are burned even when the request is stale, so a
-/// refusal cannot be resumed by replaying the form. The request is retired
-/// without being read, since nothing here needs its contents.
+/// Discard a refused authorization only after validating both credentials.
 async fn refuse_code(services: &Services, params: &CompleteParams) -> Result<Response> {
-	services
-		.oauth
-		.get_server()?
-		.retire_auth_request(&params.oidc_req_id)
-		.await;
-
-	consume_login_token(services, Some(&params.login_token))
-		.await
-		.ok();
+	let oidc = services.oauth.get_server()?;
+	let auth_req = oidc
+		.peek_auth_request(&params.oidc_req_id)
+		.await?;
+	consume_completion_login(services, &auth_req, params).await?;
 
 	Ok(account_html_response(StatusCode::OK, DENIED_HTML.to_owned()))
 }

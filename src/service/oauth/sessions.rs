@@ -27,7 +27,6 @@ use tuwunel_core::{
 use tuwunel_database::{
 	Cbor, Database, Deserialized, Ignore, KeyVal, Map, Txn, deserialize_from_slice,
 };
-use url::Url;
 
 pub use self::adopt::Counts;
 use super::{Provider, Providers, UserInfo, unique_id as session_unique_id};
@@ -98,8 +97,8 @@ pub struct Session {
 	/// Access scope actually granted (if supported).
 	pub scope: Option<String>,
 
-	/// Redirect URL
-	pub redirect_url: Option<Url>,
+	/// Original redirect URI, kept verbatim so path trust cannot rely on normalization.
+	pub redirect_uri: Option<String>,
 
 	/// Challenge preimage
 	#[debug("{}", redacted_debug!(code_verifier))]

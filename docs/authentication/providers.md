@@ -924,9 +924,18 @@ These admin room commands help manage OAuth state:
    `/_tuwunel/sso/callback/<client_id>`.
 5. Tuwunel exchanges the code for tokens, fetches user claims, maps them to a
    Matrix user ID, and issues a login token back to the client. Redirects on
-   the configured client origin or the OIDC redirect allowlist continue
-   directly. Other web and native clients require the user to confirm the
-   destination first.
+   the OIDC redirect allowlist or to an exact built-in OIDC callback under
+   `well_known.client` continue directly. Other web and native clients require
+   the user to confirm the destination first.
+
+Use `authentication.oidc.registration_allowed_redirect_hosts` to list trusted
+client redirects for SSO and OIDC. Prefer an exact path like
+`https://chat.example.com/` (including hash routing at that path) or a prefix
+like `https://chat.example.com/login/*`. The prefix covers `/login/` and its
+descendants, not `/login` or sibling paths. Exact paths and prefixes match the
+configured scheme and port, except that a portless loopback HTTP entry allows
+any port. Bare hosts still allow every path and port over HTTPS or loopback HTTP;
+private-use schemes can still be listed as `io.example.app:`.
 
 The public SSO redirect endpoint ignores `loginToken`. Provider chains carry
 the authenticated account internally and require the browser grant cookie at

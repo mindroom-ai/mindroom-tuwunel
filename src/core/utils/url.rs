@@ -32,22 +32,11 @@ pub fn url_encode(s: &str) -> String {
 		})
 }
 
-/// Whether a redirect URI matches an entry in `allowed`.
+/// Whether a redirect URI matches a bare host, private-use scheme, or scoped URL.
 ///
-/// Entries take two distinct forms so hosts and private-use URI schemes never
-/// alias each other:
-///
-/// - A bare host entry (for example `element.io`, `localhost`, `127.0.0.1`, or
-///   `::1` / `[::1]`) matches only an `https` URI with that exact host, or an
-///   `http` URI whose host is loopback ([RFC 8252
-///   §7.3](https://www.rfc-editor.org/rfc/rfc8252#section-7.3)).
-/// - A colon-suffixed scheme entry (for example `io.element.android:`) matches
-///   only a hostless private-use URI with no authority whose scheme contains a
-///   dot ([RFC 8252 §7.1](https://www.rfc-editor.org/rfc/rfc8252#section-7.1),
-///   as in `io.element.android:/callback`).
-///
-/// Comparisons ignore ASCII case. Unparsable URIs and URIs carrying userinfo
-/// never match.
+/// A bare host allows HTTPS and loopback HTTP on any port. A private-use scheme
+/// ends with `:` and only matches hostless, authority-less URIs. Scoped URLs
+/// also match scheme and port and require an exact path or a terminal `/*` prefix.
 #[must_use]
 pub fn redirect_allowlisted(allowed: &[String], uri: &str) -> bool {
 	let Ok(url) = Url::parse(uri) else {
@@ -58,28 +47,146 @@ pub fn redirect_allowlisted(allowed: &[String], uri: &str) -> bool {
 		return false;
 	}
 
-	match url.host() {
-		| Some(host) => {
-			let transport_allowed =
-				url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url));
+	allowed
+		.iter()
+		.any(|entry| match RedirectRule::parse(entry) {
+			| Some(RedirectRule::Host(entry)) =>
+				redirect_web_transport(&url)
+					&& url
+						.host()
+						.is_some_and(|host| host_entry_matches(entry, &host)),
+			| Some(RedirectRule::Scheme(scheme)) =>
+				!url.has_authority() && scheme.eq_ignore_ascii_case(url.scheme()),
+			| Some(RedirectRule::Path(rule, any_port)) =>
+				redirect_origin_matches(&rule, &url, any_port)
+					&& has_strict_http_redirect_path(uri)
+					&& is_strict_plain_path(url.path())
+					&& rule.path().strip_suffix('*').map_or_else(
+						|| url.path() == rule.path(),
+						|prefix| url.path().starts_with(prefix),
+					),
+			| None => false,
+		})
+}
 
-			transport_allowed
-				&& allowed
-					.iter()
-					.any(|entry| host_entry_matches(entry, &host))
-		},
-		| None => {
-			if url.has_authority() || !url.scheme().contains('.') {
-				return false;
+/// Whether an allowlist entry can match any redirect.
+#[must_use]
+pub fn valid_redirect_allowlist_entry(entry: &str) -> bool {
+	RedirectRule::parse(entry).is_some()
+}
+
+/// Whether this rule allows every path on the given web origin.
+#[must_use]
+pub fn redirect_allowlist_entry_covers_origin(entry: &str, client: &Url) -> bool {
+	match RedirectRule::parse(entry) {
+		| Some(RedirectRule::Host(entry)) =>
+			redirect_web_transport(client)
+				&& client
+					.host()
+					.is_some_and(|host| host_entry_matches(entry, &host)),
+		| Some(RedirectRule::Path(rule, any_port)) =>
+			rule.path() == "/*" && redirect_origin_matches(&rule, client, any_port),
+		| _ => false,
+	}
+}
+
+enum RedirectRule<'a> {
+	Host(&'a str),
+	Scheme(&'a str),
+	// True for loopback HTTP rules that permit an ephemeral port.
+	Path(Url, bool),
+}
+
+impl<'a> RedirectRule<'a> {
+	fn parse(entry: &'a str) -> Option<Self> {
+		if entry.starts_with("https://") || entry.starts_with("http://") {
+			let (authority, path) = raw_http_authority_and_path(entry)?;
+			let plain = path.strip_suffix("/*").unwrap_or(path);
+			if !path.starts_with('/') || plain.contains('*') || !is_strict_plain_path(plain) {
+				return None;
 			}
 
-			allowed.iter().any(|entry| {
-				entry
-					.strip_suffix(':')
-					.is_some_and(|scheme| scheme.eq_ignore_ascii_case(url.scheme()))
-			})
-		},
+			let url = Url::parse(entry).ok()?;
+			if !redirect_web_transport(&url)
+				|| url.query().is_some()
+				|| url.fragment().is_some()
+				|| url.path() != path
+				|| authority.ends_with(':')
+			{
+				return None;
+			}
+
+			// Url parsing drops an explicitly specified default port; use the authority.
+			let has_port = !authority.ends_with(']') && authority.contains(':');
+			let any_port = url.scheme() == "http" && !has_port;
+			return Some(Self::Path(url, any_port));
+		}
+
+		if entry.parse::<Ipv6Addr>().is_ok() {
+			return Some(Self::Host(entry));
+		}
+
+		if let Some(scheme) = entry.strip_suffix(':') {
+			let mut bytes = scheme.bytes();
+			return (scheme.contains('.')
+				&& bytes
+					.next()
+					.is_some_and(|b| b.is_ascii_alphabetic())
+				&& bytes.all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)))
+			.then_some(Self::Scheme(scheme));
+		}
+
+		let host = Host::parse(entry).ok()?;
+		let host = match &host {
+			| Host::Domain(domain) => Host::Domain(domain.as_str()),
+			| Host::Ipv4(ip) => Host::Ipv4(*ip),
+			| Host::Ipv6(ip) => Host::Ipv6(*ip),
+		};
+		(!entry.contains('*') && host_entry_matches(entry, &host)).then_some(Self::Host(entry))
 	}
+}
+
+fn redirect_web_transport(url: &Url) -> bool {
+	url.scheme() == "https" || (url.scheme() == "http" && is_loopback(url))
+}
+
+fn redirect_origin_matches(rule: &Url, url: &Url, any_port: bool) -> bool {
+	rule.scheme() == url.scheme()
+		&& rule.host() == url.host()
+		&& (any_port || rule.port_or_known_default() == url.port_or_known_default())
+}
+
+/// Whether an HTTP(S) redirect's raw path is plain, before URL parsing can
+/// normalize it. An absent path means `/`.
+#[must_use]
+pub fn has_strict_http_redirect_path(uri: &str) -> bool {
+	raw_http_authority_and_path(uri)
+		.is_some_and(|(_, path)| is_strict_plain_path(if path.is_empty() { "/" } else { path }))
+}
+
+fn raw_http_authority_and_path(uri: &str) -> Option<(&str, &str)> {
+	let (scheme, rest) = uri.split_once("://")?;
+	if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+		return None;
+	}
+
+	let (authority, suffix) = rest.split_at(
+		rest.find(['/', '\\', '?', '#'])
+			.unwrap_or(rest.len()),
+	);
+	if authority.is_empty()
+		|| authority.contains('@')
+		|| authority
+			.bytes()
+			.any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+	{
+		return None;
+	}
+
+	let path = suffix
+		.split_once(['?', '#'])
+		.map_or(suffix, |(path, _)| path);
+	Some((authority, path))
 }
 
 fn host_entry_matches(entry: &str, host: &Host<&str>) -> bool {
@@ -162,6 +269,20 @@ pub fn is_loopback(url: &Url) -> bool {
 #[must_use]
 pub fn is_plain_path(path: &str) -> bool {
 	path.bytes().all(is_path_byte) && !has_dot_segment(path)
+}
+
+/// Whether a plain path stays within its path scope after proxy decoding.
+#[must_use]
+pub fn is_strict_plain_path(path: &str) -> bool {
+	is_plain_path(path)
+		&& path.split('%').skip(1).all(|encoded| {
+			encoded.get(..2).is_some_and(|octet| {
+				octet.bytes().all(|b| b.is_ascii_hexdigit())
+					&& !["2f", "5c", "2e", "25", "00"]
+						.iter()
+						.any(|forbidden| octet.eq_ignore_ascii_case(forbidden))
+			})
+		})
 }
 
 /// Whether a byte may appear unencoded in a URL path (RFC 3986).
@@ -377,6 +498,114 @@ mod tests {
 			"/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}?<redacted>"
 		);
 		assert!(!out.contains("secret"));
+	}
+
+	#[test]
+	fn scoped_redirect_paths_match_exactly_or_at_a_segment_boundary() {
+		for (entry, target, matched) in [
+			("/", "", true),
+			("/", "/#/login", true),
+			("/", "/?x=1", true),
+			("/", "//", false),
+			("/", "/reports/public/example/", false),
+			("/login", "/login", true),
+			("/login", "/login/", false),
+			("/login", "/Login", false),
+			("/login/*", "/login/", true),
+			("/login/*", "/login/example.test", true),
+			("/login/*", "/login", false),
+			("/login/*", "/login-elsewhere", false),
+			("/*", "/pages/user/", true),
+		] {
+			let rules = [format!("https://chat.example.com{entry}")];
+			assert_eq!(
+				redirect_allowlisted(&rules, &format!("https://CHAT.example.com{target}")),
+				matched,
+				"{entry} vs {target}",
+			);
+		}
+	}
+
+	#[test]
+	fn scoped_redirect_path_safety_uses_the_raw_and_parsed_paths() {
+		let rules = ["https://chat.example.com/login/*".to_owned()];
+		for path in [
+			"/pages/../login/example",
+			"/login/./example",
+			"/login/%2Fexample",
+			"/login/a%2eb",
+			"/login/%5Cexample",
+			"/login/%252e",
+			"/login/%00",
+			"/login/%",
+			"/lo\tgin/example",
+			"\\login/example",
+		] {
+			assert!(
+				!redirect_allowlisted(&rules, &format!("https://chat.example.com{path}")),
+				"{path}"
+			);
+		}
+		assert!(redirect_allowlisted(&rules, "https://chat.example.com/login/a%20b?q=%2f#%2e"));
+	}
+
+	#[test]
+	fn scoped_redirects_match_the_scheme_and_port() {
+		for (rule, target, matched) in [
+			("https://chat.example.com/cb", "https://chat.example.com:443/cb", true),
+			("https://chat.example.com/cb", "https://chat.example.com:8443/cb", false),
+			("https://chat.example.com:8443/cb", "https://chat.example.com:8443/cb", true),
+			("http://localhost/cb", "https://localhost/cb", false),
+			("http://localhost/cb", "http://localhost:49152/cb", true),
+			("http://127.0.0.1/cb", "http://127.0.0.1:49152/cb", true),
+			("http://[::1]/cb", "http://[::1]:49152/cb", true),
+			("http://[::1]:80/cb", "http://[::1]:49152/cb", false),
+			("http://localhost:49152/cb", "http://localhost:49152/cb", true),
+			("http://localhost/cb", "http://[::1]:49152/cb", false),
+		] {
+			assert_eq!(
+				redirect_allowlisted(&[rule.to_owned()], target),
+				matched,
+				"{rule} vs {target}"
+			);
+		}
+	}
+
+	#[test]
+	fn redirect_allowlist_entries_and_origin_overlap() {
+		for entry in [
+			"",
+			"chat.example.com:443",
+			"*.example.com",
+			"https://chat.example.com",
+			"https:///chat.example.com/",
+			"https://user@chat.example.com/",
+			"https://chat.example.com/?",
+			"https://chat.example.com/#",
+			"https://chat.example.com/login*",
+			"https://chat.example.com/*/cb",
+			"https://chat.example.com/a/../login/*",
+			"https://chat.example.com/login/%5c",
+			"http://chat.example.com/",
+			"https:",
+			"io.example.app:/cb",
+		] {
+			assert!(!valid_redirect_allowlist_entry(entry), "{entry}");
+		}
+
+		let client = Url::parse("https://chat.example.com:8443/base").unwrap();
+		for (entry, covers) in [
+			("CHAT.example.com", true),
+			("https://chat.example.com:8443/*", true),
+			("https://chat.example.com/*", false),
+			("https://chat.example.com:8443/base/*", false),
+			("https://chat.example.com:8443/", false),
+			("io.example.app:", false),
+			("other.example.com", false),
+		] {
+			assert!(valid_redirect_allowlist_entry(entry), "{entry}");
+			assert_eq!(redirect_allowlist_entry_covers_origin(entry, &client), covers, "{entry}");
+		}
 	}
 
 	#[test]

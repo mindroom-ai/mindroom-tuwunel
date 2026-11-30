@@ -20,7 +20,7 @@ use tuwunel_core::{Err, Error, Result, err};
 use tuwunel_service::{
 	Services,
 	oauth::server::{DEVICE_GRANT_INTERVAL_SECS, DEVICE_GRANT_LIFETIME, format_user_code},
-	users::LoginProviderId,
+	users::{LoginProviderId, LoginTokenPurpose},
 };
 use url::{ParseError, Url};
 
@@ -200,7 +200,7 @@ fn device_session_redirect(
 ) -> Result<Response> {
 	let issuer = services.oauth.get_server()?.issuer_url()?;
 	let base = issuer.trim_end_matches('/');
-	let login_token = mint_login_token(services, user_id);
+	let login_token = mint_login_token(services, user_id, LoginTokenPurpose::OidcDevice);
 	let callback_url = device_callback_url(base, user_code, &login_token)
 		.map_err(|_| err!(Request(InvalidParam("Failed to build device callback URL"))))?;
 
@@ -314,7 +314,8 @@ async fn handle_device_callback_get(
 	params: DeviceCallbackParams,
 ) -> Result<String> {
 	let token = params.login_token.as_deref();
-	let login = peek_login_token_with_provider(services, token).await?;
+	let login =
+		peek_login_token_with_provider(services, token, LoginTokenPurpose::OidcDevice).await?;
 	let user_id = login.user_id;
 
 	let user_code = params.user_code.as_deref().unwrap_or_default();
@@ -328,7 +329,7 @@ async fn handle_device_callback_get(
 	{
 		| Ok(grant) => grant,
 		| Err(e) => {
-			consume_login_token_with_provider(services, token)
+			consume_login_token_with_provider(services, token, LoginTokenPurpose::OidcDevice)
 				.await
 				.ok();
 
@@ -384,7 +385,12 @@ async fn handle_device_callback_post(
 ) -> Result<Response> {
 	let user_code = body.user_code.as_deref().unwrap_or_default();
 	let action = body.action.as_deref().unwrap_or_default();
-	let login = consume_login_token_with_provider(services, body.login_token.as_deref()).await?;
+	let login = consume_login_token_with_provider(
+		services,
+		body.login_token.as_deref(),
+		LoginTokenPurpose::OidcDevice,
+	)
+	.await?;
 	let user_id = login.user_id;
 	let idp_id = login.idp_id.map(LoginProviderId::into_string);
 	let server = services.oauth.get_server()?;
