@@ -11,7 +11,10 @@ mod tests {
 		time::Duration,
 	};
 
-	use axum::{Json, Router, body::Body, http::StatusCode as AxumStatus, routing::any};
+	use axum::{
+		Json, Router, body::Body, http::StatusCode as AxumStatus, response::Response,
+		routing::any,
+	};
 	use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as b64};
 	use serde_json::json;
 	use tokio::sync::Notify;
@@ -20,11 +23,18 @@ mod tests {
 		Result,
 		http::{Request, StatusCode, header},
 		ruma::user_id,
+		utils::url::url_encode,
 	};
-	use tuwunel_service::{oauth::Session, users::DeactivationReason};
+	use tuwunel_service::{
+		Services,
+		oauth::Session,
+		users::{DeactivationReason, LoginTokenPurpose},
+	};
 	use url::Url;
 
 	use super::support::{Harness, api_router};
+
+	const LOGIN_REDIRECT: &str = "https%3A%2F%2Fclient.example.test%2Flogin%2Fdone";
 
 	/// Pin the branches of `complete_sso_session` that the new-user happy path
 	/// in `apple_userinfo_fallback` does not reach. `complete_sso_session` is
@@ -40,10 +50,10 @@ mod tests {
 	#[test]
 	#[expect(clippy::too_many_lines)]
 	fn complete_sso_session_reuse_rejection_and_reactivation() -> Result {
-		// The callback sends the login token straight only to a listed client.
-		let trusted =
-			"oidc_registration_allowed_redirect_hosts=[\"client.example.test\"]".to_owned();
-		let mut harness = Harness::new("mindroom_rebase_sso_completion", [trusted])?;
+		let mut harness = Harness::new("mindroom_rebase_sso_completion", [
+			"well_known.client=\"https://client.example.test/base/\"".to_owned(),
+			"authentication.oidc.registration_allowed_redirect_hosts=[\"https://client.example.test/\",\"https://client.example.test/login/*\"]".to_owned(),
+		])?;
 
 		// Scenario A: re-login reuses the identity and deletes the prior session.
 		let reuse = harness.mock_server(idp_router("sub-reuse", "reuseone@example.test"))?;
@@ -276,10 +286,8 @@ mod tests {
 			);
 
 			// --- Scenario F: non-HTTPS or scheme-aliased redirects must confirm -
-			// `client.example.test` is allowlisted as a host only: plaintext HTTP,
-			// custom schemes carrying that host, and a hostless custom scheme with
-			// that name must show the Continue sign-in page instead of redirecting
-			// straight to the target with a loginToken.
+			// Only HTTPS paths match these rules; similarly named private schemes
+			// must still show the Continue page.
 			for untrusted_redirect in [
 				"http%3A%2F%2Fclient.example.test%2Fdone",
 				"evil%3A%2F%2Fclient.example.test%2Fdone",
@@ -300,7 +308,7 @@ mod tests {
 				);
 			}
 
-			Ok(())
+			check_redirect_scopes(&services, &router).await
 		});
 
 		reuse.handle.abort();
@@ -308,6 +316,78 @@ mod tests {
 		reactivate.handle.abort();
 		locked.handle.abort();
 		result
+	}
+
+	async fn check_redirect_scopes(services: &Services, router: &Router) -> Result {
+		use LoginTokenPurpose::{ClientLogin, OidcAccount, OidcAuthorize, OidcDevice};
+
+		for (path, purpose) in [
+			("/base/_tuwunel/oidc/_complete?oidc_req_id=example", OidcAuthorize),
+			("/base/_tuwunel/oidc/account_callback?action=org.matrix.profile", OidcAccount),
+			("/base/_tuwunel/oidc/device_callback?user_code=example", OidcDevice),
+			("/#/login", ClientLogin),
+			("/login/example.test", ClientLogin),
+		] {
+			let uri = format!("https://client.example.test{path}");
+			let (_, status, location) =
+				drive_login_to(router, "reuse-client", &url_encode(&uri)).await;
+			assert_eq!(status, StatusCode::FOUND, "{path}");
+			let destination = Url::parse(&location.expect("silent redirect"))?;
+			assert_eq!(destination.path(), Url::parse(&uri)?.path());
+			assert_eq!(destination.fragment(), Url::parse(&uri)?.fragment());
+			let token = login_token(&destination);
+			for wrong in [ClientLogin, OidcAuthorize, OidcAccount, OidcDevice] {
+				if wrong != purpose {
+					let error = services
+						.users
+						.find_from_login_token(&token, wrong)
+						.await
+						.expect_err("token is scoped to the callback it was issued for");
+					assert_eq!(error.status_code(), StatusCode::FORBIDDEN, "{path} as {wrong:?}");
+				}
+			}
+			let login = services
+				.users
+				.find_login_token_with_provider(&token, purpose)
+				.await?;
+			assert_eq!(login.user_id, user_id!("@reuseone:localhost"));
+			assert_eq!(login.idp_id.as_deref(), Some("reuse-client"));
+		}
+
+		for path in [
+			"/other/example/",
+			"/login",
+			"/login-elsewhere",
+			"/login/../other/example/",
+			"/login/%2e%2e/other/example/",
+			"/login/..%3bx/other",
+			"/login/..;x/other",
+			"/login/a%2fb",
+			"/base%2f_tuwunel/oidc/_complete",
+			"/base/_tuwunel/oidc/_complete;param",
+			"/base//_tuwunel/oidc/_complete",
+			"/base/_tuwunel/oidc/_complete/",
+			"/base/_tuwunel/oidc/_complete#login",
+			"/base/_tuwunel/oidc/_complete?%6cOGINtOKEN=existing",
+			"/_tuwunel/oidc/_complete",
+		] {
+			let uri = format!("https://client.example.test{path}");
+			let (_, response) =
+				drive_login_response(router, "reuse-client", &url_encode(&uri)).await;
+			assert_eq!(response.status(), StatusCode::OK, "{path}");
+			assert!(!response.headers().contains_key(header::LOCATION), "{path}");
+			let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+				.await
+				.expect("readable confirmation page");
+			let html = std::str::from_utf8(&bytes)?;
+			let mut display = Url::parse(&uri)?;
+			display.set_query(None);
+			display.set_fragment(None);
+			assert!(html.contains("Continue sign-in"));
+			assert!(html.contains(&format!("<strong>{display}</strong>")), "{path}");
+		}
+
+		Ok(())
 	}
 
 	fn provider_options(id: &str, client: &str, base: &str) -> Vec<String> {
@@ -328,7 +408,7 @@ mod tests {
 	/// Drive one full redirect -> callback for `client` to the allowlisted HTTPS
 	/// test redirect URL and return `(sess_id, callback_status, callback_location)`.
 	async fn drive_login(router: &Router, client: &str) -> (String, StatusCode, Option<String>) {
-		drive_login_to(router, client, "https%3A%2F%2Fclient.example.test%2Fdone").await
+		drive_login_to(router, client, LOGIN_REDIRECT).await
 	}
 
 	/// Drive one full redirect -> callback for `client` with an explicit
@@ -338,6 +418,22 @@ mod tests {
 		client: &str,
 		encoded_redirect_url: &str,
 	) -> (String, StatusCode, Option<String>) {
+		let (sess_id, response) =
+			drive_login_response(router, client, encoded_redirect_url).await;
+		let status = response.status();
+		let location = response
+			.headers()
+			.get(header::LOCATION)
+			.map(|value| value.to_str().expect("UTF-8 Location").to_owned());
+
+		(sess_id, status, location)
+	}
+
+	async fn drive_login_response(
+		router: &Router,
+		client: &str,
+		encoded_redirect_url: &str,
+	) -> (String, Response) {
 		let response = router
 			.clone()
 			.oneshot(
@@ -391,7 +487,7 @@ mod tests {
 						"/_matrix/client/unstable/login/sso/callback/{client}?code=mock-code&\
 						 state={sess_id}",
 					))
-					.header(header::COOKIE, &grant_cookie)
+					.header(header::COOKIE, grant_cookie)
 					.header("X-Forwarded-For", "127.0.0.1")
 					.body(Body::empty())
 					.expect("valid request"),
@@ -399,13 +495,7 @@ mod tests {
 			.await
 			.expect("router response");
 
-		let status = response.status();
-		let location = response
-			.headers()
-			.get(header::LOCATION)
-			.map(|value| value.to_str().expect("UTF-8 Location").to_owned());
-
-		(sess_id, status, location)
+		(sess_id, response)
 	}
 
 	/// Exchange the `loginToken` from a callback redirect at `/login` and return
@@ -415,11 +505,7 @@ mod tests {
 		location: Option<&String>,
 	) -> (StatusCode, serde_json::Value) {
 		let location = Url::parse(location.expect("callback Location")).expect("absolute URL");
-		let token = location
-			.query_pairs()
-			.find(|(key, _)| key == "loginToken")
-			.map(|(_, value)| value.into_owned())
-			.expect("loginToken in callback Location");
+		let token = login_token(&location);
 
 		let response = router
 			.clone()
@@ -444,6 +530,13 @@ mod tests {
 		let body = serde_json::from_slice(&bytes).expect("JSON response body");
 
 		(status, body)
+	}
+
+	fn login_token(url: &Url) -> String {
+		url.query_pairs()
+			.find(|(key, _)| key == "loginToken")
+			.map(|(_, value)| value.into_owned())
+			.expect("loginToken in callback Location")
 	}
 
 	fn has_login_token(location: Option<&String>) -> bool {

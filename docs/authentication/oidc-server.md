@@ -247,9 +247,9 @@ on the next restart.
 | Option | Default | Description |
 |---|---|---|
 | `oidc_registration_access_token` | (unset) | When set, the registration endpoint requires callers to present this value as an `Authorization: Bearer` credential. Matrix clients have no way to supply one, so any value here blocks next-gen auth for every ordinary client. Leave it unset unless the only callers are ones you register yourself. |
-| `oidc_registration_allowed_redirect_hosts` | `[]` | When non-empty, every `redirect_uri` presented at registration must match this list, otherwise the registration is rejected. A bare host entry (`element.io`, `127.0.0.1`, `::1` / `[::1]`) matches only an `https` URI with that exact host or a loopback `http` URI. A colon-suffixed scheme entry (`io.element.android:`) matches only a hostless private-use URI with no authority whose scheme contains a dot (RFC 8252 §7.1, as in `io.element.android:/`). Matching ignores case. Empty imposes no restriction at registration, and vouches for no client. |
+| `oidc_registration_allowed_redirect_hosts` | `[]` | If nonempty, every registered redirect must match. Supports exact HTTPS paths, terminal `/*` prefixes, loopback HTTP, bare hosts, and colon-suffixed private-use schemes. Empty imposes no registration restriction and vouches for no client. |
 | `oidc_registration_require_client_uri` | `false` | Refuse a registration that carries no `client_uri`, so every client is held to the host rules in [Accepted redirect URIs](#accepted-redirect-uris). When false, a client may omit it, and one that supplies it is still held to those rules. |
-| `oidc_require_client_approval` | `true` | Show the user an approve/deny page naming the client before an authorization code is issued to a client the operator has not vetted. A client is vetted when its redirect host or private-use scheme appears in `oidc_registration_allowed_redirect_hosts`. |
+| `oidc_require_client_approval` | `true` | Show the user an approve/deny page naming the client before an authorization code is issued to a client the operator has not vetted. A client is vetted when its redirect URI matches an entry in `oidc_registration_allowed_redirect_hosts`. |
 
 ### Rate limiting
 
@@ -275,13 +275,26 @@ is required: any client that supports dynamic registration can authenticate.
 To bound which clients may register, use
 `oidc_registration_allowed_redirect_hosts`. It restricts registration to clients
 whose `redirect_uri` you list, and ordinary Matrix clients keep working so long
-as they appear in it. List a web or universal-link client by bare host and a
-mobile client by its colon-suffixed private-use scheme, so a deployment serving
-Element X on both platforms reads:
+as they match an entry. Prefer a path-scoped HTTPS URL for a web or
+universal-link client, and a colon-suffixed private-use scheme for a native
+client that uses one:
 
 ```toml
-oidc_registration_allowed_redirect_hosts = ["element.io", "io.element.android:"]
+oidc_registration_allowed_redirect_hosts = ["https://chat.example.com/login/*", "io.example.app:"]
 ```
+
+Without `*`, the case-sensitive path must match exactly; use an explicit
+trailing `/` for a root-only redirect. A terminal `/*` matches descendants at a
+slash boundary, including `/login/` itself in this example. The scheme and
+port must match, except that a loopback HTTP entry without an explicit port
+allows any port. A bare host still covers all HTTPS paths and ports for that
+host, and allows HTTP for loopback hosts. Matching uses the parsed target
+path. Targets may carry queries, but fragments are allowed only for Matrix
+SSO; OIDC dynamic client registration rejects fragments.
+
+Ordinary dynamic client registration rejects nondefault ports in loopback
+redirect URIs, so use a portless rule like `http://localhost/cb` to allowlist
+a specific loopback callback path for registration.
 
 Replace any older bare private-use scheme entry with the colon-suffixed form
 rather than keeping both, because a bare entry matches an `https` host of the
@@ -332,8 +345,8 @@ attacker's metadata describes an attacker's domain consistently.
 So by default Tuwunel asks. When the redirect target of a sign-in is not vetted,
 the user is shown a page naming the client, its website, and where the sign-in
 is about to be handed, with Approve and Deny buttons; the authorization code is
-minted only on Approve. A client counts as vetted when its redirect host or
-private-use scheme appears in `oidc_registration_allowed_redirect_hosts`. An
+minted only on Approve. A client counts as vetted when its redirect URI
+matches `oidc_registration_allowed_redirect_hosts`. An
 initial access token deliberately does not vet anything, because closing
 registration says nothing about the clients that were already registered when
 you closed it.

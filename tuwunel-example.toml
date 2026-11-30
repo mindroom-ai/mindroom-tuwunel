@@ -974,26 +974,30 @@
 #
 #registration_access_token =
 
-# Lists permitted hosts and private-use schemes for dynamically
-# registered OIDC redirect URIs.
+# Lists permitted redirect URLs, hosts and private-use schemes.
 #
-# When nonempty, every redirect URI must match or registration is
-# rejected: bare host entries (for example `element.io`, `localhost`,
-# `127.0.0.1`, or `::1` / `[::1]`) match only `https` URIs with that
-# exact host or loopback `http` URIs, while colon-suffixed scheme entries
-# (for example `io.element.android:`) match only hostless private-use URIs
-# with no authority whose scheme contains a dot under [RFC
-# 8252](https://www.rfc-editor.org/rfc/rfc8252). For example,
-# `["element.io", "io.element.android:"]` covers web and mobile clients
-# without letting a host entry match a private-use scheme or vice versa.
+# When nonempty, every redirect URI must match for dynamic OIDC client
+# registration. Matching URIs also waive OIDC client approval and allow
+# Matrix SSO to redirect without a confirmation page.
 #
-# The empty default imposes no registration restriction and vouches for
-# no client, so every sign-in remains subject to
-# `authentication.oidc.require_client_approval`. Listing an entry vouches
-# for any responding client: a scheme covers any device app claiming it
-# under [RFC 8252 section
-# 8.6](https://www.rfc-editor.org/rfc/rfc8252#section-8.6), and a host
-# covers every path and port.
+# - A full URL such as `https://chat.example.com/` matches only that path.
+#   A terminal `/*` such as `https://chat.example.com/login/*` allows
+#   `/login/` and its descendants, not `/login` or `/login-elsewhere`.
+#   Rules cannot include userinfo, a query or a fragment. Targets may
+#   have queries, but fragments are allowed only for Matrix SSO; OIDC
+#   registration rejects them. Matching uses case-sensitive parsed paths
+#   and rejects encoded separators. Scheme and port must match, but
+#   loopback `http` rules without a port allow ephemeral ports.
+# - A bare host such as `chat.example.com` or `::1` matches EVERY path
+#   and port at the exact host over HTTPS or loopback HTTP.
+# - A private-use scheme such as `io.example.app:` matches only hostless,
+#   authority-less URIs as in `io.example.app:/callback` ([RFC 8252]).
+#
+# Prefer path-scoped rules on hosts that serve unrelated content. The
+# empty default imposes no registration restriction and vouches for no
+# client. `well_known.client` alone trusts only built-in OIDC callbacks.
+#
+# [RFC 8252]: https://www.rfc-editor.org/rfc/rfc8252
 #
 # reloadable: yes
 #
@@ -1006,8 +1010,7 @@
 # controlled redirect target and send users an authorization link;
 # without confirmation, one click gives that client an account
 # authorization code. When true, as by default, unvetted sign-ins first
-# show an approve/deny page naming the client. A host or private-use
-# scheme listed in
+# show an approve/deny page naming the client. A redirect matching
 # `authentication.oidc.registration_allowed_redirect_hosts` vets its
 # client and restores prompt-free sign-in. When showing this prompt,
 # allow enough `authentication.login.token_ttl` for users to read it.

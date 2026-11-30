@@ -24,7 +24,10 @@ use tuwunel_core::{
 	},
 	warn,
 };
-use tuwunel_service::{Services, users::Register};
+use tuwunel_service::{
+	Services,
+	users::{LoginTokenPurpose, Register},
+};
 use url::Url;
 
 use super::{
@@ -251,7 +254,12 @@ async fn native_submit(
 			.map(|(user_id, hash)| (user_id, Some(hash)))?,
 	};
 
-	let token = mint_login_token(services, &user_id);
+	let purpose = match context {
+		| Flow::Account { .. } => LoginTokenPurpose::OidcAccount,
+		| Flow::Authorization(_) => LoginTokenPurpose::OidcAuthorize,
+		| Flow::Device(_) => LoginTokenPurpose::OidcDevice,
+	};
+	let token = mint_login_token(services, &user_id, purpose);
 	let redirect = complete_redirect(services, context, &token)?;
 	let session = services
 		.users

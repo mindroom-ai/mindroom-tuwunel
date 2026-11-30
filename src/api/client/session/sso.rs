@@ -47,7 +47,7 @@ use tuwunel_core::{
 		stream::ReadyExt,
 		string::EMPTY,
 		timepoint_from_now,
-		url::redirect_allowlisted,
+		url::{is_strict_plain_path, redirect_allowlisted},
 	},
 	warn,
 };
@@ -60,7 +60,7 @@ use tuwunel_service::{
 		TokenResponse, UserInfo, fallback_localpart, unique_id_iss_sub, unique_id_sub,
 	},
 	threepid::canonicalize_email,
-	users::{PASSWORD_SENTINEL, Register, SsoAssignment},
+	users::{LoginTokenPurpose, PASSWORD_SENTINEL, Register, SsoAssignment},
 };
 use url::Url;
 
@@ -148,7 +148,7 @@ pub(crate) async fn sso_login_route(
 		)));
 	}
 
-	let redirect_url = body.body.redirect_url;
+	let redirect_url = parse_redirect_url(&body.body.redirect_url)?;
 	let action = body.body.action;
 	let default_idp_id = services
 		.oauth
@@ -185,7 +185,7 @@ pub(crate) async fn sso_login_with_provider_route(
 	body: Ruma<sso_login_with_provider::v3::Request>,
 ) -> Result<sso_login_with_provider::v3::Response> {
 	let idp_id = body.body.idp_id;
-	let redirect_url = body.body.redirect_url;
+	let redirect_url = parse_redirect_url(&body.body.redirect_url)?;
 	let action = body.body.action;
 
 	handle_sso_login(&services, &client, idp_id, redirect_url, None, action).await
@@ -195,18 +195,10 @@ async fn handle_sso_login(
 	services: &Services,
 	_client: &IpAddr,
 	idp_id: String,
-	redirect_url: String,
+	redirect_url: Url,
 	user_id: Option<OwnedUserId>,
 	action: Option<SsoRedirectAction>,
 ) -> Result<sso_login_with_provider::v3::Response> {
-	let redirect_url: Url = redirect_url.parse().map_err(|e| {
-		err!(Request(InvalidParam(debug_warn!(
-			?e,
-			?redirect_url,
-			"Failed to parse redirect_url.",
-		))))
-	})?;
-
 	validate_redirect_url(&redirect_url)?;
 
 	let provider = services.oauth.providers.get(&idp_id).await?;
@@ -443,21 +435,26 @@ pub(crate) async fn sso_callback_route(
 	validate_redirect_url(&redirect_url)?;
 
 	if let Some(next_idp_id) = next_idp_id {
-		let next = handle_sso_login(
-			&services,
-			&client,
-			next_idp_id,
-			redirect_url.into(),
-			Some(user_id),
-			None,
-		)
-		.await?;
+		let next =
+			handle_sso_login(&services, &client, next_idp_id, redirect_url, Some(user_id), None)
+				.await?;
 
 		return Ok(RumaResponse(next).into_response());
 	}
 
-	if redirect_trusted(&services, &redirect_url) {
-		let location = finalize_login_redirect(&services, redirect_url, &user_id, Some(idp_id));
+	let allowed = &services
+		.config
+		.authentication
+		.oidc
+		.registration_allowed_redirect_hosts;
+	// Match the parsed URL that will be sent to the browser.
+	let purpose = internal_oidc_callback_purpose(&services, &redirect_url).or_else(|| {
+		redirect_allowlisted(allowed, redirect_url.as_str())
+			.then_some(LoginTokenPurpose::ClientLogin)
+	});
+	if let Some(purpose) = purpose {
+		let location =
+			finalize_login_redirect(&services, redirect_url, &user_id, Some(idp_id), purpose);
 		let response = SsoCallbackResponse { location, cookie: Some(cookie) };
 
 		return Ok(RumaResponse(response).into_response());
@@ -537,12 +534,15 @@ fn finalize_login_redirect(
 	redirect_url: Url,
 	user_id: &UserId,
 	provider_id: Option<&str>,
+	purpose: LoginTokenPurpose,
 ) -> String {
 	let login_token = utils::random_string(TOKEN_LENGTH);
-	let _login_token_expires_in =
-		services
-			.users
-			.create_login_token_with_provider(user_id, &login_token, provider_id);
+	let _login_token_expires_in = services.users.create_login_token_with_provider(
+		user_id,
+		&login_token,
+		provider_id,
+		purpose,
+	);
 
 	append_login_token(redirect_url, &login_token)
 }
@@ -554,6 +554,16 @@ fn append_login_token(mut redirect_url: Url, login_token: &str) -> String {
 		.finish();
 
 	redirect_url.into()
+}
+
+fn parse_redirect_url(redirect_url: &str) -> Result<Url> {
+	redirect_url.parse().map_err(|e| {
+		err!(Request(InvalidParam(debug_warn!(
+			?e,
+			?redirect_url,
+			"Failed to parse redirect_url.",
+		))))
+	})
 }
 
 fn validate_redirect_url(redirect_url: &Url) -> Result {
@@ -571,22 +581,39 @@ fn validate_redirect_url(redirect_url: &Url) -> Result {
 	Ok(())
 }
 
-fn redirect_trusted(services: &Services, redirect_url: &Url) -> bool {
-	let allowed = &services
-		.config
-		.authentication
-		.oidc
-		.registration_allowed_redirect_hosts;
+fn internal_oidc_callback_purpose(
+	services: &Services,
+	redirect_url: &Url,
+) -> Option<LoginTokenPurpose> {
+	services.oauth.get_server().ok()?;
+	let client = services.config.well_known.client.as_ref()?;
 
-	let own_origin = services
-		.config
-		.well_known
-		.client
-		.as_ref()
-		.filter(|client| matches!(client.scheme(), "http" | "https"))
-		.is_some_and(|client| client.origin() == redirect_url.origin());
+	if !matches!(client.scheme(), "http" | "https")
+		|| !client.username().is_empty()
+		|| client.password().is_some()
+		|| client.query().is_some()
+		|| client.fragment().is_some()
+		|| !is_strict_plain_path(client.path())
+		|| client.origin() != redirect_url.origin()
+		|| !redirect_url.username().is_empty()
+		|| redirect_url.password().is_some()
+		|| redirect_url.fragment().is_some()
+		|| !is_strict_plain_path(redirect_url.path())
+		|| redirect_url.path().contains("//")
+		|| redirect_url
+			.query_pairs()
+			.any(|(k, _)| k.eq_ignore_ascii_case("loginToken"))
+	{
+		return None;
+	}
 
-	own_origin || redirect_allowlisted(allowed, redirect_url.as_str())
+	let base_path = client.path().trim_end_matches('/');
+	match redirect_url.path().strip_prefix(base_path)? {
+		| "/_tuwunel/oidc/_complete" => Some(LoginTokenPurpose::OidcAuthorize),
+		| "/_tuwunel/oidc/account_callback" => Some(LoginTokenPurpose::OidcAccount),
+		| "/_tuwunel/oidc/device_callback" => Some(LoginTokenPurpose::OidcDevice),
+		| _ => None,
+	}
 }
 
 fn confirm_login_redirect(
@@ -599,7 +626,13 @@ fn confirm_login_redirect(
 	let user = escape_template_value(user_id.as_str());
 	let login_target = display_login_target(redirect_url.clone());
 	let target = escape_template_value(&login_target);
-	let location = finalize_login_redirect(services, redirect_url, user_id, Some(provider_id));
+	let location = finalize_login_redirect(
+		services,
+		redirect_url,
+		user_id,
+		Some(provider_id),
+		LoginTokenPurpose::ClientLogin,
+	);
 	let location = escape_template_value(&location);
 	let html = CONFIRM_HTML
 		.replace("{user}", &user)

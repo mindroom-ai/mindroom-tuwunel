@@ -22,6 +22,7 @@ use tuwunel_core::{
 use tuwunel_service::{
 	Services,
 	oauth::{Provider, SESSION_ID_LENGTH, Session, UserInfo},
+	users::LoginTokenPurpose,
 };
 
 use super::{super::TOKEN_LENGTH, complete_sso_session};
@@ -469,9 +470,10 @@ pub(crate) async fn native_apple_login_route(
 
 	let (user_id, _) = complete_sso_session(&services, &provider, session, userinfo).await?;
 	let login_token = utils::random_string(TOKEN_LENGTH);
-	let expires_in_ms = services
-		.users
-		.create_login_token(&user_id, &login_token);
+	let expires_in_ms =
+		services
+			.users
+			.create_login_token(&user_id, &login_token, LoginTokenPurpose::ClientLogin);
 
 	Ok((StatusCode::OK, Json(NativeAppleLoginResponse { login_token, expires_in_ms })))
 }

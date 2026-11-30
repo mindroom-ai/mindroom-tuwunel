@@ -67,8 +67,9 @@ redaction of send_join events), #66 (the federated receipt path), #67
 #103 (on upstream's knock member skip), #88 (test only), #89 and #90 (on
 upstream's rewritten sliding sync fold and profile merge). The legacy SSO
 callback now uses upstream's Continue page, which trusts only the
-`well_known.client` origin and `oidc_registration_allowed_redirect_hosts`; the
-fork's `sso_trusted_redirect_hosts` option is gone.
+`well_known.client` origin and `oidc_registration_allowed_redirect_hosts`
+(narrowed later; see [SSO redirect scopes and single-use login tokens](#sso-redirect-scopes-and-single-use-login-tokens));
+the fork's `sso_trusted_redirect_hosts` option is gone.
 See the [v1.9.4 rebase record](docs/rebase-v1.9.4-2026-10-11.md).
 
 On upstream `main` (`8c6c4a210`), upstream contains 13 more of the fork's
@@ -138,6 +139,24 @@ highest available core ID (`986f447cd`), a Playwright Dockerfile tweak
 (through `#192`) replay unchanged with no conflicts, no drops, and no code
 adaptations; the CI formatter pin stays `nightly-2026-11-20`.
 See the [v2.1.0 rebase record](docs/rebase-v2.1.0-2026-11-25.md).
+
+## SSO redirect scopes and single-use login tokens
+
+Same-origin Matrix SSO only skips confirmation for the exact built-in OIDC
+callbacks, unless an operator explicitly allows other redirects.
+`authentication.oidc.registration_allowed_redirect_hosts` accepts exact URL
+paths and terminal `/*` prefixes as well as existing host and private-use
+scheme rules. Path-scoped rules apply to dynamic OIDC registration and approval
+waivers too. Startup and reload warn about malformed entries and rules trusting
+all paths on `well_known.client`.
+
+Single-use login tokens are redeemable only by their issuing flow: Matrix
+login, OIDC authorization completion, OIDC account management, or OIDC device
+approval. The SSO session format is unchanged, and OIDC completion does not
+add a provider-branch check. Sign-ins holding an unspent token from before the
+upgrade must restart; established sessions are unaffected. Rolling back to an
+older release binary stops enforcing the purpose check on unexpired tokens
+until `authentication.login.token_ttl` elapses.
 
 ## How To Inspect
 - Fork commits: `git log --reverse --oneline <upstream-base>..HEAD`

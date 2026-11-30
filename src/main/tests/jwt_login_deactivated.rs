@@ -15,7 +15,10 @@ use tuwunel_core::{
 	jwt::{EncodingKey, Header, encode},
 	ruma::UserId,
 };
-use tuwunel_service::{Services, users::DeactivationReason};
+use tuwunel_service::{
+	Services,
+	users::{DeactivationReason, LoginTokenPurpose},
+};
 
 use self::{
 	appservice::{Bridge, register_appservice},
@@ -149,9 +152,11 @@ async fn token_login_refuses_deactivated(
 	base: &str,
 	deactivated: &UserId,
 ) -> Result {
-	_ = services
-		.users
-		.create_login_token(deactivated, LOGIN_TOKEN);
+	_ = services.users.create_login_token(
+		deactivated,
+		LOGIN_TOKEN,
+		LoginTokenPurpose::ClientLogin,
+	);
 
 	let token_login = json!({"type": "m.login.token", "token": LOGIN_TOKEN});
 	let (status, body) = login(services, base, &token_login).await?;

@@ -66,8 +66,7 @@ pub(crate) async fn registration_route(
 		return Ok(error.into_response());
 	}
 
-	// Redirect allowlist (RFC 7591): every redirect_uri must name a listed host,
-	// or a listed private-use scheme when it carries no host.
+	// Redirect allowlist (RFC 7591): every redirect_uri must match a listed rule.
 	let allowed = &config
 		.authentication
 		.oidc
@@ -80,7 +79,7 @@ pub(crate) async fn registration_route(
 			.all(|uri| redirect_allowlisted(allowed, uri))
 	{
 		return Err!(Request(Forbidden(
-			"A redirect_uri host or scheme is not in the registration allowlist"
+			"A redirect_uri does not match the registration allowlist"
 		)));
 	}
 

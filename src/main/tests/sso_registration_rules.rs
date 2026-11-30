@@ -48,6 +48,7 @@ use tuwunel_core::{
 use tuwunel_service::{
 	Services,
 	oauth::{fallback_localpart, unique_id_sub},
+	users::LoginTokenPurpose,
 };
 
 use self::{
@@ -1332,7 +1333,10 @@ async fn signed_in(services: &Services, response: &Response) -> Result<OwnedUser
 
 	services
 		.users
-		.find_from_login_token(&parameter(&destination, "loginToken"))
+		.find_from_login_token(
+			&parameter(&destination, "loginToken"),
+			LoginTokenPurpose::ClientLogin,
+		)
 		.await
 }
 

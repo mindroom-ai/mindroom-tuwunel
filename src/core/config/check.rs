@@ -31,6 +31,7 @@ use crate::{
 		string::{equals_any, is_namespaced_id, is_opaque_id},
 		sys::storage::{Filesystem, filesystem_from_path},
 		time::timepoint_from_now,
+		url::RedirectRule,
 	},
 	warn,
 };
@@ -149,6 +150,7 @@ pub fn check(config: &Config) -> Result {
 	}
 	warn_oidc_registration_token(config);
 	warn_oidc_client_approval(config);
+	warn_oidc_redirect_allowlist(config);
 	warn_native_auth_without_sign_in(config);
 	check_media_providers(config)?;
 	check_well_known_support_contact_validity(config)?;
@@ -1254,6 +1256,37 @@ fn warn_oidc_client_approval(config: &Config) {
 			 in authentication.oidc.registration_allowed_redirect_hosts, which waives the \
 			 prompt for them alone."
 		);
+	}
+}
+
+fn warn_oidc_redirect_allowlist(config: &Config) {
+	for (index, entry) in config
+		.authentication
+		.oidc
+		.registration_allowed_redirect_hosts
+		.iter()
+		.enumerate()
+	{
+		let Some(rule) = RedirectRule::parse(entry) else {
+			warn!(
+				index = index.saturating_add(1),
+				"Ignoring malformed entry in \
+				 authentication.oidc.registration_allowed_redirect_hosts."
+			);
+			continue;
+		};
+		if config
+			.well_known
+			.client
+			.as_ref()
+			.is_some_and(|client| rule.covers_origin(client))
+		{
+			warn!(
+				"OIDC redirect allowlist entry {entry:?} trusts every path on well_known.client \
+				 for silent SSO redirects and OIDC approval waivers. Prefer a path-scoped entry \
+				 such as https://<host>/login/* or https://<host>/."
+			);
+		}
 	}
 }
 

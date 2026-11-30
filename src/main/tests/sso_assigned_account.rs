@@ -52,7 +52,7 @@ use tuwunel_database::Cbor;
 use tuwunel_service::{
 	Services,
 	oauth::{Session, UserInfo, fallback_localpart, unique_id_sub},
-	users::{DeactivationReason, PASSWORD_SENTINEL, Register},
+	users::{DeactivationReason, LoginTokenPurpose, PASSWORD_SENTINEL, Register},
 };
 
 use self::fixture::boot;
@@ -1464,7 +1464,10 @@ async fn signed_in(services: &Services, response: &Response) -> Result<OwnedUser
 
 	services
 		.users
-		.find_from_login_token(&parameter(&destination, "loginToken"))
+		.find_from_login_token(
+			&parameter(&destination, "loginToken"),
+			LoginTokenPurpose::ClientLogin,
+		)
 		.await
 }
 

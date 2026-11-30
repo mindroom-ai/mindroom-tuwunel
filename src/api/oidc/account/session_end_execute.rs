@@ -10,9 +10,9 @@ use tuwunel_core::{
 		stream::{IterStream, automatic_width},
 	},
 };
-use tuwunel_service::Services;
+use tuwunel_service::{Services, users::LoginTokenPurpose};
 
-use super::{ACCOUNT_HEAD, consume_login_token, selected_sessions, session_items};
+use super::{ACCOUNT_HEAD, consume_login_token_with_provider, selected_sessions, session_items};
 
 /// Signs out the selected sessions.
 ///
@@ -28,7 +28,12 @@ pub(super) async fn session_end_execute_html(
 ) -> Result<String> {
 	let sessions = selected_sessions(services, user_id, device_ids).await?;
 
-	consume_login_token(services, Some(login_token)).await?;
+	consume_login_token_with_provider(
+		services,
+		Some(login_token),
+		LoginTokenPurpose::OidcAccount,
+	)
+	.await?;
 
 	sessions
 		.iter()

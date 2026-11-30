@@ -2,7 +2,8 @@ use std::{collections::BTreeMap, iter::once, sync::Arc, time::Duration};
 
 use futures::{StreamExt, TryStreamExt, future::join, pin_mut, poll};
 use ruma::{
-	DeviceId, OneTimeKeyAlgorithm, OneTimeKeyId, OwnedOneTimeKeyId, UInt, UserId, device_id,
+	DeviceId, OneTimeKeyAlgorithm, OneTimeKeyId, OwnedOneTimeKeyId, OwnedUserId, UInt, UserId,
+	device_id,
 	encryption::OneTimeKey,
 	serde::{Base64, Raw, base64::Standard},
 	signatures::{Ed25519KeyPair, KeyPair, to_canonical_json_string_for_signing},
@@ -10,10 +11,17 @@ use ruma::{
 };
 use serde_json::{Value, from_value, json};
 use tokio::{sync::Notify, time::sleep};
-use tuwunel_core::{Config, Result, config::Figment, utils::to_canonical_object};
-use tuwunel_database::{Cbor, Deserialized, Json, Map, serialize_key};
+use tuwunel_core::{
+	Config, Result, config::Figment, http::StatusCode, utils::to_canonical_object,
+};
+use tuwunel_database::{
+	Cbor, Deserialized, Json, Map, deserialize_from_slice, serialize_key, serialize_to_vec,
+};
 
-use super::{BrowserSession, DeactivationReason, PASSWORD_SENTINEL, Service, device::DeviceLock};
+use super::{
+	BrowserSession, DeactivationReason, LoginProviderId, LoginTokenPurpose, PASSWORD_SENTINEL,
+	Service, device::DeviceLock,
+};
 use crate::{
 	Services,
 	oauth::Session,
@@ -26,6 +34,109 @@ const NEW_PASSWORD: &str = "new password";
 
 type OneTimeKeys = BTreeMap<OwnedOneTimeKeyId, Raw<OneTimeKey>>;
 type Row = (Vec<u8>, Vec<u8>);
+
+#[test]
+fn login_token_rows_decode_purposes_and_legacy_rows() -> Result {
+	type Row = (u64, OwnedUserId, Option<LoginProviderId>, Option<u8>);
+	let user = user_id!("@user:example.test");
+	let expires = u64::MAX;
+
+	for (purpose, tag) in [
+		(LoginTokenPurpose::ClientLogin, 1),
+		(LoginTokenPurpose::OidcAuthorize, 2),
+		(LoginTokenPurpose::OidcAccount, 3),
+		(LoginTokenPurpose::OidcDevice, 4),
+	] {
+		for provider in [None, Some("example-provider")] {
+			let data = serialize_to_vec((expires, user, provider, purpose.as_u8()))?;
+			let row: Row = deserialize_from_slice(&data)?;
+			assert_eq!(row.0, expires);
+			assert_eq!(row.1, user);
+			assert_eq!(row.2.as_deref(), provider);
+			assert_eq!(row.3, Some(tag));
+		}
+	}
+
+	for (data, provider) in [
+		(serialize_to_vec((expires, user))?, None),
+		(
+			serialize_to_vec((expires, user, Some("example-provider")))?,
+			Some("example-provider"),
+		),
+	] {
+		let row: Row = deserialize_from_slice(&data)?;
+		assert_eq!(row.2.as_deref(), provider);
+		assert_eq!(row.3, None);
+	}
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn login_token_rejection_checks_scope_without_spending_live_tokens() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+	let users = &fixture.services.users;
+	let rows = &users.db.logintoken_expiresatuserid;
+	let user = user_id!("@user:example.test");
+	let client = LoginTokenPurpose::ClientLogin;
+	let device = LoginTokenPurpose::OidcDevice;
+
+	rows.raw_put("legacy-two", (u64::MAX, user));
+	rows.raw_put("legacy-three", (u64::MAX, user, Some("example-provider")));
+	rows.raw_put("unknown", (u64::MAX, user, None::<&str>, 99_u8));
+	_ = users.create_login_token(user, "device", device);
+
+	for token in ["legacy-two", "legacy-three", "unknown", "device"] {
+		for error in [
+			users
+				.peek_login_token(token, client)
+				.await
+				.expect_err("peek refused"),
+			users
+				.find_from_login_token(token, client)
+				.await
+				.expect_err("consume refused"),
+		] {
+			assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+			assert!(
+				error
+					.sanitized_message()
+					.ends_with(": Login token is unrecognised")
+			);
+		}
+		assert!(rows.get(token).await.is_ok(), "live token must not be removed");
+	}
+	assert_eq!(
+		users
+			.find_from_login_token("device", device)
+			.await?,
+		user
+	);
+	users
+		.peek_login_token("device", device)
+		.await
+		.expect_err("consumed device token");
+
+	for (token, purpose, message) in [
+		("expired-mismatch", client, "Login token is unrecognised"),
+		("expired-match", device, "Login token is expired"),
+	] {
+		rows.raw_put(token, (0_u64, user, None::<&str>, device.as_u8()));
+		let error = users
+			.find_from_login_token(token, purpose)
+			.await
+			.expect_err("expired token");
+		assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+		assert!(error.sanitized_message().ends_with(message));
+		rows.get(token)
+			.await
+			.expect_err("expired row removed");
+	}
+
+	Ok(())
+}
 
 #[tokio::test]
 async fn deactivation_before_password_change_rejects_write() -> Result {

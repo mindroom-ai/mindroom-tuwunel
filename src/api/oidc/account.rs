@@ -34,7 +34,7 @@ use tuwunel_core::{
 		stream::{IterStream, WidebandExt},
 	},
 };
-use tuwunel_service::Services;
+use tuwunel_service::{Services, users::LoginTokenPurpose};
 use url::Url;
 
 use self::{
@@ -47,7 +47,10 @@ use self::{
 	session_list::sessions_list_html,
 	session_view::session_view_html,
 };
-use super::{consume_login_token, peek_login_token, sso_redirect_url, url_encode};
+use super::{
+	consume_login_token_with_provider, peek_login_token_with_provider, sso_redirect_url,
+	url_encode,
+};
 
 pub(crate) static ACCOUNT_MANAGEMENT_ACTIONS_SUPPORTED: &[&str] = &[
 	"org.matrix.profile",
@@ -265,10 +268,12 @@ async fn handle_account_callback(
 
 	// A GET peeks so its page can embed the token, and a POST consumes it; a sign-out
 	// consumes only once its selection resolves, so a refused one keeps the token.
-	let user_id = match method {
+	let purpose = LoginTokenPurpose::OidcAccount;
+	let login = match method {
 		| Method::POST if action != "org.matrix.session_end" =>
-			consume_login_token(services, login_token).await?,
-		| Method::GET | Method::POST => peek_login_token(services, login_token).await?,
+			consume_login_token_with_provider(services, login_token, purpose).await?,
+		| Method::GET | Method::POST =>
+			peek_login_token_with_provider(services, login_token, purpose).await?,
 		| _ =>
 			return Err!(HttpJson(METHOD_NOT_ALLOWED, {
 				"errcode": "M_UNRECOGNIZED",
@@ -276,6 +281,7 @@ async fn handle_account_callback(
 			})),
 	};
 
+	let user_id = login.user_id;
 	let login_token = login_token.unwrap_or_default();
 
 	match action {
