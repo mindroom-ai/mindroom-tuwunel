@@ -64,6 +64,10 @@ pub struct Session {
 	/// with this session.
 	pub idp_id: Option<String>,
 
+	/// Provider that started this sign-in, carried by later grants in the chain.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub chain_start_idp_id: Option<String>,
+
 	/// Session ID used as the index key for this session itself.
 	pub sess_id: Option<SessionId>,
 

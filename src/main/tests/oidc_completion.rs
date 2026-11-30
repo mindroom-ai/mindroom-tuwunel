@@ -12,6 +12,9 @@ mod browser_session;
 #[path = "oidc_completion/session_selection.rs"]
 mod session_selection;
 
+#[path = "oidc_completion/token_purpose.rs"]
+mod token_purpose;
+
 use std::{iter::once, net::TcpListener, time::Duration};
 
 use futures::{
@@ -35,8 +38,10 @@ use tuwunel_service::{
 };
 
 use self::{
-	browser_session::browser_session, client::wait_until_ready,
+	browser_session::browser_session,
+	client::wait_until_ready,
 	session_selection::session_selection,
+	token_purpose::{serve_provider, token_purpose},
 };
 
 struct Case<'a> {
@@ -55,13 +60,20 @@ const STATE: &str = "state&<quoted>\"'";
 fn native_completion_ends_form_navigation() -> Result {
 	let listener = TcpListener::bind(("127.0.0.1", 0))?;
 	let port = listener.local_addr()?.port();
+	let base = format!("http://127.0.0.1:{port}");
+	let provider = TcpListener::bind(("127.0.0.1", 0))?;
+	let issuer = format!("http://{}", provider.local_addr()?);
+
+	provider.set_nonblocking(true)?;
+
 	let args = Args::default_test(&["fresh", "cleanup"])
 		.with_loopback_listener(port)
 		.with_option("listening=true")
 		.with_option("http.ip_source=\"x_real_ip\"")
-		.with_option("well_known.client=\"https://localhost\"")
+		.with_option(format!("well_known.client=\"{base}\""))
 		.with_option("registration.enable=true")
 		.with_option(format!("registration.token=\"{REGISTRATION_TOKEN}\""))
+		.with_option("authentication.login.single_sso=false")
 		.with_option("authentication.oidc.native_auth=true")
 		.with_option("authentication.oidc.require_pkce=false")
 		.with_option("authentication.oidc.require_client_approval=true")
@@ -78,19 +90,23 @@ fn native_completion_ends_form_navigation() -> Result {
 
 	let args = [("first", "First SSO"), ("second", "Second SSO")]
 		.into_iter()
-		.fold(args, with_provider);
+		.fold(args, |args, provider| with_provider(args, provider, &issuer));
 
 	let runtime = Runtime::new(Some(&args))?;
 	let server = Server::new(Some(&args), Some(&runtime))?;
 
 	runtime.block_on(async {
 		let services = async_start(&server).await?;
-		let base = format!("http://127.0.0.1:{port}");
 
 		drop(listener);
 
 		let exercise = async {
-			let outcome = exercise(&services, &base).await;
+			let check = exercise(&services, &base);
+			pin_mut!(check);
+			let outcome = tokio::select! {
+				outcome = check => outcome,
+				outcome = serve_provider(provider, issuer) => outcome,
+			};
 			let shutdown = server.server.shutdown();
 
 			outcome.and(shutdown)
@@ -106,14 +122,14 @@ fn native_completion_ends_form_navigation() -> Result {
 	})
 }
 
-fn with_provider(args: Args, (brand, name): (&str, &str)) -> Args {
+fn with_provider(args: Args, (brand, name): (&str, &str), issuer: &str) -> Args {
 	let option = |key: &str, value: &str| format!("identity_provider.{brand}.{key}=\"{value}\"");
 
 	args.with_option(option("client_id", &format!("{brand}-idp")))
 		.with_option(option("client_secret", "test-secret"))
 		.with_option(option("brand", brand))
 		.with_option(option("name", name))
-		.with_option(option("issuer_url", &format!("https://{brand}.invalid")))
+		.with_option(option("issuer_url", issuer))
 }
 
 async fn exercise(services: &Services, base: &str) -> Result {
@@ -148,9 +164,7 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	check_registration_claim(services, &client, base).await?;
 	concurrent_completion_only_once(services, &client, base).await?;
 	concurrent_authorization_code_exchange_is_single_use(services, &client, base, &user).await?;
-	stale_refusal_preserves_token(services, &client, base).await?;
-	check_completion_binding(services, &client, base, &user).await?;
-	check_cross_purpose_refusal(services, &client, base, &user).await?;
+	token_purpose(services, &client, base, &user).await?;
 	account_state(services, &client, base, &user).await?;
 	session_selection(services, &client, base, &user).await?;
 	browser_session(services, base, &user).await?;
@@ -595,7 +609,17 @@ async fn account_code(
 	redirect: &str,
 ) -> Result<String> {
 	let completion = login(client, base, client_id, redirect, "query").await?;
-	let response = approve(client, base, &completion, "approve").await?;
+
+	approve_for_code(client, base, &completion, redirect).await
+}
+
+async fn approve_for_code(
+	client: &Client,
+	base: &str,
+	completion: &Url,
+	redirect: &str,
+) -> Result<String> {
+	let response = approve(client, base, completion, "approve").await?;
 	let html = response.error_for_status()?.text().await?;
 	let destination = html
 		.split("href=\"")
@@ -947,188 +971,6 @@ async fn concurrent_completion_only_once(
 
 	assert_eq!(minted, 1, "only one concurrent completion may mint a code");
 	assert!(statuses.contains(&StatusCode::NOT_FOUND));
-
-	Ok(())
-}
-
-async fn stale_refusal_preserves_token(
-	services: &Services,
-	client: &Client,
-	base: &str,
-) -> Result {
-	let user = UserId::parse_with_server_name(USERNAME, services.globals.server_name())?;
-	let token = "oidc-stale-refusal-token";
-	let fields = [("oidc_req_id", "stale"), ("loginToken", token), ("action", "deny")];
-
-	_ = services
-		.users
-		.create_login_token(&user, token, LoginTokenPurpose::OidcAuthorize);
-
-	let refused = post_form(client, base, "_complete", &fields).await?;
-	assert_eq!(refused.status(), StatusCode::NOT_FOUND);
-	assert_eq!(
-		services
-			.users
-			.find_from_login_token(token, LoginTokenPurpose::OidcAuthorize)
-			.await?,
-		user
-	);
-
-	Ok(())
-}
-
-async fn check_completion_binding(
-	services: &Services,
-	client: &Client,
-	base: &str,
-	user: &UserId,
-) -> Result {
-	let purpose = LoginTokenPurpose::OidcAuthorize;
-	let redirect = "https://example.test/login";
-	let client_id = register_client(services, redirect).await?;
-	let req_id = new_native_request(client, base, &client_id, redirect).await?;
-	let unbound = peek_request(services, &req_id).await?;
-	let oidc = services.oauth.get_server()?;
-	let local = AuthRequest {
-		local_auth_selected: true,
-		..unbound.clone()
-	};
-	let upstream = AuthRequest {
-		idp_id: Some("first-idp".to_owned()),
-		..unbound.clone()
-	};
-	let url = format!("{base}/_tuwunel/oidc/_complete");
-	let token = "oidc-branch-token";
-	let query = [("oidc_req_id", req_id.as_str()), ("loginToken", token)];
-
-	for (request, provider) in [
-		(&unbound, None),
-		(&local, Some("first-idp")),
-		(&upstream, None),
-		(&upstream, Some("second-idp")),
-	] {
-		oidc.store_auth_request(&req_id, request);
-		_ = services
-			.users
-			.create_login_token_with_provider(user, token, provider, purpose);
-		let response = client.get(&url).query(&query).send().await?;
-		assert_eq!(response.status(), StatusCode::FORBIDDEN);
-		for action in ["approve", "deny"] {
-			let response = client
-				.post(&url)
-				.form(&[query[0], query[1], ("action", action)])
-				.send()
-				.await?;
-			assert_eq!(response.status(), StatusCode::FORBIDDEN);
-		}
-		assert_eq!(peek_request(services, &req_id).await?, *request);
-		assert_eq!(
-			services
-				.users
-				.find_from_login_token(token, purpose)
-				.await?,
-			user
-		);
-	}
-
-	let original = Config::clone(&services.server.config);
-	let mut chained = original.clone();
-	chained.authentication.login.single_sso = true;
-	services.config.replace(chained)?;
-	_ = services
-		.users
-		.create_login_token_with_provider(user, token, Some("second-idp"), purpose);
-	let response = client.get(&url).query(&query).send().await?;
-	assert_eq!(response.status(), StatusCode::OK);
-	assert!(
-		response
-			.text()
-			.await?
-			.contains("Authorize application")
-	);
-	let response = client
-		.post(&url)
-		.form(&[query[0], query[1], ("action", "deny")])
-		.send()
-		.await?;
-	assert_eq!(response.status(), StatusCode::OK);
-	services
-		.users
-		.peek_login_token(token, purpose)
-		.await
-		.expect_err("denied login token consumed");
-	peek_request(services, &req_id)
-		.await
-		.expect_err("denied request retired");
-	services.config.replace(original)?;
-
-	Ok(())
-}
-
-async fn check_cross_purpose_refusal(
-	services: &Services,
-	client: &Client,
-	base: &str,
-	user: &UserId,
-) -> Result {
-	use LoginTokenPurpose::{ClientLogin, OidcAccount, OidcAuthorize, OidcDevice};
-
-	let redirect = "https://example.test/login/purpose";
-	let client_id = register_client(services, redirect).await?;
-	let completion = login(client, base, &client_id, redirect, "query").await?;
-	let req_id = parameter(&completion, "oidc_req_id");
-	let oidc = services.oauth.get_server()?;
-	let grant = oidc.create_device_grant(&client_id, "openid");
-	let client = Client::builder()
-		.default_headers(
-			once((HeaderName::from_static("x-real-ip"), HeaderValue::from_static("127.0.0.66")))
-				.collect(),
-		)
-		.build()?;
-	let token = "oidc-purpose-test";
-
-	for purpose in [ClientLogin, OidcAuthorize, OidcAccount, OidcDevice] {
-		_ = services
-			.users
-			.create_login_token(user, token, purpose);
-		for (expected, route, key, value) in [
-			(OidcAuthorize, "_complete", "oidc_req_id", req_id.as_str()),
-			(OidcAccount, "account_callback", "action", "org.matrix.profile"),
-			(OidcDevice, "device_callback", "user_code", grant.user_code.as_str()),
-		] {
-			if expected != purpose {
-				let response = client
-					.get(format!("{base}/_tuwunel/oidc/{route}"))
-					.query(&[(key, value), ("loginToken", token)])
-					.send()
-					.await?;
-				assert_eq!(response.status(), StatusCode::FORBIDDEN, "{purpose:?} at {route}");
-			}
-		}
-		let matrix = client
-			.post(format!("{base}/_matrix/client/v3/login"))
-			.json(&json!({"type": "m.login.token", "token": token}))
-			.send()
-			.await?;
-		if purpose == ClientLogin {
-			assert_eq!(matrix.status(), StatusCode::OK);
-			services
-				.users
-				.peek_login_token(token, purpose)
-				.await
-				.expect_err("Matrix login consumed its token");
-		} else {
-			assert_eq!(matrix.status(), StatusCode::FORBIDDEN, "{purpose:?} at Matrix login");
-			assert_eq!(
-				services
-					.users
-					.find_from_login_token(token, purpose)
-					.await?,
-				user
-			);
-		}
-	}
-	peek_request(services, &req_id).await?;
 
 	Ok(())
 }

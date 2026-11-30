@@ -99,8 +99,7 @@ enum RedirectRule<'a> {
 
 impl<'a> RedirectRule<'a> {
 	fn parse(entry: &'a str) -> Option<Self> {
-		if entry.starts_with("https://") || entry.starts_with("http://") {
-			let (authority, path) = raw_http_authority_and_path(entry)?;
+		if let Some((authority, path)) = raw_http_authority_and_path(entry) {
 			let plain = path.strip_suffix("/*").unwrap_or(path);
 			if !path.starts_with('/') || plain.contains('*') || !is_strict_plain_path(plain) {
 				return None;
@@ -272,13 +271,16 @@ pub fn is_plain_path(path: &str) -> bool {
 }
 
 /// Whether a plain path stays within its path scope after proxy decoding.
+///
+/// Some proxies strip semicolon path parameters before routing.
 #[must_use]
 pub fn is_strict_plain_path(path: &str) -> bool {
 	is_plain_path(path)
+		&& !path.contains(';')
 		&& path.split('%').skip(1).all(|encoded| {
 			encoded.get(..2).is_some_and(|octet| {
 				octet.bytes().all(|b| b.is_ascii_hexdigit())
-					&& !["2f", "5c", "2e", "25", "00"]
+					&& !["2f", "5c", "2e", "25", "00", "3b"]
 						.iter()
 						.any(|forbidden| octet.eq_ignore_ascii_case(forbidden))
 			})
@@ -507,7 +509,7 @@ mod tests {
 			("/", "/#/login", true),
 			("/", "/?x=1", true),
 			("/", "//", false),
-			("/", "/reports/public/example/", false),
+			("/", "/other/example/", false),
 			("/login", "/login", true),
 			("/login", "/login/", false),
 			("/login", "/Login", false),
@@ -550,13 +552,31 @@ mod tests {
 	}
 
 	#[test]
+	fn scoped_redirects_reject_semicolon_path_parameters() {
+		let rules = ["https://example.com/*".to_owned()];
+		for path in [
+			"/login/..;x/other",
+			"/login/.;/other",
+			"/login/..%3bx/other",
+			"/login/..%3Bx/other",
+			"/login;param/other",
+		] {
+			let uri = format!("https://example.com{path}");
+			assert!(!valid_redirect_allowlist_entry(&uri), "{uri}");
+			assert!(!redirect_allowlisted(&rules, &uri), "{uri}");
+		}
+	}
+
+	#[test]
 	fn scoped_redirects_match_the_scheme_and_port() {
 		for (rule, target, matched) in [
+			("HtTpS://example.com/Cb", "hTtPs://example.com/Cb", true),
+			("HtTpS://example.com/Cb", "hTtPs://example.com/cb", false),
 			("https://chat.example.com/cb", "https://chat.example.com:443/cb", true),
 			("https://chat.example.com/cb", "https://chat.example.com:8443/cb", false),
 			("https://chat.example.com:8443/cb", "https://chat.example.com:8443/cb", true),
 			("http://localhost/cb", "https://localhost/cb", false),
-			("http://localhost/cb", "http://localhost:49152/cb", true),
+			("HtTp://localhost/cb", "hTtP://localhost:49152/cb", true),
 			("http://127.0.0.1/cb", "http://127.0.0.1:49152/cb", true),
 			("http://[::1]/cb", "http://[::1]:49152/cb", true),
 			("http://[::1]:80/cb", "http://[::1]:49152/cb", false),

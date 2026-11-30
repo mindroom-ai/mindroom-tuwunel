@@ -290,6 +290,10 @@ port must match, except that a loopback HTTP entry without an explicit port
 allows any port. A bare host still covers all HTTPS paths and ports for that
 host, and allows HTTP for loopback hosts.
 
+Ordinary dynamic client registration rejects nondefault ports in loopback
+redirect URIs, so use a portless rule like `http://localhost/cb` to allowlist
+a specific loopback callback path for registration.
+
 Replace any older bare private-use scheme entry with the colon-suffixed form
 rather than keeping both, because a bare entry matches an `https` host of the
 same name.

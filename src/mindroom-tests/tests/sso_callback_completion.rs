@@ -12,7 +12,7 @@ mod tests {
 	};
 
 	use axum::{
-		Json, Router, body::Body, http::StatusCode as AxumStatus, response::Response,
+		Extension, Json, Router, body::Body, http::StatusCode as AxumStatus, response::Response,
 		routing::any,
 	};
 	use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as b64};
@@ -34,6 +34,8 @@ mod tests {
 
 	use super::support::{Harness, api_router};
 
+	const LOGIN_REDIRECT: &str = "https%3A%2F%2Fclient.example.test%2Flogin%2Fdone";
+
 	/// Pin the branches of `complete_sso_session` that the new-user happy path
 	/// in `apple_userinfo_fallback` does not reach. `complete_sso_session` is
 	/// the helper extracted during the upstream-main rebase so the browser SSO
@@ -54,7 +56,11 @@ mod tests {
 		])?;
 
 		// Scenario A: re-login reuses the identity and deletes the prior session.
-		let reuse = harness.mock_server(idp_router("sub-reuse", "reuseone@example.test"))?;
+		let token_requested = Arc::new(AtomicBool::new(false));
+		let reuse = harness.mock_server(
+			idp_router("sub-reuse", "reuseone@example.test")
+				.layer(Extension(token_requested.clone())),
+		)?;
 		// Scenario B: an admin-deactivated account is rejected on re-login.
 		let admin = harness.mock_server(idp_router("sub-admin", "reusetwo@example.test"))?;
 		// Scenario C: a self-deactivated account is reactivated on re-login.
@@ -85,9 +91,12 @@ mod tests {
 			let (state, _guard) = tuwunel_api::router::state::create(services.clone());
 			let router = api_router(&services.server).with_state(state);
 
+			reject_legacy_redirect(&services, &router, &token_requested).await?;
+
 			// --- Scenario A: identity reuse + previous-session deletion --------
 			let reuse_user = user_id!("@reuseone:localhost");
 			let (sess1, status1, location1) = drive_login(&router, "reuse-client").await;
+			assert!(token_requested.load(Ordering::Acquire), "valid callback exchanges code");
 			assert_eq!(status1, StatusCode::FOUND, "first login should complete: {location1:?}");
 			assert!(has_login_token(location1.as_ref()), "first login should mint a loginToken");
 			assert!(services.users.exists(reuse_user).await, "first login should register");
@@ -316,6 +325,47 @@ mod tests {
 		result
 	}
 
+	async fn reject_legacy_redirect(
+		services: &Services,
+		router: &Router,
+		token_requested: &AtomicBool,
+	) -> Result {
+		let client = "reuse-client";
+		let (sess_id, grant_cookie) = start_login(router, client, LOGIN_REDIRECT).await;
+		let stored = &services.db["oauthid_session"];
+		let mut legacy = stored.get(&sess_id).await?.to_vec();
+		// The old CBOR record stored the URL string under an equal-length key.
+		let key = b"redirect_uri";
+		let offset = legacy
+			.windows(key.len())
+			.position(|bytes| bytes == key)
+			.expect("redirect_uri field in grant session");
+		legacy[offset..][..key.len()].copy_from_slice(b"redirect_url");
+		stored.insert(&sess_id, &legacy);
+		assert!(
+			services
+				.oauth
+				.sessions
+				.get(&sess_id)
+				.await?
+				.redirect_uri
+				.is_none()
+		);
+
+		let response = finish_login(router, client, &sess_id, &grant_cookie).await;
+		assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+		assert!(!response.headers().contains_key(header::LOCATION));
+		assert!(!token_requested.load(Ordering::Acquire), "must not exchange the code");
+		assert!(
+			!services
+				.users
+				.exists(user_id!("@reuseone:localhost"))
+				.await
+		);
+		assert_eq!(stored.get(&sess_id).await?.as_ref(), legacy.as_slice());
+		Ok(())
+	}
+
 	async fn check_redirect_scopes(services: &Services, router: &Router) -> Result {
 		use LoginTokenPurpose::{ClientLogin, OidcAccount, OidcAuthorize, OidcDevice};
 
@@ -346,11 +396,11 @@ mod tests {
 		}
 
 		for path in [
-			"/reports/public/example/",
+			"/other/example/",
 			"/login",
 			"/login-elsewhere",
 			"/pages/../login/example",
-			"/login/../reports/public/example/",
+			"/login/../other/example/",
 			"/base/pages/../_tuwunel/oidc/_complete",
 			"/base\\_tuwunel/oidc/_complete",
 			"/base//_tuwunel/oidc/_complete",
@@ -396,7 +446,7 @@ mod tests {
 	/// Drive one full redirect -> callback for `client` to the allowlisted HTTPS
 	/// test redirect URL and return `(sess_id, callback_status, callback_location)`.
 	async fn drive_login(router: &Router, client: &str) -> (String, StatusCode, Option<String>) {
-		drive_login_to(router, client, "https%3A%2F%2Fclient.example.test%2Flogin%2Fdone").await
+		drive_login_to(router, client, LOGIN_REDIRECT).await
 	}
 
 	/// Drive one full redirect -> callback for `client` with an explicit
@@ -422,6 +472,16 @@ mod tests {
 		client: &str,
 		encoded_redirect_url: &str,
 	) -> (String, Response) {
+		let (sess_id, grant_cookie) = start_login(router, client, encoded_redirect_url).await;
+		let response = finish_login(router, client, &sess_id, &grant_cookie).await;
+		(sess_id, response)
+	}
+
+	async fn start_login(
+		router: &Router,
+		client: &str,
+		encoded_redirect_url: &str,
+	) -> (String, String) {
 		let response = router
 			.clone()
 			.oneshot(
@@ -466,7 +526,16 @@ mod tests {
 			.expect("cookie name=value pair")
 			.to_owned();
 
-		let response = router
+		(sess_id, grant_cookie)
+	}
+
+	async fn finish_login(
+		router: &Router,
+		client: &str,
+		sess_id: &str,
+		grant_cookie: &str,
+	) -> Response {
+		router
 			.clone()
 			.oneshot(
 				Request::builder()
@@ -475,15 +544,13 @@ mod tests {
 						"/_matrix/client/unstable/login/sso/callback/{client}?code=mock-code&\
 						 state={sess_id}",
 					))
-					.header(header::COOKIE, &grant_cookie)
+					.header(header::COOKIE, grant_cookie)
 					.header("X-Forwarded-For", "127.0.0.1")
 					.body(Body::empty())
 					.expect("valid request"),
 			)
 			.await
-			.expect("router response");
-
-		(sess_id, response)
+			.expect("router response")
 	}
 
 	/// Exchange the `loginToken` from a callback redirect at `/login` and return
@@ -570,9 +637,14 @@ mod tests {
 			)
 			.route(
 				"/token",
-				any(move || {
+				any(move |requested: Option<Extension<Arc<AtomicBool>>>| {
 					let token_response = token_response.clone();
-					async move { Json(token_response) }
+					async move {
+						if let Some(Extension(requested)) = requested {
+							requested.store(true, Ordering::Release);
+						}
+						Json(token_response)
+					}
 				}),
 			)
 			.route(

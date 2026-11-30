@@ -67,8 +67,9 @@ redaction of send_join events), #66 (the federated receipt path), #67
 #103 (on upstream's knock member skip), #88 (test only), #89 and #90 (on
 upstream's rewritten sliding sync fold and profile merge). The legacy SSO
 callback now uses upstream's Continue page, which trusts only the
-`well_known.client` origin and `oidc_registration_allowed_redirect_hosts`; the
-fork's `sso_trusted_redirect_hosts` option is gone.
+`well_known.client` origin and `oidc_registration_allowed_redirect_hosts`
+(narrowed later; see [SSO redirect scopes and single-use login tokens](#sso-redirect-scopes-and-single-use-login-tokens));
+the fork's `sso_trusted_redirect_hosts` option is gone.
 See the [v1.9.4 rebase record](docs/rebase-v1.9.4-2026-10-11.md).
 
 On upstream `main` (`8c6c4a210`), upstream contains 13 more of the fork's

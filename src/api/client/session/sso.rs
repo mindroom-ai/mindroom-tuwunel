@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_html_form::{from_str as from_form_str, to_string as to_form_string};
 use tuwunel_core::{
 	Err, Result, at,
+	config::IdentityProvider,
 	debug::INFO_SPAN_LEVEL,
 	debug_info, debug_warn, err, info, is_not_equal_to,
 	itertools::Itertools,
@@ -155,7 +156,7 @@ pub(crate) async fn sso_login_route(
 		.get_default_id()
 		.unwrap_or_default();
 
-	handle_sso_login(&services, &client, default_idp_id, redirect_url, None, action)
+	handle_sso_login(&services, &client, default_idp_id, None, redirect_url, None, action)
 		.map_ok(|response| sso_login::v3::Response {
 			location: response.location,
 			cookie: response.cookie,
@@ -187,13 +188,14 @@ pub(crate) async fn sso_login_with_provider_route(
 	let redirect_url = body.body.redirect_url;
 	let action = body.body.action;
 
-	handle_sso_login(&services, &client, idp_id, redirect_url, None, action).await
+	handle_sso_login(&services, &client, idp_id, None, redirect_url, None, action).await
 }
 
 async fn handle_sso_login(
 	services: &Services,
 	_client: &IpAddr,
 	idp_id: String,
+	chain_start_idp_id: Option<String>,
 	raw_redirect_uri: String,
 	user_id: Option<OwnedUserId>,
 	action: Option<SsoRedirectAction>,
@@ -266,6 +268,7 @@ async fn handle_sso_login(
 
 	let session = Session {
 		idp_id: Some(idp_id),
+		chain_start_idp_id,
 		sess_id: Some(sess_id.clone()),
 		redirect_uri: Some(raw_redirect_uri),
 		code_verifier: Some(code_verifier),
@@ -360,11 +363,7 @@ pub(crate) async fn sso_callback_route(
 
 	let (provider, session) = try_join(provider, session).await.log_err()?;
 	let idp_id = provider.id();
-	let next_idp_id = services
-		.oauth
-		.providers
-		.sso_chain_after(idp_id)
-		.next();
+	let next_idp_id = chain_next_idp_id(&services, idp_id);
 
 	if session.sess_id.as_deref() != Some(sess_id) {
 		return Err!(Request(Unauthorized("Session ID {sess_id:?} not recognized.")));
@@ -383,6 +382,12 @@ pub(crate) async fn sso_callback_route(
 	if provider.check_cookie || session.user_id.is_some() || next_idp_id.is_some() {
 		validate_session_cookie(&body.cookie, &provider, &session, sess_id)?;
 	}
+
+	let raw_redirect_uri = session
+		.redirect_uri
+		.clone()
+		.ok_or_else(|| err!(Request(InvalidParam("Missing redirect URL in session data"))))?;
+	let redirect_url = parse_redirect_url(&raw_redirect_uri)?;
 
 	let token_response = services
 		.oauth
@@ -419,12 +424,11 @@ pub(crate) async fn sso_callback_route(
 	let (user_id, session) =
 		complete_sso_session(&services, &provider, session, userinfo).await?;
 
+	let chain_start_idp_id = session
+		.chain_start_idp_id
+		.as_deref()
+		.unwrap_or(idp_id);
 	let cookie = grant_session_removal_cookie().into();
-
-	let raw_redirect_uri = session
-		.redirect_uri
-		.ok_or_else(|| err!(Request(InvalidParam("Missing redirect URL in session data"))))?;
-	let redirect_url = parse_redirect_url(&raw_redirect_uri)?;
 
 	if redirect_url.scheme() == "uiaa" {
 		return handle_uiaa(&services, &user_id, cookie, &redirect_url)
@@ -436,7 +440,8 @@ pub(crate) async fn sso_callback_route(
 		let next = handle_sso_login(
 			&services,
 			&client,
-			next_idp_id.to_owned(),
+			next_idp_id,
+			Some(chain_start_idp_id.to_owned()),
 			raw_redirect_uri,
 			Some(user_id),
 			None,
@@ -462,8 +467,13 @@ pub(crate) async fn sso_callback_route(
 		});
 
 	if let Some(purpose) = purpose {
-		let location =
-			finalize_login_redirect(&services, redirect_url, &user_id, Some(idp_id), purpose);
+		let location = finalize_login_redirect(
+			&services,
+			redirect_url,
+			&user_id,
+			Some(chain_start_idp_id),
+			purpose,
+		);
 		let response = SsoCallbackResponse { location, cookie: Some(cookie) };
 
 		return Ok(RumaResponse(response).into_response());
@@ -474,7 +484,7 @@ pub(crate) async fn sso_callback_route(
 		redirect_url,
 		&user_id,
 		&cookie,
-		idp_id,
+		chain_start_idp_id,
 		LoginTokenPurpose::ClientLogin,
 	)
 }
@@ -531,6 +541,18 @@ fn apply_token_response(session: Session, token: TokenResponse) -> Result<Sessio
 		refresh_token_expires_at,
 		..session
 	})
+}
+
+fn chain_next_idp_id(services: &Services, idp_id: &str) -> Option<String> {
+	services
+		.config
+		.identity_provider
+		.values()
+		.filter(|idp| idp.default || services.config.authentication.login.single_sso)
+		.skip_while(|idp| idp.id() != idp_id)
+		.nth(1)
+		.map(IdentityProvider::id)
+		.map(ToOwned::to_owned)
 }
 
 fn finalize_login_redirect(

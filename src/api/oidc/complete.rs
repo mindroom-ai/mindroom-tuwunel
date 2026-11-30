@@ -230,14 +230,7 @@ async fn peek_completion_login(
 		login.idp_id.as_deref(),
 	) {
 		| (true, _, None) => true,
-		| (false, Some(selected), Some(actual)) =>
-			selected == actual
-				|| services
-					.oauth
-					.providers
-					.sso_chain_after(selected)
-					.last()
-					== Some(actual),
+		| (false, Some(selected), Some(actual)) => selected == actual,
 		| _ => false,
 	};
 
