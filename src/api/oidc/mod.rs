@@ -20,7 +20,7 @@ pub mod routes;
 use axum::{Json, body::Body, response::IntoResponse};
 use http::{Response, StatusCode};
 use log as _;
-use ruma::{OwnedUserId, UserId};
+use ruma::UserId;
 use serde_json::json;
 use tuwunel_api::router::{ClientIp, RateLimitIp, State};
 pub(crate) use tuwunel_core::utils::url::{redirect_allowlisted, url_encode};
@@ -86,20 +86,6 @@ fn mint_login_token(services: &Services, user_id: &UserId, purpose: LoginTokenPu
 	token
 }
 
-async fn consume_login_token(
-	services: &Services,
-	token: Option<&str>,
-	purpose: LoginTokenPurpose,
-) -> Result<OwnedUserId> {
-	let token = token.ok_or_else(|| err!(Request(Forbidden("Missing login token"))))?;
-
-	services
-		.users
-		.find_from_login_token(token, purpose)
-		.await
-		.map_err(|_| err!(Request(Forbidden("Invalid or expired login token"))))
-}
-
 async fn consume_login_token_with_provider(
 	services: &Services,
 	token: Option<&str>,
@@ -116,20 +102,6 @@ async fn consume_login_token_with_provider(
 
 /// Verify a login token without consuming it; it is consumed later when the
 /// confirmation form is submitted.
-async fn peek_login_token(
-	services: &Services,
-	token: Option<&str>,
-	purpose: LoginTokenPurpose,
-) -> Result<OwnedUserId> {
-	let token = token.ok_or_else(|| err!(Request(Forbidden("Missing login token"))))?;
-
-	services
-		.users
-		.peek_login_token(token, purpose)
-		.await
-		.map_err(|_| err!(Request(Forbidden("Invalid or expired login token"))))
-}
-
 async fn peek_login_token_with_provider(
 	services: &Services,
 	token: Option<&str>,

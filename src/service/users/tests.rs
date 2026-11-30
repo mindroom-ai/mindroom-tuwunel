@@ -41,11 +41,11 @@ fn login_token_rows_decode_purposes_and_legacy_rows() -> Result {
 	let user = user_id!("@user:example.test");
 	let expires = u64::MAX;
 
-	for purpose in [
-		LoginTokenPurpose::ClientLogin,
-		LoginTokenPurpose::OidcAuthorize,
-		LoginTokenPurpose::OidcAccount,
-		LoginTokenPurpose::OidcDevice,
+	for (purpose, tag) in [
+		(LoginTokenPurpose::ClientLogin, 1),
+		(LoginTokenPurpose::OidcAuthorize, 2),
+		(LoginTokenPurpose::OidcAccount, 3),
+		(LoginTokenPurpose::OidcDevice, 4),
 	] {
 		for provider in [None, Some("example-provider")] {
 			let data = serialize_to_vec((expires, user, provider, purpose.as_u8()))?;
@@ -53,7 +53,7 @@ fn login_token_rows_decode_purposes_and_legacy_rows() -> Result {
 			assert_eq!(row.0, expires);
 			assert_eq!(row.1, user);
 			assert_eq!(row.2.as_deref(), provider);
-			assert_eq!(row.3.and_then(LoginTokenPurpose::from_u8), Some(purpose));
+			assert_eq!(row.3, Some(tag));
 		}
 	}
 

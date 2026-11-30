@@ -10,7 +10,7 @@ use reqwest::{
 	Client, Response, StatusCode, Url,
 	header::{AUTHORIZATION, COOKIE, SET_COOKIE},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tuwunel_core::{Config, Err, Result, ruma::UserId};
 use tuwunel_service::{
 	Services,
@@ -158,6 +158,8 @@ async fn check_sso_chain(services: &Services, client: &Client, base: &str) -> Re
 		.await?;
 	assert!(html.contains(r#"name="action" value="approve""#));
 
+	check_device_sso_chain(services, client, base, &client_id).await?;
+
 	// Approval is a new HTTP request and must not recompute the completed chain.
 	services.config.replace(original)?;
 	let code = approve_for_code(client, base, &completion, redirect).await?;
@@ -178,6 +180,62 @@ async fn check_sso_chain(services: &Services, client: &Client, base: &str) -> Re
 		.peek_login_token(&parameter(&completion, "loginToken"), OidcAuthorize)
 		.await
 		.expect_err("approved login token consumed");
+
+	Ok(())
+}
+
+async fn check_device_sso_chain(
+	services: &Services,
+	client: &Client,
+	base: &str,
+	client_id: &str,
+) -> Result {
+	let device_id = "CHAINEDSSO";
+	let grant = services
+		.oauth
+		.get_server()?
+		.create_device_grant(client_id, &format!("openid urn:matrix:client:device:{device_id}"));
+	let selection = client
+		.get(format!("{base}/_tuwunel/oidc/native"))
+		.query(&[("user_code", grant.user_code.as_str()), ("idp_id", "first-idp")])
+		.send()
+		.await?;
+	let first = client.get(location(&selection)?).send().await?;
+	let second = sso_callback(client, &first, "first-idp", "alice").await?;
+	let callback = sso_callback(client, &second, "second-idp", "carol").await?;
+	let consent = location(&callback)?;
+	assert_eq!(consent.path(), "/_tuwunel/oidc/device_callback");
+	assert_eq!(parameter(&consent, "user_code"), grant.user_code);
+	let token = parameter(&consent, "loginToken");
+	client
+		.get(consent)
+		.send()
+		.await?
+		.error_for_status()?;
+
+	let fields = [
+		("user_code", grant.user_code.as_str()),
+		("loginToken", token.as_str()),
+		("action", "approve"),
+	];
+	post_form(client, base, "device_callback", &fields)
+		.await?
+		.error_for_status()?;
+	let fields = [
+		("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+		("device_code", grant.device_code.as_str()),
+		("client_id", client_id),
+	];
+	post_form(client, base, "token", &fields)
+		.await?
+		.error_for_status()?;
+
+	let user = UserId::parse_with_server_name("alice", services.globals.server_name())?;
+	let provider = services
+		.users
+		.get_oidc_device_idp(&user, device_id.into())
+		.await;
+	assert_eq!(provider.as_deref(), Some("second-idp"));
 
 	Ok(())
 }
@@ -299,34 +357,9 @@ fn sso_completion(response: &Response, req_id: &str) -> Result<Url> {
 
 pub(super) async fn serve_provider(listener: TcpListener, issuer: String) -> Result {
 	let app = Router::new()
-		.route(
-			"/.well-known/openid-configuration",
-			get(async |State(issuer): State<String>| {
-				Json(json!({
-					"issuer": issuer,
-					"authorization_endpoint": format!("{issuer}/authorize"),
-					"token_endpoint": format!("{issuer}/token"),
-					"userinfo_endpoint": format!("{issuer}/userinfo"),
-				}))
-			}),
-		)
-		.route(
-			"/token",
-			post(async |Form(form): Form<HashMap<String, String>>| {
-				Json(json!({ "access_token": form["code"], "token_type": "Bearer" }))
-			}),
-		)
-		.route(
-			"/userinfo",
-			get(async |headers: HeaderMap| {
-				let subject = headers[AUTHORIZATION]
-					.to_str()
-					.expect("authorization header")
-					.trim_start_matches("Bearer ");
-
-				Json(json!({ "sub": subject, "preferred_username": subject }))
-			}),
-		)
+		.route("/.well-known/openid-configuration", get(discover))
+		.route("/token", post(token))
+		.route("/userinfo", get(userinfo))
 		.with_state(issuer);
 
 	axum_server::from_tcp(listener)?
@@ -334,4 +367,26 @@ pub(super) async fn serve_provider(listener: TcpListener, issuer: String) -> Res
 		.await?;
 
 	Err!("the identity provider stand-in stopped serving")
+}
+
+async fn discover(State(issuer): State<String>) -> Json<Value> {
+	Json(json!({
+		"issuer": issuer,
+		"authorization_endpoint": format!("{issuer}/authorize"),
+		"token_endpoint": format!("{issuer}/token"),
+		"userinfo_endpoint": format!("{issuer}/userinfo"),
+	}))
+}
+
+async fn token(Form(form): Form<HashMap<String, String>>) -> Json<Value> {
+	Json(json!({ "access_token": form["code"], "token_type": "Bearer" }))
+}
+
+async fn userinfo(headers: HeaderMap) -> Json<Value> {
+	let subject = headers[AUTHORIZATION]
+		.to_str()
+		.expect("authorization header")
+		.trim_start_matches("Bearer ");
+
+	Json(json!({ "sub": subject, "preferred_username": subject }))
 }

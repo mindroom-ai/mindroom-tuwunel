@@ -131,10 +131,17 @@ async fn handle_approval(
 ) -> Result<Response> {
 	services.oauth.check_rate_limit(client)?;
 
+	// Approval arrives as its own HTTP request, so read the pending request again.
+	let auth_req = services
+		.oauth
+		.get_server()?
+		.peek_auth_request(&params.oidc_req_id)
+		.await?;
+
 	if approved(params.action.as_deref()) {
-		accept_code(services, params).await
+		release_code(services, &auth_req, params).await
 	} else {
-		refuse_code(services, params).await
+		refuse_code(services, &auth_req, params).await
 	}
 }
 
@@ -268,21 +275,6 @@ async fn consume_completion_login(
 	.await
 }
 
-/// Mint the authorization code for an approved sign-in.
-///
-/// The pending request is read here rather than carried across from the page,
-/// because the approval arrives as its own HTTP request. Retiring it is
-/// `release_code`'s job.
-async fn accept_code(services: &Services, params: &CompleteParams) -> Result<Response> {
-	let auth_req = services
-		.oauth
-		.get_server()?
-		.peek_auth_request(&params.oidc_req_id)
-		.await?;
-
-	release_code(services, &auth_req, params).await
-}
-
 /// Retire the pending authorization request, mint the code, and hand it to the
 /// client's redirect target.
 ///
@@ -355,12 +347,12 @@ fn with_fragment(mut url: Url, fragment: &str) -> Url {
 }
 
 /// Discard a refused authorization only after validating both credentials.
-async fn refuse_code(services: &Services, params: &CompleteParams) -> Result<Response> {
-	let oidc = services.oauth.get_server()?;
-	let auth_req = oidc
-		.peek_auth_request(&params.oidc_req_id)
-		.await?;
-	consume_completion_login(services, &auth_req, params).await?;
+async fn refuse_code(
+	services: &Services,
+	auth_req: &AuthRequest,
+	params: &CompleteParams,
+) -> Result<Response> {
+	consume_completion_login(services, auth_req, params).await?;
 
 	Ok(account_html_response(StatusCode::OK, DENIED_HTML.to_owned()))
 }

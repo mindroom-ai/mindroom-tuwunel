@@ -154,6 +154,8 @@ Login tokens are redeemable only by their issuing flow. OIDC authorization also
 checks the selected authentication branch before showing approval or retiring
 its request. Unspent login tokens and ongoing SSO redirects from the old format
 require restarting sign-in after upgrading; established sessions are unaffected.
+Rolling back to an older release binary stops enforcing the purpose check on
+unexpired tokens until `login_token_ttl` elapses.
 
 ## How To Inspect
 - Fork commits: `git log --reverse --oneline <upstream-base>..HEAD`

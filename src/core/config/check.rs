@@ -31,7 +31,7 @@ use crate::{
 		string::{equals_any, is_namespaced_id, is_opaque_id},
 		sys::storage::{Filesystem, filesystem_from_path},
 		time::timepoint_from_now,
-		url::{redirect_allowlist_entry_covers_origin, valid_redirect_allowlist_entry},
+		url::RedirectRule,
 	},
 	warn,
 };
@@ -1260,21 +1260,26 @@ fn warn_oidc_client_approval(config: &Config) {
 }
 
 fn warn_oidc_redirect_allowlist(config: &Config) {
-	for entry in &config
+	for (index, entry) in config
 		.authentication
 		.oidc
 		.registration_allowed_redirect_hosts
+		.iter()
+		.enumerate()
 	{
-		if !valid_redirect_allowlist_entry(entry) {
+		let Some(rule) = RedirectRule::parse(entry) else {
 			warn!(
-				"Ignoring malformed entry {entry:?} in \
+				index = index.saturating_add(1),
+				"Ignoring malformed entry in \
 				 authentication.oidc.registration_allowed_redirect_hosts."
 			);
-		} else if config
+			continue;
+		};
+		if config
 			.well_known
 			.client
 			.as_ref()
-			.is_some_and(|client| redirect_allowlist_entry_covers_origin(entry, client))
+			.is_some_and(|client| rule.covers_origin(client))
 		{
 			warn!(
 				"OIDC redirect allowlist entry {entry:?} trusts every path on well_known.client \

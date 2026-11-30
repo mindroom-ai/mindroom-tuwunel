@@ -84,17 +84,6 @@ impl LoginTokenPurpose {
 		reason = "LoginTokenPurpose has a fixed u8 representation"
 	)]
 	const fn as_u8(self) -> u8 { self as u8 }
-
-	#[must_use]
-	pub const fn from_u8(tag: u8) -> Option<Self> {
-		match tag {
-			| 1 => Some(Self::ClientLogin),
-			| 2 => Some(Self::OidcAuthorize),
-			| 3 => Some(Self::OidcAccount),
-			| 4 => Some(Self::OidcDevice),
-			| _ => None,
-		}
-	}
 }
 
 /// An authenticated login-token owner and the provider that authenticated it.
@@ -864,7 +853,36 @@ impl Service {
 		token: &str,
 		purpose: LoginTokenPurpose,
 	) -> Result<LoginToken> {
-		self.check_login_token(token, purpose).await
+		let Ok(value) = self
+			.db
+			.logintoken_expiresatuserid
+			.get(token)
+			.await
+		else {
+			return Err!(Request(Forbidden("Login token is unrecognised")));
+		};
+
+		let (expires_at, user_id, idp_id, stored_purpose): (
+			u64,
+			OwnedUserId,
+			Option<LoginProviderId>,
+			Option<u8>,
+		) = value.deserialized()?;
+		let matches = stored_purpose == Some(purpose.as_u8());
+		let expired = expires_at < utils::millis_since_unix_epoch();
+
+		if expired {
+			trace!(?user_id, "Removing expired login token");
+			self.db.logintoken_expiresatuserid.remove(token);
+		}
+		if !matches {
+			return Err!(Request(Forbidden("Login token is unrecognised")));
+		}
+		if expired {
+			return Err!(Request(Forbidden("Login token is expired")));
+		}
+
+		Ok(LoginToken { user_id, idp_id })
 	}
 
 	/// Find out which user a login token belongs to.
@@ -889,48 +907,13 @@ impl Service {
 	) -> Result<LoginToken> {
 		let token_id: LoginTokenId = token.into();
 		let _lock = self.login_token_mutex.lock(&token_id).await;
-		let login = self.check_login_token(token, purpose).await?;
+		let login = self
+			.peek_login_token_with_provider(token, purpose)
+			.await?;
 
 		self.db.logintoken_expiresatuserid.remove(token);
 
 		Ok(login)
-	}
-
-	async fn check_login_token(
-		&self,
-		token: &str,
-		purpose: LoginTokenPurpose,
-	) -> Result<LoginToken> {
-		let Ok(value) = self
-			.db
-			.logintoken_expiresatuserid
-			.get(token)
-			.await
-		else {
-			return Err!(Request(Forbidden("Login token is unrecognised")));
-		};
-
-		let (expires_at, user_id, idp_id, stored_purpose): (
-			u64,
-			OwnedUserId,
-			Option<LoginProviderId>,
-			Option<u8>,
-		) = value.deserialized()?;
-		let matches = stored_purpose.and_then(LoginTokenPurpose::from_u8) == Some(purpose);
-		let expired = expires_at < utils::millis_since_unix_epoch();
-
-		if expired {
-			trace!(?user_id, "Removing expired login token");
-			self.db.logintoken_expiresatuserid.remove(token);
-		}
-		if !matches {
-			return Err!(Request(Forbidden("Login token is unrecognised")));
-		}
-		if expired {
-			return Err!(Request(Forbidden("Login token is expired")));
-		}
-
-		Ok(LoginToken { user_id, idp_id })
 	}
 
 	#[cfg(not(feature = "ldap"))]

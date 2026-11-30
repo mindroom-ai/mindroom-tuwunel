@@ -382,11 +382,7 @@ mod tests {
 			assert_eq!(status, StatusCode::FOUND, "{path}");
 			let destination = Url::parse(&location.expect("silent redirect"))?;
 			assert_eq!(destination.path(), Url::parse(&uri)?.path());
-			let token = destination
-				.query_pairs()
-				.find(|(key, _)| key == "loginToken")
-				.expect("login token")
-				.1;
+			let token = login_token(&destination);
 			let login = services
 				.users
 				.find_login_token_with_provider(&token, purpose)
@@ -560,11 +556,7 @@ mod tests {
 		location: Option<&String>,
 	) -> (StatusCode, serde_json::Value) {
 		let location = Url::parse(location.expect("callback Location")).expect("absolute URL");
-		let token = location
-			.query_pairs()
-			.find(|(key, _)| key == "loginToken")
-			.map(|(_, value)| value.into_owned())
-			.expect("loginToken in callback Location");
+		let token = login_token(&location);
 
 		let response = router
 			.clone()
@@ -589,6 +581,13 @@ mod tests {
 		let body = serde_json::from_slice(&bytes).expect("JSON response body");
 
 		(status, body)
+	}
+
+	fn login_token(url: &Url) -> String {
+		url.query_pairs()
+			.find(|(key, _)| key == "loginToken")
+			.map(|(_, value)| value.into_owned())
+			.expect("loginToken in callback Location")
 	}
 
 	fn has_login_token(location: Option<&String>) -> bool {

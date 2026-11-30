@@ -1,36 +1,10 @@
-//! Hostname and URL matching utilities.
-//!
-//! These helpers provide reusable matching rules that the URL parser does not
-//! expose directly.
+//! Redirect allowlist parsing and matching.
 
-use std::{
-	borrow::Cow,
-	fmt::{self, Display, Write},
-	net::{Ipv4Addr, Ipv6Addr},
-};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
-use http::Uri;
-use url::{Host, Url, form_urlencoded::Serializer};
+use url::{Host, Url};
 
-use super::string::is_unreserved_byte;
-
-/// Percent-encodes a string for use in a URL component.
-///
-/// ASCII letters, digits and unreserved punctuation remain unchanged.
-/// Other UTF-8 bytes are encoded with uppercase hexadecimal digits.
-#[must_use]
-pub fn url_encode(s: &str) -> String {
-	s.bytes()
-		.fold(String::with_capacity(s.len()), |mut out, b| {
-			if is_unreserved_byte(b) {
-				out.push(b.into());
-			} else {
-				write!(&mut out, "%{b:02X}").ok();
-			}
-
-			out
-		})
-}
+use super::{is_loopback, is_strict_plain_path};
 
 /// Whether a redirect URI matches a bare host, private-use scheme, or scoped URL.
 ///
@@ -50,11 +24,7 @@ pub fn redirect_allowlisted(allowed: &[String], uri: &str) -> bool {
 	allowed
 		.iter()
 		.any(|entry| match RedirectRule::parse(entry) {
-			| Some(RedirectRule::Host(entry)) =>
-				redirect_web_transport(&url)
-					&& url
-						.host()
-						.is_some_and(|host| host_entry_matches(entry, &host)),
+			| Some(RedirectRule::Host(entry)) => host_rule_matches(entry, &url),
 			| Some(RedirectRule::Scheme(scheme)) =>
 				!url.has_authority() && scheme.eq_ignore_ascii_case(url.scheme()),
 			| Some(RedirectRule::Path(rule, any_port)) =>
@@ -78,19 +48,10 @@ pub fn valid_redirect_allowlist_entry(entry: &str) -> bool {
 /// Whether this rule allows every path on the given web origin.
 #[must_use]
 pub fn redirect_allowlist_entry_covers_origin(entry: &str, client: &Url) -> bool {
-	match RedirectRule::parse(entry) {
-		| Some(RedirectRule::Host(entry)) =>
-			redirect_web_transport(client)
-				&& client
-					.host()
-					.is_some_and(|host| host_entry_matches(entry, &host)),
-		| Some(RedirectRule::Path(rule, any_port)) =>
-			rule.path() == "/*" && redirect_origin_matches(&rule, client, any_port),
-		| _ => false,
-	}
+	RedirectRule::parse(entry).is_some_and(|rule| rule.covers_origin(client))
 }
 
-enum RedirectRule<'a> {
+pub(crate) enum RedirectRule<'a> {
 	Host(&'a str),
 	Scheme(&'a str),
 	// True for loopback HTTP rules that permit an ephemeral port.
@@ -98,7 +59,7 @@ enum RedirectRule<'a> {
 }
 
 impl<'a> RedirectRule<'a> {
-	fn parse(entry: &'a str) -> Option<Self> {
+	pub(crate) fn parse(entry: &'a str) -> Option<Self> {
 		if let Some((authority, path)) = raw_http_authority_and_path(entry) {
 			let plain = path.strip_suffix("/*").unwrap_or(path);
 			if !path.starts_with('/') || plain.contains('*') || !is_strict_plain_path(plain) {
@@ -136,13 +97,24 @@ impl<'a> RedirectRule<'a> {
 		}
 
 		let host = Host::parse(entry).ok()?;
-		let host = match &host {
-			| Host::Domain(domain) => Host::Domain(domain.as_str()),
-			| Host::Ipv4(ip) => Host::Ipv4(*ip),
-			| Host::Ipv6(ip) => Host::Ipv6(*ip),
-		};
 		(!entry.contains('*') && host_entry_matches(entry, &host)).then_some(Self::Host(entry))
 	}
+
+	pub(crate) fn covers_origin(self, client: &Url) -> bool {
+		match self {
+			| Self::Host(entry) => host_rule_matches(entry, client),
+			| Self::Path(rule, any_port) =>
+				rule.path() == "/*" && redirect_origin_matches(&rule, client, any_port),
+			| Self::Scheme(_) => false,
+		}
+	}
+}
+
+fn host_rule_matches(entry: &str, client: &Url) -> bool {
+	redirect_web_transport(client)
+		&& client
+			.host()
+			.is_some_and(|host| host_entry_matches(entry, &host))
 }
 
 fn redirect_web_transport(url: &Url) -> bool {
@@ -188,9 +160,9 @@ fn raw_http_authority_and_path(uri: &str) -> Option<(&str, &str)> {
 	Some((authority, path))
 }
 
-fn host_entry_matches(entry: &str, host: &Host<&str>) -> bool {
+fn host_entry_matches<S: AsRef<str>>(entry: &str, host: &Host<S>) -> bool {
 	match host {
-		| Host::Domain(domain) => entry.eq_ignore_ascii_case(domain),
+		| Host::Domain(domain) => entry.eq_ignore_ascii_case(domain.as_ref()),
 		| Host::Ipv4(ip) => entry
 			.parse::<Ipv4Addr>()
 			.is_ok_and(|addr| addr == *ip),
@@ -206,301 +178,9 @@ fn host_entry_matches(entry: &str, host: &Host<&str>) -> bool {
 	}
 }
 
-/// Reports whether a hostname is equal to or beneath a domain name.
-///
-/// Matching is ASCII case-insensitive and accepts a domain with an optional
-/// leading dot. A suffix only matches at a DNS label boundary. A single dot
-/// matches only a hostname with a trailing dot.
-#[must_use]
-pub fn hostname_matches_domain(hostname: &str, domain: &str) -> bool {
-	if domain == "." {
-		return hostname.ends_with('.');
-	}
-
-	let domain = domain.strip_prefix('.').unwrap_or(domain);
-
-	if domain.is_empty() {
-		return false;
-	}
-
-	if hostname.eq_ignore_ascii_case(domain) {
-		return true;
-	}
-
-	let Some(separator) = hostname
-		.len()
-		.checked_sub(domain.len())
-		.and_then(|index| index.checked_sub(1))
-	else {
-		return false;
-	};
-
-	let Some(suffix_start) = separator.checked_add(1) else {
-		return false;
-	};
-
-	hostname.as_bytes().get(separator) == Some(&b'.')
-		&& hostname
-			.get(suffix_start..)
-			.is_some_and(|suffix| suffix.eq_ignore_ascii_case(domain))
-}
-
-/// Whether a URL's host names the loopback interface.
-///
-/// That is any IPv4 or IPv6 loopback address (RFC 8252 §7.3) or the domain
-/// `localhost` (§8.3), compared without regard to case.
-#[must_use]
-pub fn is_loopback(url: &Url) -> bool {
-	match url.host() {
-		| Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-		| Some(Host::Ipv4(ip)) => ip.is_loopback(),
-		| Some(Host::Ipv6(ip)) => ip.is_loopback(),
-		| None => false,
-	}
-}
-
-/// Whether a raw URL path survives URL parsing as written.
-///
-/// It holds only RFC 3986 path bytes and no dot segment, even once
-/// percent-decoded. A URL parser rewrites anything else: it turns a backslash
-/// into a separator and resolves dot segments, so a path failing this can
-/// land elsewhere than it reads.
-#[must_use]
-pub fn is_plain_path(path: &str) -> bool {
-	path.bytes().all(is_path_byte) && !has_dot_segment(path)
-}
-
-/// Whether a plain path stays within its path scope after proxy decoding.
-///
-/// Some proxies strip semicolon path parameters before routing.
-#[must_use]
-pub fn is_strict_plain_path(path: &str) -> bool {
-	is_plain_path(path)
-		&& !path.contains(';')
-		&& path.split('%').skip(1).all(|encoded| {
-			encoded.get(..2).is_some_and(|octet| {
-				octet.bytes().all(|b| b.is_ascii_hexdigit())
-					&& !["2f", "5c", "2e", "25", "00", "3b"]
-						.iter()
-						.any(|forbidden| octet.eq_ignore_ascii_case(forbidden))
-			})
-		})
-}
-
-/// Whether a byte may appear unencoded in a URL path (RFC 3986).
-///
-/// That is an unreserved character, a sub-delimiter, `:`, `@`, `/`, or the
-/// `%` opening a percent-encoded octet. A query or fragment delimiter does
-/// not qualify, nor does a space, a backslash or a control byte.
-#[must_use]
-pub fn is_path_byte(byte: u8) -> bool {
-	is_unreserved_byte(byte) || b"%!$&'()*+,;=:@/".contains(&byte)
-}
-
-/// Appends form-encoded query pairs to a path.
-///
-/// With no pairs the path comes back borrowed and unchanged, without a `?`.
-#[must_use]
-pub fn with_query<Pairs, Key, Value>(path: &str, pairs: Pairs) -> Cow<'_, str>
-where
-	Pairs: ExactSizeIterator<Item = (Key, Value)>,
-	Key: AsRef<str>,
-	Value: AsRef<str>,
-{
-	match pairs.len() {
-		| 0 => Cow::Borrowed(path),
-		| _ => Serializer::for_suffix(format!("{path}?"), path.len().saturating_add(1))
-			.extend_pairs(pairs)
-			.finish()
-			.into(),
-	}
-}
-
-/// Drops one trailing slash, if present.
-///
-/// Only one goes, so `a//` becomes `a/`.
-#[must_use]
-pub fn strip_trailing_slash(value: &str) -> &str { value.strip_suffix('/').unwrap_or(value) }
-
-/// Whether a URL path holds a `.` or `..` segment once percent-decoded.
-///
-/// An encoded slash separates segments as a literal one does, so `%2e%2E`
-/// and `a%2F..` both count. Only one level of encoding is decoded.
-#[must_use]
-pub fn has_dot_segment(path: &str) -> bool {
-	path.split('/')
-		.flat_map(|part| part.split("%2F"))
-		.flat_map(|part| part.split("%2f"))
-		.any(is_dot_segment)
-}
-
-fn is_dot_segment(segment: &str) -> bool {
-	strip_dot(segment).is_some_and(|rest| rest.is_empty() || strip_dot(rest) == Some(""))
-}
-
-fn strip_dot(segment: &str) -> Option<&str> {
-	segment.strip_prefix('.').or_else(|| {
-		segment
-			.get(..3)
-			.filter(|unit| unit.eq_ignore_ascii_case("%2e"))
-			.and_then(|_| segment.get(3..))
-	})
-}
-
-/// Formats a request URI without exposing sensitive components.
-///
-/// Query values are always replaced. A matched route template can replace
-/// concrete path parameters when the caller has one.
-pub struct SanitizedUri<'a> {
-	uri: &'a Uri,
-	path: Option<&'a str>,
-}
-
-impl<'a> SanitizedUri<'a> {
-	/// Creates a redacted display wrapper for a request URI.
-	///
-	/// The original path is retained, while any query value is replaced.
-	#[must_use]
-	pub const fn new(uri: &'a Uri) -> Self { Self { uri, path: None } }
-
-	/// Uses a route template instead of concrete path parameters.
-	///
-	/// Query values remain replaced when the URI contains a query.
-	#[must_use]
-	pub const fn with_path(uri: &'a Uri, path: &'a str) -> Self { Self { uri, path: Some(path) } }
-}
-
-impl Display for SanitizedUri<'_> {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let path = self.path.unwrap_or_else(|| self.uri.path());
-
-		match self.uri.query() {
-			| Some(_) => write!(f, "{path}?<redacted>"),
-			| None => f.write_str(path),
-		}
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	#[test]
-	fn dot_segments_are_found_through_one_encoding() {
-		for path in [
-			"/a/./b",
-			"/a/../b",
-			"/a/..",
-			"..",
-			"/a/%2e%2e/b",
-			"/a/%2E./b",
-			"/a/.%2e",
-			"/a/%2e/b",
-			"/a%2F..%2Fb",
-			"/a%2f.",
-		] {
-			assert!(has_dot_segment(path), "{path}");
-		}
-
-		for path in [
-			"/a/b",
-			"/a/.../b",
-			"/a/.b/c",
-			"/a/b.",
-			"/a/%252e%252e/b",
-			"/a/%2e%2e%2e",
-			"/a/%2",
-			"",
-			"/",
-		] {
-			assert!(!has_dot_segment(path), "{path}");
-		}
-	}
-
-	#[test]
-	fn path_bytes_exclude_query_fragment_and_whitespace() {
-		assert!(
-			"/_matrix/federation/v1/a%20b:c@d!$&'()*+,;=-._~"
-				.bytes()
-				.all(is_path_byte)
-		);
-
-		for byte in [b'?', b'#', b' ', b'\\', b'"', b'<', b'^', b'`', b'{', b'|', 0, 0x7F, 0x80] {
-			assert!(!is_path_byte(byte), "{byte:#x}");
-		}
-	}
-
-	#[test]
-	fn plain_paths_hold_no_rewritable_byte_or_segment() {
-		assert!(is_plain_path("/_matrix/client/v1/rtc/livekit/get_token"));
-		assert!(is_plain_path("/a/%2Fb/.c"));
-
-		for path in ["/a/../b", "/a/%2e%2e/b", "/a/x\\..\\..\\b", "/a b", "/a?b", "/a#b"] {
-			assert!(!is_plain_path(path), "{path}");
-		}
-	}
-
-	#[test]
-	fn query_pairs_are_form_encoded_onto_the_path() {
-		let none: [(&str, &str); 0] = [];
-
-		assert!(matches!(with_query("/p", none.into_iter()), Cow::Borrowed("/p")));
-		assert_eq!(
-			with_query("/p", [("a", "1 2"), ("b&", "=")].into_iter()),
-			"/p?a=1+2&b%26=%3D"
-		);
-	}
-
-	#[test]
-	fn one_trailing_slash_is_stripped() {
-		for (value, expected) in [("a", "a"), ("a/", "a"), ("a//", "a/"), ("/", ""), ("", "")] {
-			assert_eq!(strip_trailing_slash(value), expected, "{value}");
-		}
-	}
-
-	#[test]
-	fn redacts_query() {
-		let uri: Uri = "/_matrix/client/v3/sync?access_token=syt_realtoken"
-			.parse()
-			.expect("valid uri");
-
-		let out = SanitizedUri::new(&uri).to_string();
-
-		assert_eq!(out, "/_matrix/client/v3/sync?<redacted>");
-		assert!(!out.contains("access_token"));
-		assert!(!out.contains("syt_realtoken"));
-	}
-
-	#[test]
-	fn preserves_path_without_query() {
-		let uri: Uri = "/_matrix/client/v3/sync"
-			.parse()
-			.expect("valid uri");
-
-		assert_eq!(SanitizedUri::new(&uri).to_string(), "/_matrix/client/v3/sync");
-	}
-
-	#[test]
-	fn replaces_concrete_path_parameters() {
-		let uri = Uri::builder()
-			.path_and_query(
-				"/_matrix/client/unstable/org.matrix.msc4140/delayed_events/secret?action=send",
-			)
-			.build()
-			.expect("valid uri");
-
-		let out = SanitizedUri::with_path(
-			&uri,
-			"/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}",
-		)
-		.to_string();
-
-		assert_eq!(
-			out,
-			"/_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}?<redacted>"
-		);
-		assert!(!out.contains("secret"));
-	}
 
 	#[test]
 	fn scoped_redirect_paths_match_exactly_or_at_a_segment_boundary() {
