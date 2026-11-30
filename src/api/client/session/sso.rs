@@ -47,7 +47,7 @@ use tuwunel_core::{
 		stream::ReadyExt,
 		string::EMPTY,
 		timepoint_from_now,
-		url::{has_strict_http_redirect_path, is_strict_plain_path, redirect_allowlisted},
+		url::{is_strict_plain_path, redirect_allowlisted},
 	},
 	warn,
 };
@@ -148,7 +148,7 @@ pub(crate) async fn sso_login_route(
 		)));
 	}
 
-	let redirect_url = body.body.redirect_url;
+	let redirect_url = parse_redirect_url(&body.body.redirect_url)?;
 	let action = body.body.action;
 	let default_idp_id = services
 		.oauth
@@ -156,7 +156,7 @@ pub(crate) async fn sso_login_route(
 		.get_default_id()
 		.unwrap_or_default();
 
-	handle_sso_login(&services, &client, default_idp_id, None, redirect_url, None, action)
+	handle_sso_login(&services, &client, default_idp_id, redirect_url, None, action)
 		.map_ok(|response| sso_login::v3::Response {
 			location: response.location,
 			cookie: response.cookie,
@@ -185,22 +185,21 @@ pub(crate) async fn sso_login_with_provider_route(
 	body: Ruma<sso_login_with_provider::v3::Request>,
 ) -> Result<sso_login_with_provider::v3::Response> {
 	let idp_id = body.body.idp_id;
-	let redirect_url = body.body.redirect_url;
+	let redirect_url = parse_redirect_url(&body.body.redirect_url)?;
 	let action = body.body.action;
 
-	handle_sso_login(&services, &client, idp_id, None, redirect_url, None, action).await
+	handle_sso_login(&services, &client, idp_id, redirect_url, None, action).await
 }
 
 async fn handle_sso_login(
 	services: &Services,
 	_client: &IpAddr,
 	idp_id: String,
-	chain_start_idp_id: Option<String>,
-	raw_redirect_uri: String,
+	redirect_url: Url,
 	user_id: Option<OwnedUserId>,
 	action: Option<SsoRedirectAction>,
 ) -> Result<sso_login_with_provider::v3::Response> {
-	let redirect_url = parse_redirect_url(&raw_redirect_uri)?;
+	validate_redirect_url(&redirect_url)?;
 
 	let provider = services.oauth.providers.get(&idp_id).await?;
 	let sess_id = utils::random_string(SESSION_ID_LENGTH);
@@ -268,9 +267,8 @@ async fn handle_sso_login(
 
 	let session = Session {
 		idp_id: Some(idp_id),
-		chain_start_idp_id,
 		sess_id: Some(sess_id.clone()),
-		redirect_uri: Some(raw_redirect_uri),
+		redirect_url: Some(redirect_url),
 		code_verifier: Some(code_verifier),
 		query_nonce: Some(query_nonce),
 		cookie_nonce: Some(cookie_nonce),
@@ -383,12 +381,6 @@ pub(crate) async fn sso_callback_route(
 		validate_session_cookie(&body.cookie, &provider, &session, sess_id)?;
 	}
 
-	let raw_redirect_uri = session
-		.redirect_uri
-		.clone()
-		.ok_or_else(|| err!(Request(InvalidParam("Missing redirect URL in session data"))))?;
-	let redirect_url = parse_redirect_url(&raw_redirect_uri)?;
-
 	let token_response = services
 		.oauth
 		.request_token((&provider, &session), code)
@@ -424,29 +416,28 @@ pub(crate) async fn sso_callback_route(
 	let (user_id, session) =
 		complete_sso_session(&services, &provider, session, userinfo).await?;
 
-	let chain_start_idp_id = session
-		.chain_start_idp_id
-		.as_deref()
-		.unwrap_or(idp_id);
 	let cookie = grant_session_removal_cookie().into();
 
-	if redirect_url.scheme() == "uiaa" {
-		return handle_uiaa(&services, &user_id, cookie, &redirect_url)
+	if let Some(redirect_url) = session
+		.redirect_url
+		.as_ref()
+		.filter(|url| url.scheme() == "uiaa")
+	{
+		return handle_uiaa(&services, &user_id, cookie, redirect_url)
 			.map_ok(|response| RumaResponse(response).into_response())
 			.await;
 	}
 
+	let redirect_url = session
+		.redirect_url
+		.ok_or_else(|| err!(Request(InvalidParam("Missing redirect URL in session data"))))?;
+
+	validate_redirect_url(&redirect_url)?;
+
 	if let Some(next_idp_id) = next_idp_id {
-		let next = handle_sso_login(
-			&services,
-			&client,
-			next_idp_id,
-			Some(chain_start_idp_id.to_owned()),
-			raw_redirect_uri,
-			Some(user_id),
-			None,
-		)
-		.await?;
+		let next =
+			handle_sso_login(&services, &client, next_idp_id, redirect_url, Some(user_id), None)
+				.await?;
 
 		return Ok(RumaResponse(next).into_response());
 	}
@@ -456,27 +447,14 @@ pub(crate) async fn sso_callback_route(
 		.authentication
 		.oidc
 		.registration_allowed_redirect_hosts;
-	// Url::parse can collapse dot segments or rewrite backslashes. Use the
-	// stored input to decide trust and the parsed URL only as the destination.
-	let purpose = internal_oidc_callback_purpose(&services, &redirect_url, &raw_redirect_uri)
-		.or_else(|| {
-			redirect_allowlisted(allowed, &raw_redirect_uri)
-				.then_some(LoginTokenPurpose::ClientLogin)
-		});
-
+	// Match the parsed URL that will be sent to the browser.
+	let purpose = internal_oidc_callback_purpose(&services, &redirect_url).or_else(|| {
+		redirect_allowlisted(allowed, redirect_url.as_str())
+			.then_some(LoginTokenPurpose::ClientLogin)
+	});
 	if let Some(purpose) = purpose {
-		// Only authorization requests bind to the provider selected before the chain.
-		let token_idp_id = match purpose {
-			| LoginTokenPurpose::OidcAuthorize => chain_start_idp_id,
-			| _ => idp_id,
-		};
-		let location = finalize_login_redirect(
-			&services,
-			redirect_url,
-			&user_id,
-			Some(token_idp_id),
-			purpose,
-		);
+		let location =
+			finalize_login_redirect(&services, redirect_url, &user_id, Some(idp_id), purpose);
 		let response = SsoCallbackResponse { location, cookie: Some(cookie) };
 
 		return Ok(RumaResponse(response).into_response());
@@ -578,15 +556,17 @@ fn append_login_token(mut redirect_url: Url, login_token: &str) -> String {
 	redirect_url.into()
 }
 
-fn parse_redirect_url(raw: &str) -> Result<Url> {
-	let redirect_url: Url = raw.parse().map_err(|e| {
+fn parse_redirect_url(redirect_url: &str) -> Result<Url> {
+	redirect_url.parse().map_err(|e| {
 		err!(Request(InvalidParam(debug_warn!(
 			?e,
-			redirect_url = ?raw,
+			?redirect_url,
 			"Failed to parse redirect_url.",
 		))))
-	})?;
+	})
+}
 
+fn validate_redirect_url(redirect_url: &Url) -> Result {
 	if !redirect_url.username().is_empty() || redirect_url.password().is_some() {
 		return Err!(Request(InvalidParam("redirect_url must not contain userinfo.")));
 	}
@@ -598,25 +578,25 @@ fn parse_redirect_url(raw: &str) -> Result<Url> {
 		return Err!(Request(InvalidParam("Unsupported redirect_url scheme.")));
 	}
 
-	Ok(redirect_url)
+	Ok(())
 }
 
 fn internal_oidc_callback_purpose(
 	services: &Services,
 	redirect_url: &Url,
-	raw_redirect_uri: &str,
 ) -> Option<LoginTokenPurpose> {
 	services.oauth.get_server().ok()?;
 	let client = services.config.well_known.client.as_ref()?;
 
-	if !has_strict_http_redirect_path(raw_redirect_uri)
-		|| !matches!(client.scheme(), "http" | "https")
+	if !matches!(client.scheme(), "http" | "https")
 		|| !client.username().is_empty()
 		|| client.password().is_some()
 		|| client.query().is_some()
 		|| client.fragment().is_some()
 		|| !is_strict_plain_path(client.path())
 		|| client.origin() != redirect_url.origin()
+		|| !redirect_url.username().is_empty()
+		|| redirect_url.password().is_some()
 		|| redirect_url.fragment().is_some()
 		|| !is_strict_plain_path(redirect_url.path())
 		|| redirect_url.path().contains("//")

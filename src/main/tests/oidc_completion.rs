@@ -38,10 +38,8 @@ use tuwunel_service::{
 };
 
 use self::{
-	browser_session::browser_session,
-	client::wait_until_ready,
-	session_selection::session_selection,
-	token_purpose::{serve_provider, token_purpose},
+	browser_session::browser_session, client::wait_until_ready,
+	session_selection::session_selection, token_purpose::token_purpose,
 };
 
 struct Case<'a> {
@@ -60,20 +58,13 @@ const STATE: &str = "state&<quoted>\"'";
 fn native_completion_ends_form_navigation() -> Result {
 	let listener = TcpListener::bind(("127.0.0.1", 0))?;
 	let port = listener.local_addr()?.port();
-	let base = format!("http://127.0.0.1:{port}");
-	let provider = TcpListener::bind(("127.0.0.1", 0))?;
-	let issuer = format!("http://{}", provider.local_addr()?);
-
-	provider.set_nonblocking(true)?;
-
 	let args = Args::default_test(&["fresh", "cleanup"])
 		.with_loopback_listener(port)
 		.with_option("listening=true")
 		.with_option("http.ip_source=\"x_real_ip\"")
-		.with_option(format!("well_known.client=\"{base}\""))
+		.with_option("well_known.client=\"https://localhost\"")
 		.with_option("registration.enable=true")
 		.with_option(format!("registration.token=\"{REGISTRATION_TOKEN}\""))
-		.with_option("authentication.login.single_sso=false")
 		.with_option("authentication.oidc.native_auth=true")
 		.with_option("authentication.oidc.require_pkce=false")
 		.with_option("authentication.oidc.require_client_approval=true")
@@ -90,23 +81,19 @@ fn native_completion_ends_form_navigation() -> Result {
 
 	let args = [("first", "First SSO"), ("second", "Second SSO")]
 		.into_iter()
-		.fold(args, |args, provider| with_provider(args, provider, &issuer));
+		.fold(args, with_provider);
 
 	let runtime = Runtime::new(Some(&args))?;
 	let server = Server::new(Some(&args), Some(&runtime))?;
 
 	runtime.block_on(async {
 		let services = async_start(&server).await?;
+		let base = format!("http://127.0.0.1:{port}");
 
 		drop(listener);
 
 		let exercise = async {
-			let check = exercise(&services, &base);
-			pin_mut!(check);
-			let outcome = tokio::select! {
-				outcome = check => outcome,
-				outcome = serve_provider(provider, issuer) => outcome,
-			};
+			let outcome = exercise(&services, &base).await;
 			let shutdown = server.server.shutdown();
 
 			outcome.and(shutdown)
@@ -122,14 +109,14 @@ fn native_completion_ends_form_navigation() -> Result {
 	})
 }
 
-fn with_provider(args: Args, (brand, name): (&str, &str), issuer: &str) -> Args {
+fn with_provider(args: Args, (brand, name): (&str, &str)) -> Args {
 	let option = |key: &str, value: &str| format!("identity_provider.{brand}.{key}=\"{value}\"");
 
 	args.with_option(option("client_id", &format!("{brand}-idp")))
 		.with_option(option("client_secret", "test-secret"))
 		.with_option(option("brand", brand))
 		.with_option(option("name", name))
-		.with_option(option("issuer_url", issuer))
+		.with_option(option("issuer_url", &format!("https://{brand}.invalid")))
 }
 
 async fn exercise(services: &Services, base: &str) -> Result {
@@ -285,7 +272,9 @@ async fn check_dcr_allowlist(client: &Client, base: &str) -> Result {
 		("https://io.allowed.app/cb", "web", StatusCode::FORBIDDEN),
 		("https://example.test/login/example", "web", StatusCode::CREATED),
 		("https://example.test/pages/user/", "web", StatusCode::FORBIDDEN),
-		("https://example.test/pages/../login/example", "web", StatusCode::FORBIDDEN),
+		("https://example.test/login/../pages/user/", "web", StatusCode::FORBIDDEN),
+		("https://example.test/login/a%2fb", "web", StatusCode::FORBIDDEN),
+		("https://example.test/login/example#fragment", "web", StatusCode::BAD_REQUEST),
 	] {
 		let response = client
 			.post(format!("{base}/_tuwunel/oidc/registration"))
@@ -609,17 +598,7 @@ async fn account_code(
 	redirect: &str,
 ) -> Result<String> {
 	let completion = login(client, base, client_id, redirect, "query").await?;
-
-	approve_for_code(client, base, &completion, redirect).await
-}
-
-async fn approve_for_code(
-	client: &Client,
-	base: &str,
-	completion: &Url,
-	redirect: &str,
-) -> Result<String> {
-	let response = approve(client, base, completion, "approve").await?;
+	let response = approve(client, base, &completion, "approve").await?;
 	let html = response.error_for_status()?.text().await?;
 	let destination = html
 		.split("href=\"")

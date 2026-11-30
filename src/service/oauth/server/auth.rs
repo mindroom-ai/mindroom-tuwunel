@@ -121,9 +121,10 @@ pub fn store_auth_request(&self, req_id: &str, request: &AuthRequest) {
 /// Read an authorization request without consuming it.
 ///
 /// A flow that pauses for a user gesture reads the request to decide what to
-/// show, then takes it with `take_auth_request` once the gesture arrives.
-/// An unknown or expired request is a `NotFound`, and an expired one is
-/// evicted as it is found, so no caller ever renders against a stale request.
+/// show, then takes it with `take_auth_request` or retires it with
+/// `retire_auth_request` once the gesture arrives. An unknown or expired request
+/// is a `NotFound`, and an expired one is evicted as it is found, so no caller
+/// ever renders against a stale request.
 #[implement(super::Server)]
 pub async fn peek_auth_request(&self, req_id: &str) -> Result<AuthRequest> {
 	let request = self
@@ -188,21 +189,17 @@ pub async fn bind_auth_request_to_local(&self, req_id: &str) -> Result {
 	.await
 }
 
-/// Take a pending request exactly once, removing it after validation.
+/// Take a pending request exactly once, removing it.
 ///
 /// A request that changed since the caller read it is refused. The lock is the
 /// one provider selection and local claims acquire, so neither can change the
-/// request between the comparison, validation and removal.
+/// request between the comparison and the removal.
 #[implement(super::Server)]
-pub async fn take_auth_request<Validate>(
+pub async fn take_auth_request(
 	&self,
 	req_id: &str,
 	expected: &AuthRequest,
-	validate: Validate,
-) -> Result
-where
-	Validate: Future<Output = Result>,
-{
+) -> Result<AuthRequest> {
 	let _lock = self.auth_request_locks.lock(req_id).await;
 	let request = self.peek_auth_request(req_id).await?;
 
@@ -210,10 +207,20 @@ where
 		return Err!(Request(Forbidden("Authorization request changed during sign-in")));
 	}
 
-	validate.await?;
 	self.remove_auth_request(req_id);
 
-	Ok(())
+	Ok(request)
+}
+
+/// Retire a pending request under its lock without reading it.
+///
+/// A refusal needs nothing from the request, and holding the lock keeps a
+/// concurrent provider selection from writing it back.
+#[implement(super::Server)]
+pub async fn retire_auth_request(&self, req_id: &str) {
+	let _lock = self.auth_request_locks.lock(req_id).await;
+
+	self.remove_auth_request(req_id);
 }
 
 /// Remove a pending authorization request without taking its lock.

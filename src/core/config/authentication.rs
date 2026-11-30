@@ -444,9 +444,10 @@ pub struct Oidc {
 	/// - A full URL such as `https://chat.example.com/` matches only that path.
 	///   A terminal `/*` such as `https://chat.example.com/login/*` allows
 	///   `/login/` and its descendants, not `/login` or `/login-elsewhere`.
-	///   Rules cannot include userinfo, a query or a fragment. Targets can
-	///   have queries and fragments. Paths are case-sensitive and reject
-	///   traversal and encoded separators. Scheme and port must match, but
+	///   Rules cannot include userinfo, a query or a fragment. Targets may
+	///   have queries, but fragments are allowed only for Matrix SSO; OIDC
+	///   registration rejects them. Matching uses case-sensitive parsed paths
+	///   and rejects encoded separators. Scheme and port must match, but
 	///   loopback `http` rules without a port allow ephemeral ports.
 	/// - A bare host such as `chat.example.com` or `::1` matches EVERY path
 	///   and port at the exact host over HTTPS or loopback HTTP.

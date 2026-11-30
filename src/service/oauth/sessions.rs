@@ -27,6 +27,7 @@ use tuwunel_core::{
 use tuwunel_database::{
 	Cbor, Database, Deserialized, Ignore, KeyVal, Map, Txn, deserialize_from_slice,
 };
+use url::Url;
 
 pub use self::adopt::Counts;
 use super::{Provider, Providers, UserInfo, unique_id as session_unique_id};
@@ -64,10 +65,6 @@ pub struct Session {
 	/// with this session.
 	pub idp_id: Option<String>,
 
-	/// Provider that started this sign-in, carried by later grants in the chain.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub chain_start_idp_id: Option<String>,
-
 	/// Session ID used as the index key for this session itself.
 	pub sess_id: Option<SessionId>,
 
@@ -101,8 +98,8 @@ pub struct Session {
 	/// Access scope actually granted (if supported).
 	pub scope: Option<String>,
 
-	/// Original redirect URI, kept verbatim so path trust cannot rely on normalization.
-	pub redirect_uri: Option<String>,
+	/// Redirect URL
+	pub redirect_url: Option<Url>,
 
 	/// Challenge preimage
 	#[debug("{}", redacted_debug!(code_verifier))]

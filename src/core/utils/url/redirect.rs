@@ -29,7 +29,6 @@ pub fn redirect_allowlisted(allowed: &[String], uri: &str) -> bool {
 				!url.has_authority() && scheme.eq_ignore_ascii_case(url.scheme()),
 			| Some(RedirectRule::Path(rule, any_port)) =>
 				redirect_origin_matches(&rule, &url, any_port)
-					&& has_strict_http_redirect_path(uri)
 					&& is_strict_plain_path(url.path())
 					&& rule.path().strip_suffix('*').map_or_else(
 						|| url.path() == rule.path(),
@@ -37,18 +36,6 @@ pub fn redirect_allowlisted(allowed: &[String], uri: &str) -> bool {
 					),
 			| None => false,
 		})
-}
-
-/// Whether an allowlist entry can match any redirect.
-#[must_use]
-pub fn valid_redirect_allowlist_entry(entry: &str) -> bool {
-	RedirectRule::parse(entry).is_some()
-}
-
-/// Whether this rule allows every path on the given web origin.
-#[must_use]
-pub fn redirect_allowlist_entry_covers_origin(entry: &str, client: &Url) -> bool {
-	RedirectRule::parse(entry).is_some_and(|rule| rule.covers_origin(client))
 }
 
 pub(crate) enum RedirectRule<'a> {
@@ -127,14 +114,6 @@ fn redirect_origin_matches(rule: &Url, url: &Url, any_port: bool) -> bool {
 		&& (any_port || rule.port_or_known_default() == url.port_or_known_default())
 }
 
-/// Whether an HTTP(S) redirect's raw path is plain, before URL parsing can
-/// normalize it. An absent path means `/`.
-#[must_use]
-pub fn has_strict_http_redirect_path(uri: &str) -> bool {
-	raw_http_authority_and_path(uri)
-		.is_some_and(|(_, path)| is_strict_plain_path(if path.is_empty() { "/" } else { path }))
-}
-
 fn raw_http_authority_and_path(uri: &str) -> Option<(&str, &str)> {
 	let (scheme, rest) = uri.split_once("://")?;
 	if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
@@ -209,19 +188,17 @@ mod tests {
 	}
 
 	#[test]
-	fn scoped_redirect_path_safety_uses_the_raw_and_parsed_paths() {
+	fn scoped_redirects_check_the_parsed_path() {
 		let rules = ["https://chat.example.com/login/*".to_owned()];
 		for path in [
-			"/pages/../login/example",
-			"/login/./example",
+			"/login/../other/example",
+			"/login/%2e%2e/other/example",
 			"/login/%2Fexample",
 			"/login/a%2eb",
 			"/login/%5Cexample",
 			"/login/%252e",
 			"/login/%00",
 			"/login/%",
-			"/lo\tgin/example",
-			"\\login/example",
 		] {
 			assert!(
 				!redirect_allowlisted(&rules, &format!("https://chat.example.com{path}")),
@@ -242,7 +219,7 @@ mod tests {
 			"/login;param/other",
 		] {
 			let uri = format!("https://example.com{path}");
-			assert!(!valid_redirect_allowlist_entry(&uri), "{uri}");
+			assert!(RedirectRule::parse(&uri).is_none(), "{uri}");
 			assert!(!redirect_allowlisted(&rules, &uri), "{uri}");
 		}
 	}
@@ -262,6 +239,8 @@ mod tests {
 			("http://[::1]:80/cb", "http://[::1]:49152/cb", false),
 			("http://localhost:49152/cb", "http://localhost:49152/cb", true),
 			("http://localhost/cb", "http://[::1]:49152/cb", false),
+			("http://localhost:80/cb", "http://localhost:49152/cb", false),
+			("http://localhost:80/cb", "http://localhost/cb", true),
 		] {
 			assert_eq!(
 				redirect_allowlisted(&[rule.to_owned()], target),
@@ -286,11 +265,16 @@ mod tests {
 			"https://chat.example.com/*/cb",
 			"https://chat.example.com/a/../login/*",
 			"https://chat.example.com/login/%5c",
+			"https://chat.example.com/login/%2f",
+			"https://chat.example.com/login/%2e%2e/other",
+			"https://chat.example.com/login/%25",
+			"https://chat.example.com/login/%00",
+			"http://localhost:/cb",
 			"http://chat.example.com/",
 			"https:",
 			"io.example.app:/cb",
 		] {
-			assert!(!valid_redirect_allowlist_entry(entry), "{entry}");
+			assert!(RedirectRule::parse(entry).is_none(), "{entry}");
 		}
 
 		let client = Url::parse("https://chat.example.com:8443/base").unwrap();
@@ -303,8 +287,9 @@ mod tests {
 			("io.example.app:", false),
 			("other.example.com", false),
 		] {
-			assert!(valid_redirect_allowlist_entry(entry), "{entry}");
-			assert_eq!(redirect_allowlist_entry_covers_origin(entry, &client), covers, "{entry}");
+			let rule =
+				RedirectRule::parse(entry).unwrap_or_else(|| panic!("invalid rule: {entry}"));
+			assert_eq!(rule.covers_origin(&client), covers, "{entry}");
 		}
 	}
 

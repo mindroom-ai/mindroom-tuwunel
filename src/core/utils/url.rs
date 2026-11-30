@@ -14,10 +14,7 @@ use http::Uri;
 use url::{Host, Url, form_urlencoded::Serializer};
 
 pub(crate) use self::redirect::RedirectRule;
-pub use self::redirect::{
-	has_strict_http_redirect_path, redirect_allowlist_entry_covers_origin, redirect_allowlisted,
-	valid_redirect_allowlist_entry,
-};
+pub use self::redirect::redirect_allowlisted;
 use super::string::is_unreserved_byte;
 
 /// Percent-encodes a string for use in a URL component.

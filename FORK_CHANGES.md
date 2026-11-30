@@ -150,12 +150,13 @@ scheme rules. Path-scoped rules apply to dynamic OIDC registration and approval
 waivers too. Startup and reload warn about malformed entries and rules trusting
 all paths on `well_known.client`.
 
-Login tokens are redeemable only by their issuing flow. OIDC authorization also
-checks the selected authentication branch before showing approval or retiring
-its request. Unspent login tokens and ongoing SSO redirects from the old format
-require restarting sign-in after upgrading; established sessions are unaffected.
-Rolling back to an older release binary stops enforcing the purpose check on
-unexpired tokens until `login_token_ttl` elapses.
+Single-use login tokens are redeemable only by their issuing flow: Matrix
+login, OIDC authorization completion, OIDC account management, or OIDC device
+approval. The SSO session format is unchanged, and OIDC completion does not
+add a provider-branch check. Sign-ins holding an unspent token from before the
+upgrade must restart; established sessions are unaffected. Rolling back to an
+older release binary stops enforcing the purpose check on unexpired tokens
+until `authentication.login.token_ttl` elapses.
 
 ## How To Inspect
 - Fork commits: `git log --reverse --oneline <upstream-base>..HEAD`

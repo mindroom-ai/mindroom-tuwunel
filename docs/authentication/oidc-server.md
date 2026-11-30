@@ -288,7 +288,9 @@ trailing `/` for a root-only redirect. A terminal `/*` matches descendants at a
 slash boundary, including `/login/` itself in this example. The scheme and
 port must match, except that a loopback HTTP entry without an explicit port
 allows any port. A bare host still covers all HTTPS paths and ports for that
-host, and allows HTTP for loopback hosts.
+host, and allows HTTP for loopback hosts. Matching uses the parsed target
+path. Targets may carry queries, but fragments are allowed only for Matrix
+SSO; OIDC dynamic client registration rejects fragments.
 
 Ordinary dynamic client registration rejects nondefault ports in loopback
 redirect URIs, so use a portless rule like `http://localhost/cb` to allowlist
