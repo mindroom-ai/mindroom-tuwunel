@@ -133,6 +133,14 @@ async fn sends(services: &Services, session: &str, initial: &str) -> Result {
 		assert_refused(refused, StatusCode::BAD_REQUEST, errcode).await?;
 	}
 
+	// A recorded transaction bypasses both the byte limit and the token limit.
+	let over_limits = format!("[{}", r#"{"a":0},"#.repeat(4_096));
+	let replay = raw(services, Method::PUT, &retried, &over_limits).await?;
+
+	assert_eq!(replay.status(), StatusCode::OK);
+	assert_eq!(accepted(replay).await?, sent);
+	assert_eq!(read(services, session).await?, stored);
+
 	let conflict = send(services, session, "two", initial, PAYLOAD).await?;
 
 	assert_refused(conflict, StatusCode::CONFLICT, "IO_ELEMENT_MSC4388_CONCURRENT_WRITE").await?;
