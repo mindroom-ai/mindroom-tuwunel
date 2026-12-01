@@ -1,6 +1,6 @@
 //! Ordered live title notices for each thread, independent of its reply window.
 
-use std::str::from_utf8;
+use std::{pin::pin, str::from_utf8};
 
 use futures::{Stream, StreamExt, TryStreamExt, stream::empty};
 use ruma::{EventId, RoomId, events::TimelineEventType};
@@ -10,15 +10,15 @@ use tuwunel_core::{
 	smallvec::{SmallVec, smallvec},
 	utils::{
 		result::{LogErr, NotFound},
-		stream::{ReadyExt, TryBroadbandExt, TryReadyExt},
+		stream::{TryBroadbandExt, TryReadyExt},
 	},
 };
 use tuwunel_database::Txn;
-use tuwunel_matrix::{Event, Pdu, PduCount, RawPduId};
+use tuwunel_matrix::{Event, Pdu, PduCount, RawPduId, pdu::PduEvent};
 
 use super::{Service, activity_key, counts_replies, root_id, thread_relation_root};
 use crate::{
-	integrity::{leading_json, leading_record},
+	integrity::{leading_json, leading_record, undecodable},
 	migrations::MINDROOM_REBUILD_THREAD_TITLES,
 };
 
@@ -86,16 +86,19 @@ pub(super) async fn redacted_title_keys(
 	let Some(titles) = &self.db.threadrootid_titlecounts else {
 		return SmallVec::new();
 	};
+	let key = title_key(root_id, reply_count);
 	if emptied {
 		let prefix = title_prefix(root_id);
-		return titles
-			.raw_keys_prefix(&prefix)
-			.ready_filter_map(|result| result.log_err().ok().map(TitleKey::from_slice))
-			.collect()
-			.await;
+		let mut keys = smallvec![TitleKey::from_buf(key)];
+		let mut scan = pin!(titles.raw_keys_prefix(&prefix));
+		while let Ok(Some(row)) = scan.try_next().await.log_err() {
+			if row != key {
+				keys.push(TitleKey::from_slice(row));
+			}
+		}
+		return keys;
 	}
 
-	let key = title_key(root_id, reply_count);
 	match titles.exists(&key).await {
 		| Err(error) if error.is_not_found() => SmallVec::new(),
 		| result => {
@@ -104,6 +107,41 @@ pub(super) async fn redacted_title_keys(
 			smallvec![TitleKey::from_buf(key)]
 		},
 	}
+}
+
+/// Removes a purged event's title entry and any title entries rooted at it.
+#[implement(Service)]
+pub(crate) async fn stage_purge_title_keys(
+	&self,
+	txn: &mut Txn,
+	raw_id: RawPduId,
+	pdu: &PduEvent,
+) -> Result {
+	let Some(titles) = &self.db.threadrootid_titlecounts else { return Ok(()) };
+	if let Some(root) = thread_relation_root(pdu)
+		&& let Some(root_id) = self
+			.services
+			.timeline
+			.get_pdu_id(&root)
+			.await
+			.optional()?
+		&& root_id.shortroomid() == raw_id.shortroomid()
+	{
+		let key = title_key(root_id, raw_id.pdu_count());
+		// Also clean up stale keys for replies whose content no longer marks them as titles.
+		if is_thread_title(pdu) || titles.exists(&key).await.optional()?.is_some() {
+			txn.del_raw(titles, key);
+		}
+	}
+
+	let prefix = title_prefix(raw_id);
+	titles
+		.raw_keys_prefix(&prefix)
+		.ready_try_for_each(|key| {
+			txn.del_raw(titles, key);
+			Ok(())
+		})
+		.await
 }
 
 /// Walk at most `limit` title keys, newest first, without sender-private fields.
@@ -148,9 +186,18 @@ async fn load_title(
 		.map(|pdu| (count, pdu.without_private_unless_sender(None))))
 }
 
-/// Rebuild from live thread relations; transient read failures leave it retryable.
+/// Rebuild from live thread relations; storage failures leave it retryable.
 #[implement(Service)]
 pub async fn rebuild_thread_titles(&self) -> Result {
+	self.rebuild_thread_titles_from(self.db.threadid_userids.raw_keys())
+		.await
+}
+
+#[implement(Service)]
+pub(super) async fn rebuild_thread_titles_from<'a>(
+	&self,
+	roots: impl Stream<Item = Result<&'a [u8]>> + Send,
+) -> Result {
 	let Some(titles) = &self.db.threadrootid_titlecounts else {
 		return Err!(Database("threadrootid_titlecounts column family is unavailable"));
 	};
@@ -164,10 +211,7 @@ pub async fn rebuild_thread_titles(&self) -> Result {
 		.ready_try_for_each(|_| server.check_running())
 		.await?;
 
-	let unreadable = self
-		.db
-		.threadid_userids
-		.raw_keys()
+	roots
 		.inspect_err(|error| error!(%error, "Thread roots could not be scanned."))
 		.ready_try_filter_map(|key| Ok(root_id(key).log_err().ok()))
 		.broad_and_then(async |root_id| {
@@ -175,39 +219,52 @@ pub async fn rebuild_thread_titles(&self) -> Result {
 				.await
 				.inspect_err(|error| error!(?root_id, %error, "Thread titles not indexed."))
 		})
-		.map(|result| match result {
-			| Err(error) if error.is_interrupted() => Err(error),
-			| Err(error) if error.is_transient_io() => Ok(1),
-			| _ => Ok(0),
-		})
-		.ready_try_fold(0_usize, |total, failed| Ok(total.saturating_add(failed)))
+		.ready_try_for_each(|()| Ok(()))
 		.await?;
-
-	if unreadable != 0 {
-		return Err!(Database("{unreadable} thread title reads failed"));
-	}
 
 	server.check_running()?;
 	global.insert(MINDROOM_REBUILD_THREAD_TITLES, []);
 	Ok(())
 }
 
+// Only decoding errors in the fetched row are skippable; an I/O error must fail the rebuild.
+#[implement(Service)]
+async fn title_summary_root(
+	&self,
+	root_id: &RawPduId,
+) -> Result<Option<ruma::CanonicalJsonObject>> {
+	match self.try_summary_root(root_id).await {
+		| Err(error) if undecodable(&error) => {
+			error!(?root_id, %error, "Skipping undecodable thread root.");
+			Ok(None)
+		},
+		| result => result,
+	}
+}
+
 #[implement(Service)]
 async fn index_thread_titles(&self, root_id: RawPduId) -> Result {
 	let services = &self.services;
 	services.server.check_running()?;
-	let Some(root) = self.try_summary_root(&root_id).await? else { return Ok(()) };
+	let Some(root) = self.title_summary_root(&root_id).await? else {
+		return Ok(());
+	};
 	if !counts_replies(&root) {
 		return Ok(());
 	}
-	let room_id: &RoomId = root.get("room_id").try_into()?;
-	let root_event_id: Option<&EventId> = root
-		.get("event_id")
-		.map(TryInto::try_into)
-		.transpose()?;
+	let room_id = <&RoomId>::try_from(root.get("room_id"));
+	let root_event_id = <&EventId>::try_from(root.get("event_id"));
+	let (Ok(room_id), Ok(root_event_id)) = (room_id.log_err(), root_event_id.log_err()) else {
+		return Ok(());
+	};
 	let _lock = services.state.mutex.lock(room_id).await;
 	// A live repair can race with a redaction or a purge before taking the lock.
-	if !self.root_counts_replies(&root_id).await? {
+	if !self
+		.title_summary_root(&root_id)
+		.await?
+		.as_ref()
+		.is_some_and(counts_replies)
+	{
 		return Ok(());
 	}
 
@@ -233,8 +290,7 @@ async fn index_thread_titles(&self, root_id: RawPduId) -> Result {
 					.is_ok_and(may_carry_title)
 				&& let Ok(child) = leading_json::<Pdu>(&raw).log_err()
 				&& child.room_id() == room_id
-				&& thread_relation_root(&child)
-					.is_some_and(|target| root_event_id.is_none_or(|root| target == root))
+				&& thread_relation_root(&child).is_some_and(|target| target == root_event_id)
 			{
 				self.stage_title(&mut txn, root_id, count, &child);
 			}

@@ -1,7 +1,9 @@
-use futures::TryStreamExt;
+use std::io::{Error as IoError, ErrorKind as IoErrorKind};
+
+use futures::{TryStreamExt, stream};
 use ruma::{EventId, event_id, room_id, user_id};
 use serde_json::{Value, from_value, json, to_vec};
-use tuwunel_core::{Result, config::Figment, utils::result::NotFound};
+use tuwunel_core::{Error, Result, config::Figment, utils::result::NotFound};
 use tuwunel_database::{Json, SEP};
 use tuwunel_matrix::{Event, Pdu, PduCount, PduId, RawPduId, pdu::DELAY_ID};
 
@@ -251,6 +253,50 @@ async fn rebuild_indexes_title_with_trailing_separator_and_stamps_marker() -> Re
 	services.db["global"]
 		.exists(MINDROOM_REBUILD_THREAD_TITLES)
 		.await?;
+	Ok(())
+}
+
+#[tokio::test]
+async fn rebuild_skips_damaged_rows_but_stops_at_first_storage_error() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else { return Ok(()) };
+	let services = &fixture.services;
+	let roots = &services.db["threadid_userids"];
+	let pdus = &services.db["pduid_pdu"];
+	roots.insert(b"malformed", []);
+	for (count, row) in [
+		(1, b"{not JSON}".as_slice()),
+		(2, br#"{"unsigned":{"m.relations":{"m.thread":{"count":1}}}}"#.as_slice()),
+	] {
+		roots.insert(&pdu_id(count), []);
+		pdus.insert(&pdu_id(count), row);
+	}
+	services.threads.rebuild_thread_titles().await?;
+	assert_eq!(keys(services).await?, Vec::<Vec<u8>>::new());
+	let global = &services.db["global"];
+	global
+		.exists(MINDROOM_REBUILD_THREAD_TITLES)
+		.await?;
+
+	// Model a RocksDB cursor that cannot advance after a bad block read.
+	let mut reads = 0;
+	let failing_roots = stream::poll_fn(|_| {
+		reads += 1;
+		assert_eq!(reads, 1, "a failed cursor must not be polled again");
+		let error = Error::from(IoError::new(IoErrorKind::InvalidData, "bad block"));
+		std::task::Poll::Ready(Some(Err(error)))
+	});
+	let result = services
+		.threads
+		.rebuild_thread_titles_from(failing_roots)
+		.await;
+	let Err(Error::Io(error)) = result else { panic!("got {result:?}") };
+	assert_eq!(error.kind(), IoErrorKind::InvalidData);
+	assert!(
+		global
+			.exists(MINDROOM_REBUILD_THREAD_TITLES)
+			.await
+			.is_not_found()
+	);
 	Ok(())
 }
 

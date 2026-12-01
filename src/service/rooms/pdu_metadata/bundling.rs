@@ -13,11 +13,7 @@ use tuwunel_core::{
 	arrayvec::ArrayVec,
 	implement,
 	result::LogErr,
-	utils::{
-		BoolExt,
-		stream::{ReadyExt, TryIgnore},
-		u64_from_u8,
-	},
+	utils::{BoolExt, stream::ReadyExt, u64_from_u8},
 };
 use tuwunel_matrix::{Event, Pdu, PduCount, PduId, RawPduId};
 
@@ -401,19 +397,20 @@ async fn walk_replies<'a>(
 		.relations
 		.thread_summary_search_limit;
 
-	self.services
-		.threads
-		.thread_replies(root_id, limit)
-		.ignore_err()
-		.fold((0, None), async |(hidden, newest): (usize, Option<Pdu>), (_, reply)| {
-			let shown = self.shown_to(sender_user, ignored, &reply).await;
+	until_read_error(
+		self.services
+			.threads
+			.thread_replies(root_id, limit),
+	)
+	.fold((0, None), async |(hidden, newest): (usize, Option<Pdu>), (_, reply)| {
+		let shown = self.shown_to(sender_user, ignored, &reply).await;
 
-			match shown {
-				| true => (hidden, newest.or(Some(reply))),
-				| false => (hidden.saturating_add(1), newest),
-			}
-		})
-		.await
+		match shown {
+			| true => (hidden, newest.or(Some(reply))),
+			| false => (hidden.saturating_add(1), newest),
+		}
+	})
+	.await
 }
 
 /// MSC4025: the stored thread bundle carries a full `latest_event` of any
@@ -590,26 +587,27 @@ fn replacement_children<'a>(
 	seek.extend(prefix.iter().copied());
 	seek.extend([u8::MAX; size_of::<u64>() * 2]);
 
-	self.db
-		.relatesto_typed
-		.rev_raw_keys_from(seek.as_slice())
-		.ignore_err()
-		.ready_take_while(move |key| key.starts_with(&prefix))
-		.take(limit)
-		.map(|key| u64_from_u8(&key[CHILD_COUNT_OFFSET..KEY_LEN]))
-		.map(PduCount::from_unsigned)
-		.map(move |count| (shortroomid, count))
-		.filter_map(async |(shortroomid, count)| {
-			let child_id: RawPduId = PduId { shortroomid, count }.into();
-			self.services
-				.timeline
-				.get_pdu_from_id(&child_id)
-				.await
-				.ok()
-				.filter(|child| !child.is_redacted())
-				.filter(|child| child.sender() == parent.sender())
-				.filter(|child| child.kind() == parent.kind())
-		})
+	until_read_error(
+		self.db
+			.relatesto_typed
+			.rev_raw_keys_from(seek.as_slice()),
+	)
+	.ready_take_while(move |key| key.starts_with(&prefix))
+	.take(limit)
+	.map(|key| u64_from_u8(&key[CHILD_COUNT_OFFSET..KEY_LEN]))
+	.map(PduCount::from_unsigned)
+	.map(move |count| (shortroomid, count))
+	.filter_map(async |(shortroomid, count)| {
+		let child_id: RawPduId = PduId { shortroomid, count }.into();
+		self.services
+			.timeline
+			.get_pdu_from_id(&child_id)
+			.await
+			.ok()
+			.filter(|child| !child.is_redacted())
+			.filter(|child| child.sender() == parent.sender())
+			.filter(|child| child.kind() == parent.kind())
+	})
 }
 
 /// The spec'd redacted form of a thread root whose sender the requester ignores.
@@ -640,6 +638,15 @@ pub async fn redacted_root(
 
 const TITLE: &str = "io.mindroom.title";
 const REPLY: &str = "io.mindroom.latest_reply";
+
+// A RocksDB cursor can keep yielding the same error without advancing.
+fn until_read_error<'a, T: Send + 'a>(
+	stream: impl Stream<Item = Result<T>> + Send + 'a,
+) -> impl Stream<Item = T> + Send + 'a {
+	stream
+		.ready_take_while(|result| result.as_ref().log_err().is_ok())
+		.ready_filter_map(Result::ok)
+}
 
 /// Row budget per relation, title, or edit walk for the previews.
 const PREVIEW_ROWS: usize = 50;
@@ -680,15 +687,16 @@ async fn bundle_thread_previews<'a>(&'a self, user: &'a UserId, root: &'a mut Pd
 		{
 			// Drop this stream before opening the title index walk.
 			let mut replies = Box::pin(
-				services
-					.threads
-					.thread_replies(root_id, PREVIEW_ROWS)
-					.ignore_err()
-					.ready_filter(|(_, pdu)| {
-						pdu.room_id() == root.room_id()
-							&& pdu.state_key().is_none()
-							&& *pdu.kind() != TimelineEventType::RoomEncrypted
-					}),
+				until_read_error(
+					services
+						.threads
+						.thread_replies(root_id, PREVIEW_ROWS),
+				)
+				.ready_filter(|(_, pdu)| {
+					pdu.room_id() == root.room_id()
+						&& pdu.state_key().is_none()
+						&& *pdu.kind() != TimelineEventType::RoomEncrypted
+				}),
 			);
 			while let Some((count, child)) = replies.next().await {
 				let title = is_thread_title(&child);
@@ -711,12 +719,11 @@ async fn bundle_thread_previews<'a>(&'a self, user: &'a UserId, root: &'a mut Pd
 			}
 		}
 		if found_title.is_none() {
-			let mut titles = Box::pin(
+			let mut titles = Box::pin(until_read_error(
 				services
 					.threads
-					.thread_titles(root_id, PREVIEW_ROWS)
-					.ignore_err(),
-			);
+					.thread_titles(root_id, PREVIEW_ROWS),
+			));
 			while let Some((count, child)) = titles.next().await {
 				if child.room_id() == root.room_id()
 					&& is_thread_title(&child)
@@ -867,8 +874,84 @@ mod tests {
 		assert_previews(services, &mut root).await
 	}
 
+	#[tokio::test]
+	async fn selective_purge_preserves_local_previews_and_purging_root_clears_titles() -> Result {
+		let Some(fixture) = fixture(Figment::new()).await? else { return Ok(()) };
+		let services = &fixture.services;
+		let rows = u64::try_from(PREVIEW_ROWS).expect("preview row limit fits in u64");
+		let (root_id, mut root) = seed_preview_root(services, rows + 2).await?;
+		let writer = user_id!("@writer:localhost");
+		let remote = user_id!("@writer:remote.example");
+		let store = |count, child: &EventId, sender, kind| {
+			store_preview_child(services, root_id, count, child, sender, kind);
+		};
+		let old_title = event_id!("$old-title:localhost");
+		store(3, old_title, writer, Child::Title);
+		for pos in 0..rows {
+			let remote_title = EventId::parse(format!("$remote-title-{pos}:remote.example"))?;
+			store(4 + pos, &remote_title, remote, Child::Title);
+		}
+		let reply = event_id!("$reply:localhost");
+		store(4 + rows, reply, writer, Child::Reply);
+
+		// Purging a relation child leaves native rows dangling under the surviving root,
+		// so the old local title still needs the separate title index.
+		let purged = services
+			.timeline
+			.purge_history(root.room_id(), PduCount::Normal(4 + rows), false)
+			.await?;
+		assert_eq!(purged, PREVIEW_ROWS);
+		services
+			.pdu_metadata
+			.bundle_thread_previews(user_id!("@reader:localhost"), &mut root)
+			.await?;
+		let unsigned = unsigned_of(&root);
+		let thread = &unsigned["m.relations"]["m.thread"];
+		assert_eq!(thread[TITLE]["event_id"], old_title.as_str());
+		assert_eq!(thread[REPLY]["event_id"], reply.as_str());
+
+		// Only the root is removed; the title PDU survives but its index key must go.
+		assert_eq!(
+			services
+				.timeline
+				.purge_history(root.room_id(), PduCount::Normal(3), true)
+				.await?,
+			1
+		);
+		services.timeline.get_pdu_id(old_title).await?;
+		assert!(
+			services.db[TITLES]
+				.raw_keys()
+				.boxed()
+				.next()
+				.await
+				.is_none()
+		);
+		Ok(())
+	}
+
 	async fn seed_preview_thread(services: &Services) -> Result<Pdu> {
-		let root_id = event_id!("$root:localhost");
+		let (root_id, root) = seed_preview_root(services, 3).await?;
+		// A downgraded writer added the newer title without indexing it.
+		for (count, child, kind) in [
+			(3, event_id!("$old-title:localhost"), Child::Title),
+			(4, event_id!("$new-title:localhost"), Child::UnindexedTitle),
+			(5, event_id!("$reply:localhost"), Child::Reply),
+		] {
+			store_preview_child(
+				services,
+				root_id,
+				count,
+				child,
+				user_id!("@writer:localhost"),
+				kind,
+			);
+		}
+		Ok(root)
+	}
+
+	async fn seed_preview_root(services: &Services, replies: u64) -> Result<(RawPduId, Pdu)> {
+		let root = event_id!("$root:localhost");
 		let room = room_id!("!thread:localhost");
 		let writer = user_id!("@writer:localhost");
 		let history = event_id!("$history:localhost");
@@ -882,12 +965,9 @@ mod tests {
 				count: PduCount::Normal(count),
 			})
 		};
-		let store = |count, event_id: &EventId, event| {
-			services.db["eventid_pduid"].insert(event_id.as_bytes(), id(count).as_bytes());
-			services.db["pduid_pdu"].raw_put(id(count), Json(event));
-		};
-		store(
-			1,
+		store_preview_pdu(
+			services,
+			id(1),
 			history,
 			with_state_key(
 				pdu_json(
@@ -904,29 +984,54 @@ mod tests {
 			compress_state(services, &StateEventType::RoomHistoryVisibility, "", history).await;
 		save_room_state(services, room, Arc::new([state].into())).await?;
 
-		let mut root = pdu_json(root_id, room, writer, "m.room.message", &json!({}));
-		root["unsigned"] = json!({"m.relations": {"m.thread": {"count": 3}}});
-		store(2, root_id, root.clone());
-		for (count, child, title) in [
-			(3, event_id!("$old-title:localhost"), true),
-			(4, event_id!("$new-title:localhost"), true),
-			(5, event_id!("$reply:localhost"), false),
-		] {
-			let mut content = json!({ "msgtype": "m.text", "body": child.as_str(),
-				"m.relates_to": { "rel_type": "m.thread", "event_id": root_id } });
-			if title {
-				content["msgtype"] = json!("m.notice");
-				content["io.mindroom.thread_summary"] = json!(true);
-			}
-			store(count, child, pdu_json(child, room, writer, "m.room.message", &content));
-			services
-				.pdu_metadata
-				.add_relation(PduCount::Normal(count), PduCount::Normal(2));
+		let mut event = pdu_json(root, room, writer, "m.room.message", &json!({}));
+		event["unsigned"] = json!({"m.relations": {"m.thread": {"count": replies}}});
+		let root_id = id(2);
+		store_preview_pdu(services, root_id, root, event.clone());
+		Ok((root_id, from_value(event)?))
+	}
+
+	#[derive(Clone, Copy)]
+	enum Child {
+		Reply,
+		Title,
+		UnindexedTitle,
+	}
+
+	fn store_preview_child(
+		services: &Services,
+		root: RawPduId,
+		count: u64,
+		child: &EventId,
+		sender: &UserId,
+		kind: Child,
+	) {
+		let count = PduCount::Normal(count);
+		let id = crate::rooms::threads::activity_key(root, count);
+		let mut content = json!({ "msgtype": "m.text", "body": child.as_str(),
+			"m.relates_to": { "rel_type": "m.thread", "event_id": "$root:localhost" } });
+		if !matches!(kind, Child::Reply) {
+			content["msgtype"] = json!("m.notice");
+			content["io.mindroom.thread_summary"] = json!(true);
 		}
-		// Only the older title was indexed; a downgraded writer added the newer one.
-		let key = [id(2).as_bytes(), &3_u64.to_be_bytes()].concat();
-		services.db[TITLES].insert(&key, []);
-		Ok(from_value(root)?)
+		store_preview_pdu(
+			services,
+			id,
+			child,
+			pdu_json(child, room_id!("!thread:localhost"), sender, "m.room.message", &content),
+		);
+		services
+			.pdu_metadata
+			.add_relation(count, root.pdu_count());
+		if matches!(kind, Child::Title) {
+			let key = [root.as_bytes(), &count.to_be_bytes()].concat();
+			services.db[TITLES].insert(&key, []);
+		}
+	}
+
+	fn store_preview_pdu(services: &Services, id: RawPduId, event: &EventId, pdu: Value) {
+		services.db["eventid_pduid"].insert(event.as_bytes(), id.as_bytes());
+		services.db["pduid_pdu"].raw_put(id, Json(pdu));
 	}
 
 	async fn assert_previews(services: &Services, root: &mut Pdu) -> Result {

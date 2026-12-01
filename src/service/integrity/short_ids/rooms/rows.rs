@@ -160,7 +160,8 @@ pub(super) fn hints(column: usize, key: &[u8], value: &[u8]) -> [Option<u64>; 2]
 
 			[room, None]
 		},
-		| _ => [short_at(key, 0), None],
+		| 0 | 3..=5 | 11 => [short_at(key, 0), None],
+		| _ => [None, None],
 	}
 }
 

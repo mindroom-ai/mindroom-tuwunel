@@ -1,8 +1,8 @@
 //! Selectively removes historical accepted events from a room timeline.
 //!
 //! Purging preserves state events and leaves forward-extremity mappings
-//! untouched while coordinating deletion from search, relation, and
-//! redaction-retention indexes. Selection follows room stream order rather
+//! untouched while coordinating deletion from search, relation, thread-title,
+//! and redaction-retention indexes. Selection follows room stream order rather
 //! than graph depth.
 
 use futures::TryStreamExt;
@@ -19,7 +19,7 @@ use super::{ExtractBody, RawPduId, bias_count};
 ///
 /// State events are preserved, and locally sent events remain unless
 /// `delete_local_events` is set. Forward extremities are untouched, while
-/// search, relation, and retained-original data are removed for each deleted
+/// search, relation, thread-title, and retained-original data are removed for each deleted
 /// event; an error can stop the operation after partial progress.
 #[implement(super::Service)]
 pub async fn purge_history(
@@ -70,7 +70,14 @@ pub async fn purge_history(
 			let room_id_ts_id = (room_id, ts, bias_count(raw_id.count()));
 			txn.del(&self.db.roomid_tscount_pducount, room_id_ts_id);
 
+			// Serialize title deletions with title writes and rebuilds for this room.
+			let guard = self.services.state.mutex.lock(room_id).await;
+			self.services
+				.threads
+				.stage_purge_title_keys(&mut txn, raw_id, &pdu)
+				.await?;
 			txn.execute();
+			drop(guard);
 
 			if pdu.kind == TimelineEventType::RoomMessage
 				&& let Ok(ExtractBody { body: Some(body) }) = pdu.get_content()
