@@ -1,0 +1,237 @@
+//! Ordered live title notices for each thread, independent of its reply window.
+
+use std::str::from_utf8;
+
+use futures::{Stream, StreamExt, TryStreamExt};
+use ruma::{EventId, RoomId, events::TimelineEventType};
+use serde_json::Value;
+use tuwunel_core::{
+	Err, Result, error, implement,
+	smallvec::{SmallVec, smallvec},
+	utils::{
+		result::{LogErr, NotFound},
+		stream::{ReadyExt, TryBroadbandExt, TryReadyExt},
+	},
+};
+use tuwunel_database::Txn;
+use tuwunel_matrix::{Event, Pdu, PduCount, RawPduId};
+
+use super::{Service, activity_key, counts_replies, root_id, thread_relation_root};
+use crate::integrity::leading_json;
+
+const MARKER: &str = "io.mindroom.thread_summary";
+const COUNT_LEN: usize = size_of::<u64>();
+const PREFIX_LEN: usize = 2 * COUNT_LEN;
+const KEY_LEN: usize = PREFIX_LEN + COUNT_LEN;
+
+// Keep valid keys inline, while also allowing cleanup of damaged keys.
+pub(super) type TitleKey = SmallVec<[u8; KEY_LEN]>;
+
+fn title_prefix(root_id: RawPduId) -> [u8; PREFIX_LEN] {
+	let mut prefix = [0; PREFIX_LEN];
+	prefix[..COUNT_LEN].copy_from_slice(&root_id.shortroomid());
+	prefix[COUNT_LEN..].copy_from_slice(&root_id.pdu_count().to_be_bytes());
+	prefix
+}
+
+fn title_key(root_id: RawPduId, count: PduCount) -> [u8; KEY_LEN] {
+	let mut key = [0; KEY_LEN];
+	key[..PREFIX_LEN].copy_from_slice(&title_prefix(root_id));
+	key[PREFIX_LEN..].copy_from_slice(&count.to_be_bytes());
+	key
+}
+
+fn may_carry_title(raw: &str) -> bool { raw.contains(MARKER) || raw.contains("\\u") }
+
+/// A plaintext notice with a marker that is truthy as read by clients.
+pub(crate) fn is_thread_title(event: &impl Event) -> bool {
+	!event.is_redacted()
+		&& event.state_key().is_none()
+		&& *event.kind() != TimelineEventType::RoomEncrypted
+		&& may_carry_title(event.content().get())
+		&& event.get_content::<Value>().is_ok_and(|content| {
+			let marker = &content[MARKER];
+			// Canonical JSON has no floats, so 0 is the only zero.
+			content["msgtype"] == "m.notice"
+				&& !(marker.is_null() || *marker == false || *marker == 0 || *marker == "")
+		})
+}
+
+#[implement(Service)]
+pub(super) fn stage_title(
+	&self,
+	txn: &mut Txn,
+	root_id: RawPduId,
+	count: PduCount,
+	event: &impl Event,
+) {
+	if is_thread_title(event) {
+		txn.insert_raw(&self.db.threadrootid_titlecounts, title_key(root_id, count), []);
+	}
+}
+
+/// Find keys to remove in the same batch as the redacted reply.
+#[implement(Service)]
+pub(super) async fn redacted_title_keys(
+	&self,
+	root_id: RawPduId,
+	reply_count: PduCount,
+	emptied: bool,
+) -> SmallVec<[TitleKey; 1]> {
+	let titles = &self.db.threadrootid_titlecounts;
+	if emptied {
+		let prefix = title_prefix(root_id);
+		return titles
+			.raw_keys_prefix(&prefix)
+			.ready_filter_map(|result| result.log_err().ok().map(TitleKey::from_slice))
+			.collect()
+			.await;
+	}
+
+	let key = title_key(root_id, reply_count);
+	match titles.exists(&key).await {
+		| Err(error) if error.is_not_found() => SmallVec::new(),
+		| result => {
+			// On a failed read, deleting the key is safer than leaving it behind.
+			result.log_err().ok();
+			smallvec![TitleKey::from_buf(key)]
+		},
+	}
+}
+
+/// Walk at most `limit` title keys, newest first, without sender-private fields.
+#[implement(Service)]
+pub(crate) fn thread_titles(
+	&self,
+	root_id: RawPduId,
+	limit: usize,
+) -> impl Stream<Item = Result<(PduCount, Pdu)>> + Send + '_ {
+	let prefix = title_prefix(root_id);
+	let mut seek = [u8::MAX; KEY_LEN];
+	seek[..PREFIX_LEN].copy_from_slice(&prefix);
+
+	self.db
+		.threadrootid_titlecounts
+		.rev_raw_keys_from(seek.as_slice())
+		.ready_try_take_while(move |key| Ok(key.starts_with(&prefix)))
+		.take(limit)
+		.ready_try_filter_map(|key| Ok(key.get(PREFIX_LEN..).and_then(normal_count)))
+		.and_then(move |count| self.load_title(root_id, count))
+		.ready_try_filter_map(Ok)
+}
+
+#[implement(Service)]
+async fn load_title(
+	&self,
+	root_id: RawPduId,
+	count: PduCount,
+) -> Result<Option<(PduCount, Pdu)>> {
+	let id = activity_key(root_id, count);
+	let pdu = self
+		.services
+		.timeline
+		.get_pdu_from_id(&id)
+		.await
+		.optional()?;
+	Ok(pdu
+		.filter(|pdu| !pdu.is_redacted())
+		.map(|pdu| (count, pdu.without_private_unless_sender(None))))
+}
+
+/// Rebuild from live thread relations; transient read failures leave it retryable.
+#[implement(Service)]
+pub async fn rebuild_thread_titles(&self) -> Result {
+	let server = &self.services.server;
+	server.check_running()?;
+	self.db
+		.threadrootid_titlecounts
+		.for_clear()
+		.ready_try_for_each(|_| server.check_running())
+		.await?;
+
+	let unreadable = self
+		.db
+		.threadid_userids
+		.raw_keys()
+		.inspect_err(|error| error!(%error, "Thread roots could not be scanned."))
+		.ready_try_filter_map(|key| Ok(root_id(key).log_err().ok()))
+		.broad_and_then(async |root_id| {
+			self.index_thread_titles(root_id)
+				.await
+				.inspect_err(|error| error!(?root_id, %error, "Thread titles not indexed."))
+		})
+		.map(|result| match result {
+			| Err(error) if error.is_interrupted() => Err(error),
+			| Err(error) if error.is_transient_io() => Ok(1),
+			| _ => Ok(0),
+		})
+		.ready_try_fold(0_usize, |total, failed| Ok(total.saturating_add(failed)))
+		.await?;
+
+	if unreadable != 0 {
+		return Err!(Database("{unreadable} thread title reads failed"));
+	}
+
+	server.check_running()
+}
+
+#[implement(Service)]
+async fn index_thread_titles(&self, root_id: RawPduId) -> Result {
+	let services = &self.services;
+	services.server.check_running()?;
+	let Some(root) = self.try_summary_root(&root_id).await? else { return Ok(()) };
+	if !counts_replies(&root) {
+		return Ok(());
+	}
+	let room_id: &RoomId = root.get("room_id").try_into()?;
+	let root_event_id: Option<&EventId> = root
+		.get("event_id")
+		.map(TryInto::try_into)
+		.transpose()?;
+	let _lock = services.state.mutex.lock(room_id).await;
+	// A live repair can race with a redaction or a purge before taking the lock.
+	if !self.root_counts_replies(&root_id).await? {
+		return Ok(());
+	}
+
+	// Native relations are [target count, normal child count], with no room
+	// prefix. Use the root's room when reconstructing the child's PDU ID.
+	let target = root_id.pdu_count().to_be_bytes();
+	let pdus = &services.db["pduid_pdu"];
+	let txn = services.db["tofrom_relation"]
+		.raw_keys_prefix(&target)
+		.ready_try_filter_map(|key| {
+			let count = key.get(COUNT_LEN..).and_then(normal_count);
+			if count.is_none() {
+				error!(?key, "Skipping malformed thread relation key.");
+			}
+			Ok(count)
+		})
+		.try_fold(services.db.txn(), async |mut txn, count| {
+			services.server.check_running()?;
+			let child_id = activity_key(root_id, count);
+			if let Some(raw) = pdus.get(&child_id).await.present()?
+				&& from_utf8(&raw)
+					.log_err()
+					.is_ok_and(may_carry_title)
+				&& let Ok(child) = leading_json::<Pdu>(&raw).log_err()
+				&& child.room_id() == room_id
+				&& thread_relation_root(&child)
+					.is_some_and(|target| root_event_id.is_none_or(|root| target == root))
+			{
+				self.stage_title(&mut txn, root_id, count, &child);
+			}
+			Ok(txn)
+		})
+		.await?;
+
+	if !txn.is_empty() {
+		txn.execute();
+	}
+	Ok(())
+}
+
+fn normal_count(bytes: &[u8]) -> Option<PduCount> {
+	let count = PduCount::from_unsigned(u64::from_be_bytes(bytes.try_into().ok()?));
+	matches!(count, PduCount::Normal(_)).then_some(count)
+}

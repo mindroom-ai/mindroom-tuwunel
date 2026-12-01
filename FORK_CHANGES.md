@@ -2124,13 +2124,22 @@ upstream's `served_unfolded_to`/`remove_aggregations`). Unreadable unsigned data
 omitted from the copy; fresh, requester-checked bundles may be added afterwards.
 A redacted root keeps previews of its live children.
 
-Cost: each served root reads its native relation rows (every event relating
-to the root: thread events, reactions, edits of the root, rich replies)
-newest first and stops as soon as both fields are found, reading at most
-**50 rows**, plus at most 50 edit rows per selected preview. A field whose
-event is not within those 50 rows is omitted; clients fall back to opening
-the thread. There is no preview index, migration, purge hook or
-configuration option.
+Cost: each served root scans at most **50** native relation rows newest first
+(thread events, reactions, edits of the root, rich replies). It stops at the
+first visible conversational reply. If it has not found a visible title, it
+seeks the newest **50** rows of that thread's `threadrootid_titlecounts` index.
+This finds old titles without scanning the intervening replies. Each selected
+preview still checks up to 50 edit rows. A conversational reply outside the
+relation window is omitted; clients can fall back to opening the thread.
+
+The index stores one key per live title, composed of the room's short ID, the
+root's timeline count (normal or backfilled), and the title's normal timeline
+count. Redacting a title removes its key in the redaction batch; emptying a
+thread removes its remaining keys, and deleting a room removes the whole room
+prefix. The one-time `mindroom_rebuild_thread_titles` startup migration fills
+missing keys from existing thread relations. Operators can rebuild the title
+and activity indexes with `!admin debug rebuild-thread-index`. No configuration
+option is needed.
 
 Live relations to backfilled events now enter the native relation index
 (`add_relation`), so a backfilled root's live replies are found. Such

@@ -107,6 +107,8 @@ const CLEAR_STATE_LOCAL_ERROR_MEMOS: &str = "clear_state_local_error_memos";
 
 const REBUILD_LIVE_THREAD_ACTIVITY: &str = "rebuild_live_thread_activity";
 
+const MINDROOM_REBUILD_THREAD_TITLES: &str = "mindroom_rebuild_thread_titles";
+
 pub(crate) const ADOPT_ACCOUNT_STATUS: &str = "adopt_foreign_account_status";
 
 pub(crate) const ADOPT_EMAIL_BINDINGS: &str = "adopt_foreign_email_bindings";
@@ -160,7 +162,7 @@ enum Rerun {
 /// Stamped together on a fresh database, so this list is also what an integrity
 /// check of the schema expects to find. A step gated on a foreign source has no
 /// place here, because a native database never runs it.
-pub(crate) const MARKERS: [&str; 21] = [
+pub(crate) const MARKERS: [&str; 22] = [
 	SHA256_MEDIA,
 	FIX_PDU_MISSING_ROOM_ID,
 	"fix_bad_double_separator_in_state_cache",
@@ -182,6 +184,7 @@ pub(crate) const MARKERS: [&str; 21] = [
 	token_expiry::ADOPT_MARKER,
 	redactions::MARKER,
 	REBUILD_LIVE_THREAD_ACTIVITY,
+	MINDROOM_REBUILD_THREAD_TITLES,
 ];
 
 /// How the repair of each integrity check is scheduled, or why it cannot be.
@@ -556,6 +559,11 @@ pub(crate) async fn migrate(services: &Services, foreign_lineage: bool) -> Resul
 	// Runs after the summary and redaction passes, which can empty a thread.
 	run_once(services, REBUILD_LIVE_THREAD_ACTIVITY, async |services: &Services| {
 		services.threads.rebuild_thread_activity().await
+	})
+	.await?;
+
+	run_once(services, MINDROOM_REBUILD_THREAD_TITLES, async |services: &Services| {
+		services.threads.rebuild_thread_titles().await
 	})
 	.await?;
 

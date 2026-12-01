@@ -257,6 +257,59 @@ async fn emptied_thread_unlisting_runs_once() -> Result {
 	Ok(())
 }
 
+#[tokio::test]
+async fn thread_titles_rebuild_runs_once() -> Result {
+	let config = Figment::new().merge(("admin.room.create", false));
+	let Some(fixture) = fixture(config).await? else { return Ok(()) };
+	let services = &fixture.services;
+	let marker = "mindroom_rebuild_thread_titles";
+	fresh(services).await?;
+	assert!(marker_present(services, marker).await?);
+
+	// Model a pre-upgrade thread: old titles and ordinary relations, but no title index.
+	set_root_count(services, 59);
+	list_root(services);
+	for count in 2..=60 {
+		let mut reply = json!({
+			"type": "m.room.message", "event_id": format!("$child-{count}:localhost"),
+			"room_id": "!thread:localhost", "sender": "@alice:localhost",
+			"origin_server_ts": 1, "depth": 1, "hashes": {"sha256": "hash"},
+			"prev_events": [], "auth_events": [], "content": {
+				"msgtype": "m.notice", "body": "notice",
+				"m.relates_to": {"rel_type": "m.thread", "event_id": "$root:localhost"},
+			},
+		});
+		if count <= 3 {
+			reply["content"]["io.mindroom.thread_summary"] = json!({});
+		}
+		if count == 3 {
+			reply["unsigned"]["redacted_because"] = json!({});
+		}
+		services.db["pduid_pdu"].raw_put(pdu_id(count), Json(reply));
+		services
+			.pdu_metadata
+			.add_relation(PduCount::Normal(count), PduCount::Normal(1));
+	}
+	let titles = &services.db["threadrootid_titlecounts"];
+	let key = [pdu_id(1).as_bytes(), &2_u64.to_be_bytes()].concat();
+	services.db["global"].remove(marker);
+	migrate(services, false).await?;
+	assert!(marker_present(services, marker).await?);
+	assert_eq!(
+		titles
+			.raw_keys()
+			.map_ok(<[u8]>::to_vec)
+			.try_collect::<Vec<_>>()
+			.await?,
+		std::slice::from_ref(&key)
+	);
+
+	titles.remove(&key);
+	migrate(services, false).await?;
+	assert!(titles.exists(&key).await.is_not_found(), "stamped rebuild must not run again");
+	Ok(())
+}
+
 #[test]
 fn rerun_table_covers_every_check() {
 	let listed = RERUNS

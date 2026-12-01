@@ -70,7 +70,7 @@ mod tests {
 		let outer = endpoint_bundles(&services, &router, &base, &room, &case).await;
 		redactions(&services, &router, &base, &case, &outer).await?;
 		ignored_users(&services, &router, &base).await?;
-		bounded_seeks(&router, &base).await;
+		bounded_seeks(&services, &router, &base).await?;
 		history_visibility(&services, &router, &base, &case).await?;
 		title_rule(&router).await;
 		backfilled_root(&services, &router, &base).await?;
@@ -332,7 +332,7 @@ mod tests {
 		Ok(())
 	}
 
-	async fn bounded_seeks(router: &Router, base: &str) {
+	async fn bounded_seeks(services: &Services, router: &Router, base: &str) -> Result {
 		let root = send(
 			router,
 			base,
@@ -341,30 +341,94 @@ mod tests {
 			json!({"msgtype":"m.text","body":"bounded lookup"}),
 		)
 		.await;
-		send(router, base, OWNER, "bounded-title", title(&root, "old topic")).await;
+		let older = send(router, base, OWNER, "bounded-title", title(&root, "old topic")).await;
+		let newer = send(router, base, MEMBER, "bounded-newer", title(&root, "new topic")).await;
+		let newest = fill_replies(router, base, &root, "bounded", OWNER).await;
+		let served = event(router, base, OWNER, &root).await;
+		let summary = &served["unsigned"]["m.relations"]["m.thread"];
+		let title_preview = &summary["io.mindroom.title"];
+		assert_eq!(title_preview["event_id"], newer, "title survives beyond the reply window");
+		assert!(
+			title_preview
+				.pointer("/unsigned/transaction_id")
+				.is_none()
+		);
+		assert_eq!(summary["io.mindroom.latest_reply"]["event_id"], newest);
+
+		let edit = send(
+			router,
+			base,
+			OWNER,
+			"bounded-edit",
+			json!({
+				"msgtype":"m.notice","body":"* revised",
+				"m.new_content":{"msgtype":"m.notice","body":"revised"},
+				"m.relates_to":{"rel_type":"m.replace","event_id":older},
+			}),
+		)
+		.await;
+		let latest = event(router, base, OWNER, &newest).await;
+		seed_stored_thread(services, &older, &latest).await?;
+		seed_stored_thread(services, &edit, &latest).await?;
+		let ignore =
+			"/_matrix/client/v3/user/%40owner%3Alocalhost/account_data/m.ignored_user_list";
+		request(router, "PUT", ignore, OWNER, json!({"ignored_users":{"@member:localhost":{}}}))
+			.await;
+		let served = event(router, base, OWNER, &root).await;
+		let title_preview = &served["unsigned"]["m.relations"]["m.thread"]["io.mindroom.title"];
+		assert_eq!(title_preview["event_id"], older, "skip the ignored indexed title");
+		assert_eq!(
+			title_preview["unsigned"]["m.relations"]
+				.as_object()
+				.map(serde_json::Map::len),
+			Some(1)
+		);
+		let replacement = &title_preview["unsigned"]["m.relations"]["m.replace"];
+		assert_eq!(replacement["event_id"], edit, "old indexed titles still carry edits");
+		assert_eq!(replacement["unsigned"]["transaction_id"], "bounded-edit");
+		assert!(
+			replacement
+				.pointer("/unsigned/m.relations")
+				.is_none()
+		);
+		request(router, "PUT", ignore, OWNER, json!({"ignored_users":{}})).await;
+
+		redact(router, base, &newer, "bounded-redact-newer").await;
+		let served = event(router, base, MEMBER, &root).await;
+		let title_preview = &served["unsigned"]["m.relations"]["m.thread"]["io.mindroom.title"];
+		assert_eq!(title_preview["event_id"], older, "skip the redacted indexed title");
+		assert!(
+			title_preview
+				.pointer("/unsigned/m.relations/m.replace/unsigned/transaction_id")
+				.is_none()
+		);
+		redact(router, base, &older, "bounded-redact-older").await;
+		let served = event(router, base, MEMBER, &root).await;
+		let summary = &served["unsigned"]["m.relations"]["m.thread"];
+		assert!(summary.get("io.mindroom.title").is_none());
+		assert_eq!(summary["io.mindroom.latest_reply"]["event_id"], newest);
+		Ok(())
+	}
+
+	async fn fill_replies(
+		router: &Router,
+		base: &str,
+		root: &str,
+		txn: &str,
+		token: &str,
+	) -> String {
 		let mut newest = String::new();
-		for index in 0..50 {
+		for index in 0..56 {
 			newest = send(
 				router,
 				base,
-				MEMBER,
-				&format!("bounded-reply-{index}"),
-				thread(&root, "m.text", "more"),
+				token,
+				&format!("{txn}-reply-{index}"),
+				thread(root, "m.text", "more"),
 			)
 			.await;
 		}
-		let start = Instant::now();
-		let served = event(router, base, OWNER, &root).await;
-		let summary = &served["unsigned"]["m.relations"]["m.thread"];
-		assert!(
-			summary.get("io.mindroom.title").is_none(),
-			"a title outside the fifty-row window is omitted"
-		);
-		assert_eq!(
-			summary["io.mindroom.latest_reply"]["event_id"], newest,
-			"the newest reply is served"
-		);
-		eprintln!("PREVIEW_BOUND rows=50 elapsed_ms={}", start.elapsed().as_millis());
+		newest
 	}
 
 	async fn seed_unreadable_unsigned(services: &Services, id: &str) -> Result<(RawPduId, Pdu)> {
@@ -464,9 +528,7 @@ mod tests {
 			reply_edit["event_id"], visible_edit,
 			"hidden latest edit must retain earlier visible edit"
 		);
-		let visible_reply =
-			send(router, base, OWNER, "visible-reply", thread(root, "m.text", "visible reply"))
-				.await;
+		let visible_reply = fill_replies(router, base, root, "history", OWNER).await;
 		let served = event(router, base, MEMBER, root).await;
 		let summary = &served["unsigned"]["m.relations"]["m.thread"];
 		assert_eq!(
@@ -552,22 +614,15 @@ mod tests {
 		)
 		.await;
 		relocate_to_backfill(services, &root, -1).await?;
-		let reply = send(
-			router,
-			base,
-			OWNER,
-			"backfilled-root-reply",
-			thread(&root, "m.text", "live answer"),
-		)
-		.await;
 		let topic =
 			send(router, base, OWNER, "backfilled-root-title", title(&root, "historical topic"))
 				.await;
+		let reply = fill_replies(router, base, &root, "backfilled", OWNER).await;
 		let served = event(router, base, MEMBER, &root).await;
 		let summary = &served["unsigned"]["m.relations"]["m.thread"];
-		assert_eq!(summary["count"], 2, "backfilled root retains the standard count");
+		assert_eq!(summary["count"], 57, "backfilled root retains the standard count");
 		assert_eq!(
-			summary["latest_event"]["event_id"], topic,
+			summary["latest_event"]["event_id"], reply,
 			"backfilled root retains the standard latest event"
 		);
 		assert_eq!(summary["io.mindroom.title"]["event_id"], topic, "backfilled root title");
@@ -733,18 +788,35 @@ mod tests {
 			thread(&title_root, "m.text", "later reply"),
 		)
 		.await;
-		let later_title =
-			send(router, base, OWNER, "later-title", title(&title_root, "later topic")).await;
+		let mut last_title = String::new();
+		for index in 0..50 {
+			last_title = send(
+				router,
+				base,
+				OWNER,
+				&format!("title-window-{index}"),
+				title(&title_root, "topic"),
+			)
+			.await;
+		}
+		let served = event(router, base, MEMBER, &title_root).await;
+		let summary = &served["unsigned"]["m.relations"]["m.thread"];
+		assert!(
+			summary.get("io.mindroom.latest_reply").is_none(),
+			"conversational lookup stays bounded"
+		);
+		assert_eq!(summary["io.mindroom.title"]["event_id"], last_title);
+		let reply = fill_replies(router, base, &title_root, "redacted-root", OWNER).await;
 		// Redacting a root retains its live children's standard thread summary.
 		redact(router, base, &title_root, "redact-root").await;
 		let served = event(router, base, OWNER, &title_root).await;
 		let summary = &served["unsigned"]["m.relations"]["m.thread"];
 		assert_eq!(
-			summary["latest_event"]["event_id"], later_title,
+			summary["latest_event"]["event_id"], reply,
 			"root redaction must preserve the standard latest event"
 		);
 		assert_eq!(
-			summary["io.mindroom.title"]["event_id"], later_title,
+			summary["io.mindroom.title"]["event_id"], last_title,
 			"a redacted root must retain its live title"
 		);
 
@@ -757,8 +829,9 @@ mod tests {
 			json!({"algorithm":"m.megolm.v1.aes-sha2"}),
 		)
 		.await;
-		let served = event(router, base, MEMBER, root).await;
+		let served = event(router, base, MEMBER, &title_root).await;
 		let summary = &served["unsigned"]["m.relations"]["m.thread"];
+		assert_eq!(summary["latest_event"]["event_id"], reply);
 		assert!(
 			summary.get("io.mindroom.title").is_none(),
 			"encrypted rooms omit title metadata"

@@ -25,7 +25,7 @@ use super::{
 	Service, is_ignored_event,
 	typed_relations::{CHILD_COUNT_OFFSET, KEY_LEN, Tag, prefix},
 };
-use crate::users::is_ignored;
+use crate::{rooms::threads::is_thread_title, users::is_ignored};
 
 type Seek = ArrayVec<u8, KEY_LEN>;
 
@@ -641,19 +641,20 @@ pub async fn redacted_root(
 const TITLE: &str = "io.mindroom.title";
 const REPLY: &str = "io.mindroom.latest_reply";
 
-/// Thread relation rows, and edit rows per preview, read for the previews.
+/// Row budget per relation, title, or edit walk for the previews.
 const PREVIEW_ROWS: usize = 50;
 
 /// MindRoom previews beside the standard thread summary: the newest title (an
 /// `m.notice` thread event with a truthy `io.mindroom.thread_summary`) and
 /// the newest other thread event, each with its newest valid edit the
-/// requester may see. Unencrypted rooms only; a field outside the window is
-/// omitted.
+/// requester may see. Unencrypted rooms only; the title index covers titles
+/// older than the bounded conversational reply walk.
 #[implement(Service)]
-async fn bundle_thread_previews(&self, user: &UserId, root: &mut Pdu) -> Result {
+// Size firewall: both selected previews otherwise ride in callers' debug futures.
+#[cfg_attr(debug_assertions, tuwunel_core::async_noinline)]
+async fn bundle_thread_previews<'a>(&'a self, user: &'a UserId, root: &'a mut Pdu) -> Result {
 	let services = &self.services;
 	let access = &services.state_accessor;
-	let config = &services.server.config;
 	let mut unsigned = root.get_unsigned_as_value();
 	let Some(thread) = unsigned
 		.pointer_mut("/m.relations/m.thread")
@@ -674,62 +675,121 @@ async fn bundle_thread_previews(&self, user: &UserId, root: &mut Pdu) -> Result 
 			.ignored_users(user)
 			.await
 			.unwrap_or_default();
-		let shortroomid = PduId::from(root_id).shortroomid;
-		// Boxed: the walk stays open across the per-candidate reads below.
-		let mut replies = Box::pin(
-			services
-				.threads
-				.thread_replies(root_id, PREVIEW_ROWS)
-				.ignore_err()
-				.ready_filter(|(_, pdu)| {
-					pdu.room_id() == root.room_id()
-						&& pdu.state_key().is_none()
-						&& *pdu.kind() != TimelineEventType::RoomEncrypted
-				}),
-		);
-		while let Some((count, mut child)) = replies.next().await {
-			let title = child.get_content::<Value>().is_ok_and(|content| {
-				let marker = &content["io.mindroom.thread_summary"];
-				// Truthy in JavaScript, as both clients test the marker. Events
-				// hold no floats (canonical JSON), so 0 is the only zero.
-				content["msgtype"] == "m.notice"
-					&& !(marker.is_null() || *marker == false || *marker == 0 || *marker == "")
-			});
-			let field = if title { TITLE } else { REPLY };
-			if thread.contains_key(field)
-				|| ignored.ignored_users.contains_key(child.sender())
-				|| config.is_forbidden_remote_server_name(child.sender().server_name())
-				|| !self.preview_visible(user, &child).await
-			{
-				continue;
-			}
-			child.remove_aggregations();
-			if config.rooms.relations.bundle_edits {
-				let edit = {
-					let edits = self
-						.replacement_children(&child, PduId { shortroomid, count }, PREVIEW_ROWS)
-						.filter_map(async |edit| {
-							self.preview_visible(user, &edit)
-								.await
-								.then_some(edit)
-						});
-					pin_mut!(edits);
-					edits.next().await
-				};
-				if let Some(edit) = edit {
-					let edit = edit.served_unfolded_to(Some(user));
-					child.set_replacement_bundle(&edit.into_format())?;
+		let mut found_title = None;
+		let mut found_reply = None;
+		{
+			// Drop this stream before opening the title index walk.
+			let mut replies = Box::pin(
+				services
+					.threads
+					.thread_replies(root_id, PREVIEW_ROWS)
+					.ignore_err()
+					.ready_filter(|(_, pdu)| {
+						pdu.room_id() == root.room_id()
+							&& pdu.state_key().is_none()
+							&& *pdu.kind() != TimelineEventType::RoomEncrypted
+					}),
+			);
+			while let Some((count, child)) = replies.next().await {
+				let title = is_thread_title(&child);
+				if (title && found_title.is_some())
+					|| !self
+						.preview_shown_to(user, &ignored, &child)
+						.await
+				{
+					continue;
+				}
+				if title {
+					found_title = Some((count, child));
+				} else {
+					found_reply = Some((count, child));
+					break;
 				}
 			}
-			let event: Raw<AnySyncMessageLikeEvent> = child.into_format();
-			thread.insert(field.to_owned(), serde_json::to_value(event)?);
-			if thread.contains_key(TITLE) && thread.contains_key(REPLY) {
-				break;
+		}
+		if found_title.is_none() {
+			let mut titles = Box::pin(
+				services
+					.threads
+					.thread_titles(root_id, PREVIEW_ROWS)
+					.ignore_err(),
+			);
+			while let Some((count, child)) = titles.next().await {
+				if child.room_id() == root.room_id()
+					&& is_thread_title(&child)
+					&& self
+						.preview_shown_to(user, &ignored, &child)
+						.await
+				{
+					found_title = Some((count, child));
+					break;
+				}
+			}
+		}
+		let shortroomid = PduId::from(root_id).shortroomid;
+		for (field, preview) in [(TITLE, found_title), (REPLY, found_reply)] {
+			if let Some((count, child)) = preview {
+				let bundled = self
+					.bundle_preview_event(user, PduId { shortroomid, count }, child)
+					.await?;
+				thread.insert(field.to_owned(), bundled);
 			}
 		}
 	}
 	root.unsigned = Some(to_raw_value(&unsigned)?.into());
 	Ok(())
+}
+
+#[implement(Service)]
+async fn bundle_preview_event(
+	&self,
+	user: &UserId,
+	child_id: PduId,
+	mut child: Pdu,
+) -> Result<Value> {
+	child.remove_aggregations();
+	if self
+		.services
+		.server
+		.config
+		.rooms
+		.relations
+		.bundle_edits
+	{
+		let edit = {
+			let edits = self
+				.replacement_children(&child, child_id, PREVIEW_ROWS)
+				.filter_map(async |edit| {
+					self.preview_visible(user, &edit)
+						.await
+						.then_some(edit)
+				});
+			pin_mut!(edits);
+			edits.next().await
+		};
+		if let Some(edit) = edit {
+			let edit = edit.served_unfolded_to(Some(user));
+			child.set_replacement_bundle(&edit.into_format())?;
+		}
+	}
+	let event: Raw<AnySyncMessageLikeEvent> = child.into_format();
+	Ok(serde_json::to_value(event)?)
+}
+
+#[implement(Service)]
+async fn preview_shown_to(
+	&self,
+	user: &UserId,
+	ignored: &IgnoredUserListEventContent,
+	child: &Pdu,
+) -> bool {
+	!is_ignored_event(Some(ignored), child)
+		&& !self
+			.services
+			.server
+			.config
+			.is_forbidden_remote_server_name(child.sender().server_name())
+		&& self.preview_visible(user, child).await
 }
 
 /// A preview child or edit is shown only when the requester may see it and

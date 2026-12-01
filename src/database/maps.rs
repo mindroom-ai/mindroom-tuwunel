@@ -632,6 +632,11 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "threadrootid_titlecounts",
+		key_size_hint: Some(24),
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "threepidsid_pending",
 		ttl: 60 * 60 * 24, // pending validation session; minutes to complete
 		..descriptor::RANDOM_SMALL_CACHE
