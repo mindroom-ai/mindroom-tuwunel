@@ -22,8 +22,69 @@ jobs:
   rust:
     name: Rust
     runs-on: ubuntu-24.04
+    outputs:
+      run_contract: ${{ steps.contract_scope.outputs.run_contract }}
 
     steps:
+      - name: Determine contract check scope
+        id: contract_scope
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          run_contract=false
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch)
+              run_contract=true
+              ;;
+            push)
+              if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+                run_contract=true
+              fi
+              ;;
+            pull_request)
+              if changed_files=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename'); then
+                # Match wire-visible directories and individual files.
+                while IFS= read -r path; do
+                  case "$path" in
+                    src/service/rooms/pdu_metadata/*|\
+                    src/service/rooms/threads/*|\
+                    src/service/rooms/ephemeral/*|\
+                    src/service/rooms/read_receipt/*|\
+                    src/service/rooms/timeline/*|\
+                    src/api/client/sync/*|\
+                    src/api/client/read_marker/*|\
+                    src/api/client/delayed_events/*|\
+                    src/api/client/rtc/*|\
+                    src/api/client/ephemeral.rs|\
+                    src/api/client/openid.rs|\
+                    src/api/client/versions.rs|\
+                    src/api/client/relations.rs|\
+                    src/api/client/threads.rs|\
+                    src/api/client/message.rs|\
+                    src/api/client/context.rs|\
+                    src/api/client/redact.rs|\
+                    src/api/client/send.rs|\
+                    src/api/federation/openid.rs|\
+                    src/api/client/push/notifications.rs|\
+                    docker/Dockerfile.release-binary|\
+                    Cargo.lock|\
+                    .github/workflows/mindroom-ci.yml)
+                      run_contract=true
+                      break
+                      ;;
+                  esac
+                done <<< "$changed_files"
+              else
+                echo "::warning::Could not list PR changed files; running the contract check."
+                run_contract=true
+              fi
+              ;;
+          esac
+          printf 'run_contract=%s\n' "$run_contract" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@v5
 
@@ -70,3 +131,22 @@ jobs:
 
       - name: Build release binary
         run: cargo build --locked --release -p tuwunel
+
+      - name: Upload Tuwunel PR binary for contract checks
+        if: steps.contract_scope.outputs.run_contract == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tuwunel-pr-binary
+          path: |
+            target/release/tuwunel
+            docker/Dockerfile.release-binary
+          retention-days: 1
+          if-no-files-found: error
+
+  tuwunel-contract:
+    name: MindRoom Chat contract
+    needs: [rust]
+    if: needs.rust.outputs.run_contract == 'true'
+    uses: mindroom-ai/mindroom-chat/.github/workflows/tuwunel-contract.yml@main
+    with:
+      artifact_name: tuwunel-pr-binary
