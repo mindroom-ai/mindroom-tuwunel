@@ -82,9 +82,10 @@ jobs:
                         src/api/client/room/event.rs|\
                         src/api/federation/openid.rs|\
                         src/api/client/push/notifications.rs|\
-                        src/service/pusher/notification.rs|\
+                        src/service/pusher/*|\
+                        src/service/sync/*|\
                         src/service/users/mod.rs|\
-                        src/core/config/mod.rs|\
+                        src/core/config/*|\
                         docker/Dockerfile.release-binary|\
                         Cargo.toml|\
                         Cargo.lock|\
