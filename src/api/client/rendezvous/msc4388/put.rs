@@ -17,7 +17,9 @@ use tuwunel_service::{
 	rendezvous::{Attempt, Meta, Put},
 };
 
-use super::{Error, Result, ensure_available, ensure_data_size, ensure_txn_id, max_put_body_bytes};
+use super::{
+	Error, Result, ensure_available, ensure_data_size, ensure_txn_id, max_put_body_bytes,
+};
 use crate::{ClientIp, RumaResponse, router::check_anonymous_json_tokens};
 
 type Id = SmallString<[u8; 32]>;
