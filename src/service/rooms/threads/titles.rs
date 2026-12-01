@@ -122,14 +122,14 @@ pub(crate) async fn stage_purge_title_keys(
 		&& let Some(root_id) = self
 			.services
 			.timeline
-			.get_pdu_id(&root)
-			.await
-			.optional()?
+			.pdu_position(&root)
+			.await?
+			.pdu_id(&root)?
 		&& root_id.shortroomid() == raw_id.shortroomid()
 	{
 		let key = title_key(root_id, raw_id.pdu_count());
 		// Also clean up stale keys for replies whose content no longer marks them as titles.
-		if is_thread_title(pdu) || titles.exists(&key).await.optional()?.is_some() {
+		if is_thread_title(pdu) || titles.exists(&key).await.present()?.is_some() {
 			txn.del_raw(titles, key);
 		}
 	}
@@ -178,9 +178,9 @@ async fn load_title(
 	let pdu = self
 		.services
 		.timeline
-		.get_pdu_from_id(&id)
+		.get_from_id_checked::<Pdu>(&id)
 		.await
-		.optional()?;
+		.present()?;
 	Ok(pdu
 		.filter(|pdu| !pdu.is_redacted())
 		.map(|pdu| (count, pdu.without_private_unless_sender(None))))
@@ -233,7 +233,13 @@ async fn title_summary_root(
 	&self,
 	root_id: &RawPduId,
 ) -> Result<Option<ruma::CanonicalJsonObject>> {
-	match self.try_summary_root(root_id).await {
+	match self
+		.services
+		.timeline
+		.get_from_id_checked::<ruma::CanonicalJsonObject>(root_id)
+		.await
+		.present()
+	{
 		| Err(error) if undecodable(&error) => {
 			error!(?root_id, %error, "Skipping undecodable thread root.");
 			Ok(None)

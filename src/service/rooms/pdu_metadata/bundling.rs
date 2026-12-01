@@ -21,7 +21,7 @@ use super::{
 	Service, is_ignored_event,
 	typed_relations::{CHILD_COUNT_OFFSET, KEY_LEN, Tag, prefix},
 };
-use crate::{rooms::threads::is_thread_title, users::is_ignored};
+use crate::{integrity::undecodable, rooms::threads::is_thread_title, users::is_ignored};
 
 type Seek = ArrayVec<u8, KEY_LEN>;
 
@@ -377,8 +377,8 @@ async fn ignores_participant(
 /// Walks a thread's newest replies within the summary search limit.
 ///
 /// Returns how many the requester may not be shown, and the newest one they
-/// may. A reply that fails to load is skipped. The walk is sequential because
-/// callers already serve events concurrently.
+/// may. An undecodable reply is skipped, but a storage error ends the walk.
+/// The walk is sequential because callers already serve events concurrently.
 #[implement(Service)]
 // Unspanned: span frames on this path overflow the debug-build worker stack.
 // size firewall
@@ -639,12 +639,16 @@ pub async fn redacted_root(
 const TITLE: &str = "io.mindroom.title";
 const REPLY: &str = "io.mindroom.latest_reply";
 
-// A RocksDB cursor can keep yielding the same error without advancing.
+// A bad child row is skippable. A RocksDB cursor can keep yielding the same
+// storage error without advancing, so stop at that error.
 fn until_read_error<'a, T: Send + 'a>(
 	stream: impl Stream<Item = Result<T>> + Send + 'a,
 ) -> impl Stream<Item = T> + Send + 'a {
 	stream
-		.ready_take_while(|result| result.as_ref().log_err().is_ok())
+		.ready_take_while(|result| match result.as_ref().log_err() {
+			| Ok(_) => true,
+			| Err(error) => undecodable(error),
+		})
 		.ready_filter_map(Result::ok)
 }
 
@@ -812,11 +816,12 @@ async fn preview_visible(&self, user: &UserId, event: &Pdu) -> bool {
 
 #[cfg(test)]
 mod tests {
-	use std::sync::Arc;
+	use std::{io, sync::Arc, task::Poll};
 
+	use futures::stream;
 	use ruma::{event_id, events::StateEventType, room_id, user_id};
 	use serde_json::{from_str, from_value, json};
-	use tuwunel_core::config::Figment;
+	use tuwunel_core::{Error, config::Figment};
 	use tuwunel_database::Json;
 
 	use super::*;
@@ -872,6 +877,108 @@ mod tests {
 		crate::integrity::short_ids::rooms::inspect(services).await?;
 
 		assert_previews(services, &mut root).await
+	}
+
+	#[tokio::test]
+	async fn thread_bundles_skip_undecodable_children() -> Result {
+		let Some(fixture) = fixture(Figment::new()).await? else { return Ok(()) };
+		let services = &fixture.services;
+		let rows = u64::try_from(PREVIEW_ROWS).expect("preview row limit fits in u64");
+		let (root_id, mut root) = seed_preview_root(services, rows + 3).await?;
+		let writer = user_id!("@writer:localhost");
+		let reader = user_id!("@reader:localhost");
+		let old_title = event_id!("$old-title:localhost");
+		let reply = event_id!("$reply:localhost");
+		let damaged = event_id!("$damaged:localhost");
+
+		store_preview_child(services, root_id, 3, old_title, writer, Child::Title);
+		// Put the valid title outside the native relation window so the preview
+		// must also skip the damaged row in the title index.
+		for count in 4..4 + rows {
+			let event = EventId::parse(format!("$reply-{count}:localhost"))?;
+			store_preview_child(services, root_id, count, &event, writer, Child::Reply);
+		}
+		store_preview_child(services, root_id, rows + 4, reply, writer, Child::Reply);
+		let newest = rows + 5;
+		store_preview_child(services, root_id, newest, damaged, writer, Child::Title);
+		let id = crate::rooms::threads::activity_key(root_id, PduCount::Normal(newest));
+		services.db["pduid_pdu"].insert(&id, b"{not JSON}");
+		root.unsigned = Some(
+			to_raw_value(&json!({"m.relations": {"m.thread": {
+				"count": rows + 3, "latest_event": { "event_id": damaged, "sender": writer },
+			}}}))?
+			.into(),
+		);
+
+		services
+			.pdu_metadata
+			.bundle_thread_for(reader, &mut root)
+			.await;
+		services
+			.pdu_metadata
+			.bundle_thread_previews(reader, &mut root)
+			.await?;
+		let unsigned = unsigned_of(&root);
+		let thread = &unsigned["m.relations"]["m.thread"];
+		assert_eq!(thread["latest_event"]["event_id"], reply.as_str());
+		assert_eq!(thread[REPLY]["event_id"], reply.as_str());
+		assert_eq!(thread[TITLE]["event_id"], old_title.as_str());
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn thread_bundle_walk_stops_on_first_storage_error() {
+		let mut polls = 0;
+		let failed_cursor = stream::poll_fn(|_| {
+			polls += 1;
+			assert_eq!(polls, 1, "a failed cursor must not be polled again");
+			let error = Error::from(io::Error::new(io::ErrorKind::InvalidData, "bad block"));
+			Poll::Ready(Some(Err::<(), _>(error)))
+		});
+		assert!(
+			until_read_error(failed_cursor)
+				.boxed()
+				.next()
+				.await
+				.is_none()
+		);
+	}
+
+	#[tokio::test]
+	async fn selective_purge_rejects_a_damaged_retained_root_mapping() -> Result {
+		let Some(fixture) = fixture(Figment::new()).await? else { return Ok(()) };
+		let services = &fixture.services;
+		let (root_id, root) = seed_preview_root(services, 1).await?;
+		let title = event_id!("$title:remote.example");
+		store_preview_child(
+			services,
+			root_id,
+			3,
+			title,
+			user_id!("@writer:remote.example"),
+			Child::Title,
+		);
+		services.db["eventid_pduid"].insert(root.event_id().as_bytes(), b"bad mapping");
+
+		// Leave the local root in the timeline while attempting to purge its remote title.
+		let error = services
+			.timeline
+			.purge_history(root.room_id(), PduCount::Normal(4), false)
+			.await
+			.expect_err("a malformed root mapping must abort the purge");
+		assert!(error.to_string().contains("timeline position"), "{error}");
+		let id = services.timeline.get_pdu_id(title).await?;
+		assert_eq!(
+			services
+				.timeline
+				.get_pdu_from_id(&id)
+				.await?
+				.event_id(),
+			title
+		);
+		let key = [root_id.as_bytes(), &3_u64.to_be_bytes()].concat();
+		services.db[TITLES].exists(&key).await?;
+		Ok(())
 	}
 
 	#[tokio::test]

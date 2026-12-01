@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, iter::once, pin::pin, sync::Arc};
 
 use futures::{
 	Stream, StreamExt, TryFutureExt, TryStreamExt,
-	future::{join4, ready},
+	future::{join3, ready},
 };
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, EventId, OwnedEventId, OwnedUserId, RoomId, UInt,
@@ -583,7 +583,14 @@ impl Service {
 			return Ok(());
 		};
 
-		join4(
+		if let Some(titles) = &self.db.threadrootid_titlecounts {
+			titles
+				.raw_keys_prefix(&shortroomid.to_be_bytes())
+				.ready_try_for_each(|key| titles.remove_fallible(key))
+				.await?;
+		}
+
+		join3(
 			self.db.threadid_userids.del_prefix(&shortroomid),
 			self.db
 				.threadactivityid_rootid
@@ -591,11 +598,6 @@ impl Service {
 			self.db
 				.threadrootid_latestcount
 				.del_prefix(&shortroomid),
-			async {
-				if let Some(titles) = &self.db.threadrootid_titlecounts {
-					titles.del_prefix(&shortroomid).await;
-				}
-			},
 		)
 		.await;
 

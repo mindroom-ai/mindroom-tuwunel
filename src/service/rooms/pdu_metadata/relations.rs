@@ -414,7 +414,7 @@ async fn related_pdu(
 		.timeline
 		.get_pdu_from_id(&pdu_id)
 		.await
-		.optional()?
+		.present()?
 		.map(|pdu| (count, pdu.without_private_unless_sender(user_id)));
 
 	Ok(pdu)

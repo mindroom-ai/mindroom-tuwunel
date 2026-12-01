@@ -2135,12 +2135,13 @@ fall back to opening the thread.
 
 The index stores one key per live title, composed of the room's short ID, the
 root's timeline count (normal or backfilled), and the title's normal timeline
-count. Redacting a title removes its key in the redaction batch; emptying a
-thread removes its remaining keys, and deleting a room removes the whole room
-prefix. The one-time `mindroom_rebuild_thread_titles` startup migration clears
-and rebuilds the title index from existing thread relations. After upgrading
-again from a writable downgrade, run `!admin debug rebuild-thread-index` to
-restore titles written during the downgrade that are now outside the 50-row
+count. Redaction removes a title's key in the redaction batch. Selective history
+purge removes a purged title's key and any keys rooted at the purged event.
+Emptying a thread removes its remaining keys, and deleting a room removes the
+whole room prefix. The one-time `mindroom_rebuild_thread_titles` startup
+migration clears and rebuilds the title index from existing thread relations.
+After upgrading again from a writable downgrade, run `!admin debug rebuild-thread-index`
+to restore titles written during the downgrade that are now outside the 50-row
 relation window. The command rebuilds both the title and activity indexes.
 No configuration option is needed.
 

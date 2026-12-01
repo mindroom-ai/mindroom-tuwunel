@@ -272,27 +272,7 @@ async fn interrupted_thread_title_rebuild_retries_once() -> Result {
 	// Model a pre-upgrade thread: old titles and ordinary relations, but no title index.
 	set_root_count(services, 59);
 	list_root(services);
-	for count in 2..=60 {
-		let mut reply = json!({
-			"type": "m.room.message", "event_id": format!("$child-{count}:localhost"),
-			"room_id": "!thread:localhost", "sender": "@alice:localhost",
-			"origin_server_ts": 1, "depth": 1, "hashes": {"sha256": "hash"},
-			"prev_events": [], "auth_events": [], "content": {
-				"msgtype": "m.notice", "body": "notice",
-				"m.relates_to": {"rel_type": "m.thread", "event_id": "$root:localhost"},
-			},
-		});
-		if count <= 3 {
-			reply["content"]["io.mindroom.thread_summary"] = json!({});
-		}
-		if count == 3 {
-			reply["unsigned"]["redacted_because"] = json!({});
-		}
-		services.db["pduid_pdu"].raw_put(pdu_id(count), Json(reply));
-		services
-			.pdu_metadata
-			.add_relation(PduCount::Normal(count), PduCount::Normal(1));
-	}
+	store_legacy_thread_replies(services);
 	let titles = &services.db["threadrootid_titlecounts"];
 	let key = [pdu_id(1).as_bytes(), &2_u64.to_be_bytes()].concat();
 	let stale_key = [pdu_id(1).as_bytes(), &99_u64.to_be_bytes()].concat();
@@ -342,6 +322,30 @@ async fn interrupted_thread_title_rebuild_retries_once() -> Result {
 	Ok(())
 }
 
+fn store_legacy_thread_replies(services: &Services) {
+	for count in 2..=60 {
+		let mut reply = json!({
+			"type": "m.room.message", "event_id": format!("$child-{count}:localhost"),
+			"room_id": "!thread:localhost", "sender": "@alice:localhost",
+			"origin_server_ts": 1, "depth": 1, "hashes": {"sha256": "hash"},
+			"prev_events": [], "auth_events": [], "content": {
+				"msgtype": "m.notice", "body": "notice",
+				"m.relates_to": {"rel_type": "m.thread", "event_id": "$root:localhost"},
+			},
+		});
+		if count <= 3 {
+			reply["content"]["io.mindroom.thread_summary"] = json!({});
+		}
+		if count == 3 {
+			reply["unsigned"]["redacted_because"] = json!({});
+		}
+		services.db["pduid_pdu"].raw_put(pdu_id(count), Json(reply));
+		services
+			.pdu_metadata
+			.add_relation(PduCount::Normal(count), PduCount::Normal(1));
+	}
+}
+
 #[test]
 fn rerun_table_covers_every_check() {
 	let listed = RERUNS
@@ -355,24 +359,32 @@ fn rerun_table_covers_every_check() {
 }
 
 #[test]
-fn rerun_unstamps_thread_activity_before_summaries() -> Result {
-	// A summary rebuild scheduled alone can empty a thread its activity index still lists.
+fn rerun_unstamps_thread_indexes_before_summaries() -> Result {
+	// The indexes must be unstamped before the summary rebuild can be scheduled.
 	let markers = rerun_markers("thread-summaries")?;
 
-	assert_eq!(markers, [REBUILD_LIVE_THREAD_ACTIVITY, REBUILD_THREAD_SUMMARIES]);
+	assert_eq!(markers, [
+		MINDROOM_REBUILD_THREAD_TITLES,
+		REBUILD_LIVE_THREAD_ACTIVITY,
+		REBUILD_THREAD_SUMMARIES,
+	]);
 
 	Ok(())
 }
 
 #[tokio::test]
-async fn rerun_schedules_the_summary_and_activity_rebuilds() -> Result {
+async fn rerun_repairs_summaries_and_rebuilds_thread_indexes() -> Result {
 	let config = Figment::new().merge(("admin.room.create", false));
 	let Some(fixture) = fixture(config).await? else {
 		return Ok(());
 	};
 
 	let services = &fixture.services;
-	let [summaries, activity] = [REBUILD_THREAD_SUMMARIES, REBUILD_LIVE_THREAD_ACTIVITY];
+	let [titles, activity, summaries] = [
+		MINDROOM_REBUILD_THREAD_TITLES,
+		REBUILD_LIVE_THREAD_ACTIVITY,
+		REBUILD_THREAD_SUMMARIES,
+	];
 
 	fresh(services).await?;
 
@@ -382,11 +394,11 @@ async fn rerun_schedules_the_summary_and_activity_rebuilds() -> Result {
 
 	let stamps = rerun_stamps(services, "thread-summaries").await?;
 
-	assert_eq!(stamps, [(activity, true), (summaries, true)]);
+	assert_eq!(stamps, [(titles, true), (activity, true), (summaries, true)]);
 
 	let stamps = rerun_stamps(services, "thread-summaries").await?;
 
-	assert_eq!(stamps, [(activity, false), (summaries, false)]);
+	assert_eq!(stamps, [(titles, false), (activity, false), (summaries, false)]);
 
 	migrate(services, false).await?;
 
@@ -397,6 +409,24 @@ async fn rerun_schedules_the_summary_and_activity_rebuilds() -> Result {
 	assert!(pointer.is_err(), "the next start must unlist the emptied thread");
 	assert!(marker_present(services, summaries).await?);
 	assert!(marker_present(services, activity).await?);
+
+	// The upgrade skipped a listed root whose stale count was zero, even though
+	// its unredacted title was older than the 50-row preview window.
+	set_root_count(services, 0);
+	list_root(services);
+	store_legacy_thread_replies(services);
+	services.db["global"].remove(titles);
+	migrate(services, false).await?;
+	let index = &services.db["threadrootid_titlecounts"];
+	let key = [pdu_id(1).as_bytes(), &2_u64.to_be_bytes()].concat();
+	assert!(marker_present(services, titles).await?);
+	assert!(index.exists(&key).await.is_not_found());
+
+	let _stamps = rerun(services, "thread-summaries").await?;
+	migrate(services, false).await?;
+	assert_eq!(root_count(services).await?, 58);
+	index.exists(&key).await?;
+	assert!(marker_present(services, titles).await?);
 
 	Ok(())
 }

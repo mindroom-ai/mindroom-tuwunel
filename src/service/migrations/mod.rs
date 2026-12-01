@@ -191,8 +191,8 @@ pub(crate) const MARKERS: [&str; 22] = [
 ///
 /// These repairs run from the startup ladder, so one is scheduled by clearing
 /// its step's stamp. Only a step safe to run twice lists its markers;
-/// clearing the summaries also clears the activity index, which the ladder
-/// rebuilds after them because a summary rebuild can empty a thread.
+/// repairing summaries also schedules the activity and title indexes after
+/// them, since a summary rebuild can empty a thread or restore its reply count.
 static RERUNS: &[(&str, Rerun)] = &[
 	("schema", Refuse(NO_REPAIR)),
 	("columns", Refuse(NO_REPAIR)),
@@ -218,10 +218,14 @@ static RERUNS: &[(&str, Rerun)] = &[
 	("timestamp-index", Refuse(UNVERIFIED)),
 	("relation-index", Clear(&[REBUILD_RELATESTO_TYPED])),
 	("unrecorded-redactions", Refuse(REDACTIONS)),
-	// Activity first, so a removal cut short leaves only the half safe alone.
+	// Clear the indexes first: each is safe to rebuild without a summary rebuild.
 	(
 		"thread-summaries",
-		Clear(&[REBUILD_LIVE_THREAD_ACTIVITY, REBUILD_THREAD_SUMMARIES]),
+		Clear(&[
+			MINDROOM_REBUILD_THREAD_TITLES,
+			REBUILD_LIVE_THREAD_ACTIVITY,
+			REBUILD_THREAD_SUMMARIES,
+		]),
 	),
 	("thread-activity", Clear(&[REBUILD_LIVE_THREAD_ACTIVITY])),
 	("short-ids", Refuse(OUTCOME_RECORD)),

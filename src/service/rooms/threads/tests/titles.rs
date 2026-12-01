@@ -230,7 +230,7 @@ async fn adopted_titles_are_indexed_and_room_deletion_is_scoped() -> Result {
 }
 
 #[tokio::test]
-async fn rebuild_indexes_title_with_trailing_separator_and_stamps_marker() -> Result {
+async fn rebuild_reads_leading_records_and_stamps_title_marker() -> Result {
 	let Some(fixture) = fixture(Figment::new()).await? else { return Ok(()) };
 	let services = &fixture.services;
 	let root = event_id!("$root:example.com");
@@ -238,7 +238,10 @@ async fn rebuild_indexes_title_with_trailing_separator_and_stamps_marker() -> Re
 	root_pdu.unsigned = Some(ruma::serde::Raw::from_json_string(
 		r#"{"m.relations":{"m.thread":{"count":1}}}"#.into(),
 	)?);
-	store(services, pdu_id(1), &root_pdu);
+	let mut row = to_vec(&root_pdu)?;
+	row.push(SEP);
+	row.extend_from_slice(b"trailing record");
+	services.db["pduid_pdu"].insert(&pdu_id(1), row);
 	services.db["threadid_userids"].insert(&pdu_id(1), "@writer:example.com");
 
 	let child = pdu(event_id!("$title:example.com"), &title(root))?;
