@@ -511,6 +511,8 @@ pub(crate) async fn migrate(services: &Services, foreign_lineage: bool) -> Resul
 
 	run_once(services, REBUILD_THREAD_SUMMARIES, async |services: &Services| {
 		rebuild_thread_summaries(services).await;
+		// A live rebuild may have stamped the title index before counts were repaired.
+		services.db["global"].remove(MINDROOM_REBUILD_THREAD_TITLES);
 
 		Ok(())
 	})

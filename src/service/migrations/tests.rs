@@ -424,6 +424,7 @@ async fn rerun_repairs_summaries_and_rebuilds_thread_indexes() -> Result {
 	assert!(index.exists(&key).await.is_not_found());
 
 	let _stamps = rerun(services, "thread-summaries").await?;
+	services.threads.rebuild_thread_titles().await?;
 	migrate(services, false).await?;
 	assert_eq!(root_count(services).await?, 58);
 	index.exists(&key).await?;

@@ -97,13 +97,13 @@ pub(super) async fn redacted_title_keys(
 				keys.push(TitleKey::from_slice(row));
 			}
 		}
-	} else if !retain_redacted_title_key(titles.exists(&key).await) {
+	} else if !should_delete_title_key(titles.exists(&key).await) {
 		keys.clear();
 	}
 	keys
 }
 
-fn retain_redacted_title_key(result: Result) -> bool {
+fn should_delete_title_key(result: Result) -> bool {
 	// On a failed read, deleting the key is safer than leaving it behind.
 	!matches!(result.present().log_err(), Ok(None))
 }
@@ -113,10 +113,10 @@ fn retain_redacted_title_key(result: Result) -> bool {
 fn redacted_title_key_retained_on_io_not_found() {
 	use std::io::{Error as IoError, ErrorKind};
 
-	assert!(retain_redacted_title_key(Ok(())));
-	assert!(!retain_redacted_title_key(Err!(Request(NotFound("missing row")))));
+	assert!(should_delete_title_key(Ok(())));
+	assert!(!should_delete_title_key(Err!(Request(NotFound("missing row")))));
 	let unreadable = IoError::new(ErrorKind::NotFound, "missing file");
-	assert!(retain_redacted_title_key(Err(unreadable.into())));
+	assert!(should_delete_title_key(Err(unreadable.into())));
 }
 
 /// Removes a purged event's title entry and any title entries rooted at it.
