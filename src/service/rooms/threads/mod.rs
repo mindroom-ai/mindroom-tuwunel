@@ -31,7 +31,10 @@ use tuwunel_matrix::{
 	pdu::{PduCount, PduEvent, PduId, RawPduId},
 };
 
-pub(crate) use self::{summary::thread_bundle_mut, titles::is_thread_title};
+pub(crate) use self::{
+	summary::thread_bundle_mut,
+	titles::{TITLE_COUNTS, is_thread_title},
+};
 use self::{
 	summary::{
 		counts_replies, omit_thread_latest, remove_thread_bundle, set_thread_count,
@@ -143,11 +146,7 @@ impl crate::Service for Service {
 				threadid_userids: args.db["threadid_userids"].clone(),
 				threadactivityid_rootid: args.db["threadactivityid_rootid"].clone(),
 				threadrootid_latestcount: args.db["threadrootid_latestcount"].clone(),
-				threadrootid_titlecounts: args
-					.db
-					.get("threadrootid_titlecounts")
-					.ok()
-					.cloned(),
+				threadrootid_titlecounts: args.db.get(TITLE_COUNTS).ok().cloned(),
 			},
 			services: args.services.clone(),
 		}))
@@ -345,10 +344,7 @@ impl Service {
 			.log_err()
 			.ok()??;
 
-		root_id
-			.shortroomid()
-			.eq(&reply_id.shortroomid())
-			.into_option()?;
+		root_id.is_room_eq(*reply_id).into_option()?;
 
 		let pdu = self
 			.redacted_root_pdu(root_id, reply_event_id)
@@ -1070,24 +1066,18 @@ pub(crate) fn roots_once_redacted(pdu: &CanonicalJsonObject) -> bool {
 fn is_thread_reply(pdu: &impl Event) -> bool { thread_relation_root(pdu).is_some() }
 
 fn thread_relation_root(pdu: &impl Event) -> Option<OwnedEventId> {
-	match pdu
-		.get_content::<ExtractRelatesTo>()
-		.ok()?
-		.relates_to
-	{
-		| Relation::Thread(thread) => Some(thread.event_id),
-		| _ => None,
-	}
+	thread_target(pdu.get_content().ok()?)
 }
 
 /// Returns the thread root named by borrowed event content.
 ///
 /// Uses the same relation shape as the timeline append path, including legacy replies.
 pub(crate) fn thread_root(content: &CanonicalJsonValue) -> Option<OwnedEventId> {
-	let content: ExtractRelatesTo =
-		serde_json::from_value(serde_json::to_value(content).ok()?).ok()?;
+	thread_target(serde_json::from_value(serde_json::to_value(content).ok()?).ok()?)
+}
 
-	match content.relates_to {
+fn thread_target(ExtractRelatesTo { relates_to }: ExtractRelatesTo) -> Option<OwnedEventId> {
+	match relates_to {
 		| Relation::Thread(thread) => Some(thread.event_id),
 		| _ => None,
 	}

@@ -566,10 +566,9 @@ pub(crate) async fn migrate(services: &Services, foreign_lineage: bool) -> Resul
 	})
 	.await?;
 
-	run_once(services, MINDROOM_REBUILD_THREAD_TITLES, async |services: &Services| {
-		services.threads.rebuild_thread_titles().await
-	})
-	.await?;
+	if pending(services, MINDROOM_REBUILD_THREAD_TITLES).await? {
+		services.threads.rebuild_thread_titles().await?;
+	}
 
 	services.server.check_running()?;
 

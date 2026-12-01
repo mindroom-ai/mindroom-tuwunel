@@ -7,7 +7,7 @@ use futures::{
 	Stream, StreamExt, TryStreamExt,
 	future::{ready, try_join},
 };
-use rows::{COLUMNS, SCANNED, TITLE_COUNTS, decode, hints, word};
+use rows::{COLUMNS, SCANNED, decode, hints, word};
 use ruma::RoomId;
 use serde_json::from_slice;
 use tuwunel_core::{
@@ -18,7 +18,7 @@ use tuwunel_database::{Database, Interfix};
 use tuwunel_matrix::PduEvent;
 
 use super::sweep;
-use crate::Services;
+use crate::{Services, rooms::threads::TITLE_COUNTS};
 
 pub(crate) mod rows;
 
@@ -68,7 +68,8 @@ pub(crate) async fn census(services: &Services) -> Result<Census> {
 	COLUMNS
 		.into_iter()
 		.enumerate()
-		.filter(|&(_, name)| available(services, name))
+		// Pre-upgrade read-only databases can lack the title index.
+		.filter(|&(_, name)| name != TITLE_COUNTS || services.db.get(name).is_ok())
 		.try_stream()
 		.try_fold(census, async |census, (column, name)| {
 			sweep(services, name, census, |census, key, value| {
@@ -77,11 +78,6 @@ pub(crate) async fn census(services: &Services) -> Result<Census> {
 			.await
 		})
 		.await
-}
-
-fn available(services: &Services, column: &str) -> bool {
-	// Pre-upgrade read-only databases can lack the title index.
-	column != TITLE_COUNTS || services.db.get(column).is_ok()
 }
 
 fn owner(census: Census, key: &[u8], value: &[u8]) -> Census {
@@ -178,8 +174,6 @@ pub(crate) async fn owned(
 ) -> Result<Vec<Row>> {
 	let prefix = candidate.to_be_bytes();
 	let scanned = SCANNED
-		.into_iter()
-		.filter(|&column| available(services, COLUMNS[column]))
 		.stream()
 		.map(|column| scan(services, column, &prefix))
 		.flatten();

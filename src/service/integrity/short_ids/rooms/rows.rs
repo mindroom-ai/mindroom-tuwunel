@@ -7,13 +7,11 @@ use tuwunel_core::utils::BoolExt;
 use tuwunel_database::{Json, SEP, serialize_val};
 
 use self::Part::{Key, Value};
-use crate::pusher::Notified;
+use crate::{pusher::Notified, rooms::threads::TITLE_COUNTS};
 
 type Spot = Option<(Part, usize)>;
 
 type Record = (Box<[u8]>, Box<[u8]>);
-
-pub(super) const TITLE_COUNTS: &str = "threadrootid_titlecounts";
 
 pub(crate) const COLUMNS: [&str; 12] = [
 	"pduid_pdu",
@@ -160,8 +158,7 @@ pub(super) fn hints(column: usize, key: &[u8], value: &[u8]) -> [Option<u64>; 2]
 
 			[room, None]
 		},
-		| 0 | 3..=5 | 11 => [short_at(key, 0), None],
-		| _ => [None, None],
+		| _ => [short_at(key, 0), None],
 	}
 }
 

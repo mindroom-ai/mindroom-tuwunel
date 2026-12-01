@@ -7,13 +7,12 @@ use tuwunel_core::{Error, Result, config::Figment, utils::result::NotFound};
 use tuwunel_database::{Json, SEP};
 use tuwunel_matrix::{Event, Pdu, PduCount, PduId, RawPduId, pdu::DELAY_ID};
 
+use super::super::TITLE_COUNTS;
 use crate::{
 	Services,
 	migrations::MINDROOM_REBUILD_THREAD_TITLES,
 	test_utils::{fixture, pdu_id, pdu_json},
 };
-
-const TITLES: &str = "threadrootid_titlecounts";
 
 #[tokio::test]
 async fn titles_use_normal_counts_not_append_order() -> Result {
@@ -126,14 +125,14 @@ async fn redactions_remove_titles_even_without_a_summary_rewrite() -> Result {
 			"m.relations":{"m.thread":{"count":count,"latest_event":{"event_id":"$different:example.com"}}},
 		}).to_string())).transpose()?;
 		store(services, pdu_id(1), &pdu);
-		services.db[TITLES].insert(&key(pdu_id(1), 2), []);
-		services.db[TITLES].insert(&stale, []);
+		services.db[TITLE_COUNTS].insert(&key(pdu_id(1), 2), []);
+		services.db[TITLE_COUNTS].insert(&stale, []);
 		if count.is_none() {
 			services.db["pduid_pdu"].remove(&pdu_id(1));
 		}
 		if count == Some(1) {
 			let damaged = [pdu_id(1).as_bytes(), b"damaged"].concat();
-			services.db[TITLES].insert(&damaged, []);
+			services.db[TITLE_COUNTS].insert(&damaged, []);
 		}
 		let redaction = services
 			.threads
@@ -203,8 +202,8 @@ async fn adopted_titles_are_indexed_and_room_deletion_is_scoped() -> Result {
 	services
 		.pdu_metadata
 		.add_relation(PduCount::Normal(4), PduCount::Normal(1));
-	services.db[TITLES].remove(&adopted);
-	services.db[TITLES].insert(&key(id(1), 99), []);
+	services.db[TITLE_COUNTS].remove(&adopted);
+	services.db[TITLE_COUNTS].insert(&key(id(1), 99), []);
 	services.threads.rebuild_thread_titles().await?;
 	assert_eq!(keys(services).await?, std::slice::from_ref(&adopted));
 
@@ -214,17 +213,11 @@ async fn adopted_titles_are_indexed_and_room_deletion_is_scoped() -> Result {
 	}
 	.into();
 	let keep = key(other_room, 2);
-	services.db[TITLES].insert(&keep, []);
+	services.db[TITLE_COUNTS].insert(&keep, []);
 	services
 		.threads
 		.delete_all_rooms_threads(room)
 		.await?;
-	assert!(
-		services.db[TITLES]
-			.exists(&adopted)
-			.await
-			.is_not_found()
-	);
 	assert_eq!(keys(services).await?, [keep]);
 	Ok(())
 }
@@ -263,7 +256,7 @@ async fn rebuild_reads_leading_records_and_stamps_title_marker() -> Result {
 async fn rebuild_clears_titles_before_opening_root_cursor() -> Result {
 	let Some(fixture) = fixture(Figment::new()).await? else { return Ok(()) };
 	let services = &fixture.services;
-	let titles = &services.db[TITLES];
+	let titles = &services.db[TITLE_COUNTS];
 	let stale = key(pdu_id(1), 2);
 	titles.insert(&stale, []);
 	services
@@ -359,7 +352,7 @@ fn store(services: &Services, id: RawPduId, pdu: &Pdu) {
 fn key(root: RawPduId, count: u64) -> Vec<u8> { [root.as_bytes(), &count.to_be_bytes()].concat() }
 
 async fn keys(services: &Services) -> Result<Vec<Vec<u8>>> {
-	services.db[TITLES]
+	services.db[TITLE_COUNTS]
 		.raw_keys()
 		.map_ok(<[u8]>::to_vec)
 		.try_collect()

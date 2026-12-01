@@ -343,7 +343,7 @@ mod tests {
 		.await;
 		let older = send(router, base, OWNER, "bounded-title", title(&root, "old topic")).await;
 		let newer = send(router, base, MEMBER, "bounded-newer", title(&root, "new topic")).await;
-		let newest = fill_replies(router, base, &root, "bounded", OWNER).await;
+		let newest = fill_replies(router, base, &root, "bounded").await;
 		let served = event(router, base, OWNER, &root).await;
 		let summary = &served["unsigned"]["m.relations"]["m.thread"];
 		let title_preview = &summary["io.mindroom.title"];
@@ -410,19 +410,13 @@ mod tests {
 		Ok(())
 	}
 
-	async fn fill_replies(
-		router: &Router,
-		base: &str,
-		root: &str,
-		txn: &str,
-		token: &str,
-	) -> String {
+	async fn fill_replies(router: &Router, base: &str, root: &str, txn: &str) -> String {
 		let mut newest = String::new();
 		for index in 0..56 {
 			newest = send(
 				router,
 				base,
-				token,
+				OWNER,
 				&format!("{txn}-reply-{index}"),
 				thread(root, "m.text", "more"),
 			)
@@ -528,7 +522,7 @@ mod tests {
 			reply_edit["event_id"], visible_edit,
 			"hidden latest edit must retain earlier visible edit"
 		);
-		let visible_reply = fill_replies(router, base, root, "history", OWNER).await;
+		let visible_reply = fill_replies(router, base, root, "history").await;
 		let served = event(router, base, MEMBER, root).await;
 		let summary = &served["unsigned"]["m.relations"]["m.thread"];
 		assert_eq!(
@@ -617,7 +611,7 @@ mod tests {
 		let topic =
 			send(router, base, OWNER, "backfilled-root-title", title(&root, "historical topic"))
 				.await;
-		let reply = fill_replies(router, base, &root, "backfilled", OWNER).await;
+		let reply = fill_replies(router, base, &root, "backfilled").await;
 		let served = event(router, base, MEMBER, &root).await;
 		let summary = &served["unsigned"]["m.relations"]["m.thread"];
 		assert_eq!(summary["count"], 57, "backfilled root retains the standard count");
@@ -806,7 +800,7 @@ mod tests {
 			"conversational lookup stays bounded"
 		);
 		assert_eq!(summary["io.mindroom.title"]["event_id"], last_title);
-		let reply = fill_replies(router, base, &title_root, "redacted-root", OWNER).await;
+		let reply = fill_replies(router, base, &title_root, "redacted-root").await;
 		// Redacting a root retains its live children's standard thread summary.
 		redact(router, base, &title_root, "redact-root").await;
 		let served = event(router, base, OWNER, &title_root).await;

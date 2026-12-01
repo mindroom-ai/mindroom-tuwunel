@@ -3,7 +3,7 @@
 use std::{pin::pin, str::from_utf8};
 
 use futures::{Stream, StreamExt, TryStreamExt, stream::empty};
-use ruma::{EventId, RoomId, events::TimelineEventType};
+use ruma::{CanonicalJsonObject, EventId, RoomId, events::TimelineEventType};
 use serde_json::Value;
 use tuwunel_core::{
 	Err, Result, error, implement,
@@ -22,6 +22,8 @@ use crate::{
 	migrations::MINDROOM_REBUILD_THREAD_TITLES,
 };
 
+pub(crate) const TITLE_COUNTS: &str = "threadrootid_titlecounts";
+
 const MARKER: &str = "io.mindroom.thread_summary";
 const COUNT_LEN: usize = size_of::<u64>();
 const PREFIX_LEN: usize = 2 * COUNT_LEN;
@@ -33,7 +35,7 @@ pub(super) type TitleKey = SmallVec<[u8; KEY_LEN]>;
 fn title_prefix(root_id: RawPduId) -> [u8; PREFIX_LEN] {
 	let mut prefix = [0; PREFIX_LEN];
 	prefix[..COUNT_LEN].copy_from_slice(&root_id.shortroomid());
-	prefix[COUNT_LEN..].copy_from_slice(&root_id.pdu_count().to_be_bytes());
+	prefix[COUNT_LEN..].copy_from_slice(&root_id.count());
 	prefix
 }
 
@@ -133,7 +135,7 @@ pub(crate) async fn stage_purge_title_keys(
 			.pdu_position(&root)
 			.await?
 			.pdu_id(&root)?
-		&& root_id.shortroomid() == raw_id.shortroomid()
+		&& root_id.is_room_eq(raw_id)
 	{
 		let key = title_key(root_id, raw_id.pdu_count());
 		// Also clean up stale keys for replies whose content no longer marks them as titles.
@@ -210,7 +212,7 @@ where
 	S: Stream<Item = Result<&'a [u8]>> + Send,
 {
 	let Some(titles) = &self.db.threadrootid_titlecounts else {
-		return Err!(Database("threadrootid_titlecounts column family is unavailable"));
+		return Err!(Database("{TITLE_COUNTS} column family is unavailable"));
 	};
 	let server = &self.services.server;
 	server.check_running()?;
@@ -231,7 +233,7 @@ where
 				.await
 				.inspect_err(|error| error!(?root_id, %error, "Thread titles not indexed."))
 		})
-		.ready_try_for_each(|()| Ok(()))
+		.try_collect::<()>()
 		.await?;
 
 	server.check_running()?;
@@ -241,14 +243,11 @@ where
 
 // Only decoding errors in the fetched row are skippable; an I/O error must fail the rebuild.
 #[implement(Service)]
-async fn title_summary_root(
-	&self,
-	root_id: &RawPduId,
-) -> Result<Option<ruma::CanonicalJsonObject>> {
+async fn counted_title_root(&self, root_id: &RawPduId) -> Result<Option<CanonicalJsonObject>> {
 	match self
 		.services
 		.timeline
-		.get_from_id_checked::<ruma::CanonicalJsonObject>(root_id)
+		.get_from_id_checked::<CanonicalJsonObject>(root_id)
 		.await
 		.present()
 	{
@@ -256,7 +255,7 @@ async fn title_summary_root(
 			error!(?root_id, %error, "Skipping undecodable thread root.");
 			Ok(None)
 		},
-		| result => result,
+		| result => result.map(|root| root.filter(counts_replies)),
 	}
 }
 
@@ -264,12 +263,9 @@ async fn title_summary_root(
 async fn index_thread_titles(&self, root_id: RawPduId) -> Result {
 	let services = &self.services;
 	services.server.check_running()?;
-	let Some(root) = self.title_summary_root(&root_id).await? else {
+	let Some(root) = self.counted_title_root(&root_id).await? else {
 		return Ok(());
 	};
-	if !counts_replies(&root) {
-		return Ok(());
-	}
 	let Ok(room_id) = <&RoomId>::try_from(root.get("room_id")).log_err() else {
 		return Ok(());
 	};
@@ -284,18 +280,13 @@ async fn index_thread_titles(&self, root_id: RawPduId) -> Result {
 	};
 	let _lock = services.state.mutex.lock(room_id).await;
 	// A live repair can race with a redaction or a purge before taking the lock.
-	if !self
-		.title_summary_root(&root_id)
-		.await?
-		.as_ref()
-		.is_some_and(counts_replies)
-	{
+	if self.counted_title_root(&root_id).await?.is_none() {
 		return Ok(());
 	}
 
 	// Native relations are [target count, normal child count], with no room
 	// prefix. Use the root's room when reconstructing the child's PDU ID.
-	let target = root_id.pdu_count().to_be_bytes();
+	let target = root_id.count();
 	let pdus = &services.db["pduid_pdu"];
 	let txn = services.db["tofrom_relation"]
 		.raw_keys_prefix(&target)
@@ -324,9 +315,7 @@ async fn index_thread_titles(&self, root_id: RawPduId) -> Result {
 		})
 		.await?;
 
-	if !txn.is_empty() {
-		txn.execute();
-	}
+	txn.execute();
 	Ok(())
 }
 

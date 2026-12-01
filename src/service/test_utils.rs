@@ -71,13 +71,11 @@ impl Fixture {
 			.database_path
 			.join("pre-upgrade");
 		self.services.db.engine.checkpoint(&path, 0)?;
-		let drop_column = || -> std::result::Result<_, rust_rocksdb::Error> {
-			let options = Options::default();
-			let columns = DB::list_cf(&options, &path)?;
-			let db = DB::open_cf(&options, &path, columns)?;
-			db.drop_cf(column)
-		};
-		drop_column().map_err(|error| err!("could not drop fixture column {column}: {error}"))?;
+		let options = Options::default();
+		DB::list_cf(&options, &path)
+			.and_then(|columns| DB::open_cf(&options, &path, columns))
+			.and_then(|db| db.drop_cf(column))
+			.map_err(|error| err!("could not drop fixture column {column}: {error}"))?;
 
 		build(Figment::new().merge(("rocksdb.read_only", true)), &path).await
 	}

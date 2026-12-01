@@ -20,6 +20,7 @@ use crate::{
 		moderation::{Source, scan as moderation},
 		useridprofilekey_value::Finding,
 	},
+	rooms::threads::TITLE_COUNTS,
 	test_utils::{fixture, pdu_id},
 	users::Moderation,
 };
@@ -273,7 +274,7 @@ async fn interrupted_thread_title_rebuild_retries_once() -> Result {
 	set_root_count(services, 59);
 	list_root(services);
 	store_legacy_thread_replies(services);
-	let titles = &services.db["threadrootid_titlecounts"];
+	let titles = &services.db[TITLE_COUNTS];
 	let key = [pdu_id(1).as_bytes(), &2_u64.to_be_bytes()].concat();
 	let stale_key = [pdu_id(1).as_bytes(), &99_u64.to_be_bytes()].concat();
 	titles.insert(&stale_key, []);
@@ -417,7 +418,7 @@ async fn rerun_repairs_summaries_and_rebuilds_thread_indexes() -> Result {
 	store_legacy_thread_replies(services);
 	services.db["global"].remove(titles);
 	migrate(services, false).await?;
-	let index = &services.db["threadrootid_titlecounts"];
+	let index = &services.db[TITLE_COUNTS];
 	let key = [pdu_id(1).as_bytes(), &2_u64.to_be_bytes()].concat();
 	assert!(marker_present(services, titles).await?);
 	assert!(index.exists(&key).await.is_not_found());
