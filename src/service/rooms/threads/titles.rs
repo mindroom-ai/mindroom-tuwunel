@@ -87,26 +87,34 @@ pub(super) async fn redacted_title_keys(
 		return SmallVec::new();
 	};
 	let key = title_key(root_id, reply_count);
+	let mut keys = smallvec![TitleKey::from_buf(key)];
 	if emptied {
-		let prefix = title_prefix(root_id);
-		let mut keys = smallvec![TitleKey::from_buf(key)];
-		let mut scan = pin!(titles.raw_keys_prefix(&prefix));
+		let mut scan = pin!(titles.raw_keys_prefix(&key[..PREFIX_LEN]));
 		while let Ok(Some(row)) = scan.try_next().await.log_err() {
 			if row != key {
 				keys.push(TitleKey::from_slice(row));
 			}
 		}
-		return keys;
+	} else if !retain_redacted_title_key(titles.exists(&key).await) {
+		keys.clear();
 	}
+	keys
+}
 
-	match titles.exists(&key).await {
-		| Err(error) if error.is_not_found() => SmallVec::new(),
-		| result => {
-			// On a failed read, deleting the key is safer than leaving it behind.
-			result.log_err().ok();
-			smallvec![TitleKey::from_buf(key)]
-		},
-	}
+fn retain_redacted_title_key(result: Result) -> bool {
+	// On a failed read, deleting the key is safer than leaving it behind.
+	!matches!(result.present().log_err(), Ok(None))
+}
+
+#[cfg(test)]
+#[test]
+fn redacted_title_key_retained_on_io_not_found() {
+	use std::io::{Error as IoError, ErrorKind};
+
+	assert!(retain_redacted_title_key(Ok(())));
+	assert!(!retain_redacted_title_key(Err!(Request(NotFound("missing row")))));
+	let unreadable = IoError::new(ErrorKind::NotFound, "missing file");
+	assert!(retain_redacted_title_key(Err(unreadable.into())));
 }
 
 /// Removes a purged event's title entry and any title entries rooted at it.
@@ -189,15 +197,18 @@ async fn load_title(
 /// Rebuild from live thread relations; storage failures leave it retryable.
 #[implement(Service)]
 pub async fn rebuild_thread_titles(&self) -> Result {
-	self.rebuild_thread_titles_from(self.db.threadid_userids.raw_keys())
+	self.rebuild_thread_titles_from(|| self.db.threadid_userids.raw_keys())
 		.await
 }
 
 #[implement(Service)]
-pub(super) async fn rebuild_thread_titles_from<'a>(
+pub(super) async fn rebuild_thread_titles_from<'a, S>(
 	&self,
-	roots: impl Stream<Item = Result<&'a [u8]>> + Send,
-) -> Result {
+	make_roots: impl FnOnce() -> S,
+) -> Result
+where
+	S: Stream<Item = Result<&'a [u8]>> + Send,
+{
 	let Some(titles) = &self.db.threadrootid_titlecounts else {
 		return Err!(Database("threadrootid_titlecounts column family is unavailable"));
 	};
@@ -211,7 +222,8 @@ pub(super) async fn rebuild_thread_titles_from<'a>(
 		.ready_try_for_each(|_| server.check_running())
 		.await?;
 
-	roots
+	// Opening the cursor snapshots the roots. It must see writes made during the clear.
+	make_roots()
 		.inspect_err(|error| error!(%error, "Thread roots could not be scanned."))
 		.ready_try_filter_map(|key| Ok(root_id(key).log_err().ok()))
 		.broad_and_then(async |root_id| {

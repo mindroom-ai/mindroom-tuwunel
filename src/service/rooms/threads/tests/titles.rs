@@ -260,6 +260,25 @@ async fn rebuild_reads_leading_records_and_stamps_title_marker() -> Result {
 }
 
 #[tokio::test]
+async fn rebuild_clears_titles_before_opening_root_cursor() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else { return Ok(()) };
+	let services = &fixture.services;
+	let titles = &services.db[TITLES];
+	let stale = key(pdu_id(1), 2);
+	titles.insert(&stale, []);
+	services
+		.threads
+		.rebuild_thread_titles_from(|| {
+			assert!(
+				titles.exists_blocking(&stale).is_missing(),
+				"title index was not cleared before opening the roots cursor",
+			);
+			services.db["threadid_userids"].raw_keys()
+		})
+		.await
+}
+
+#[tokio::test]
 async fn rebuild_skips_damaged_rows_but_stops_at_first_storage_error() -> Result {
 	let Some(fixture) = fixture(Figment::new()).await? else { return Ok(()) };
 	let services = &fixture.services;
@@ -304,7 +323,7 @@ async fn rebuild_skips_damaged_rows_but_stops_at_first_storage_error() -> Result
 	});
 	let result = services
 		.threads
-		.rebuild_thread_titles_from(failing_roots)
+		.rebuild_thread_titles_from(|| failing_roots)
 		.await;
 	let Err(Error::Io(error)) = result else { panic!("got {result:?}") };
 	assert_eq!(error.kind(), IoErrorKind::InvalidData);
