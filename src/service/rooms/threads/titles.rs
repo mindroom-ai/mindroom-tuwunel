@@ -252,9 +252,16 @@ async fn index_thread_titles(&self, root_id: RawPduId) -> Result {
 	if !counts_replies(&root) {
 		return Ok(());
 	}
-	let room_id = <&RoomId>::try_from(root.get("room_id"));
-	let root_event_id = <&EventId>::try_from(root.get("event_id"));
-	let (Ok(room_id), Ok(root_event_id)) = (room_id.log_err(), root_event_id.log_err()) else {
+	let Ok(room_id) = <&RoomId>::try_from(root.get("room_id")).log_err() else {
+		return Ok(());
+	};
+	// Stored PDUs in room versions 3 and later may omit the event ID.
+	let Ok(root_event_id) = root
+		.get("event_id")
+		.map(<&EventId>::try_from)
+		.transpose()
+		.log_err()
+	else {
 		return Ok(());
 	};
 	let _lock = services.state.mutex.lock(room_id).await;
@@ -290,7 +297,8 @@ async fn index_thread_titles(&self, root_id: RawPduId) -> Result {
 					.is_ok_and(may_carry_title)
 				&& let Ok(child) = leading_json::<Pdu>(&raw).log_err()
 				&& child.room_id() == room_id
-				&& thread_relation_root(&child).is_some_and(|target| target == root_event_id)
+				&& thread_relation_root(&child)
+					.is_some_and(|target| root_event_id.is_none_or(|root| target == root))
 			{
 				self.stage_title(&mut txn, root_id, count, &child);
 			}

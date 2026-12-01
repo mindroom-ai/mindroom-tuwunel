@@ -270,6 +270,20 @@ async fn rebuild_skips_damaged_rows_but_stops_at_first_storage_error() -> Result
 		roots.insert(&pdu_id(count), []);
 		pdus.insert(&pdu_id(count), row);
 	}
+	// A malformed ID must not be treated like an omitted ID and index the title.
+	roots.insert(&pdu_id(3), []);
+	pdus.raw_put(
+		pdu_id(3),
+		Json(json!({
+			"room_id": "!thread:example.com", "event_id": "not-an-event-id",
+			"unsigned": {"m.relations": {"m.thread": {"count": 1}}},
+		})),
+	);
+	let child = pdu(event_id!("$title:example.com"), &title(event_id!("$root:example.com")))?;
+	store(services, pdu_id(4), &child);
+	services
+		.pdu_metadata
+		.add_relation(PduCount::Normal(4), PduCount::Normal(3));
 	services.threads.rebuild_thread_titles().await?;
 	assert_eq!(keys(services).await?, Vec::<Vec<u8>>::new());
 	let global = &services.db["global"];
