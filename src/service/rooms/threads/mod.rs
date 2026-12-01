@@ -78,7 +78,7 @@ pub(super) struct Data {
 	threadid_userids: Arc<Map>,
 	threadactivityid_rootid: Arc<Map>,
 	threadrootid_latestcount: Arc<Map>,
-	threadrootid_titlecounts: Arc<Map>,
+	threadrootid_titlecounts: Option<Arc<Map>>,
 }
 
 /// A thread root and title keys affected by redacting one of its replies.
@@ -143,7 +143,11 @@ impl crate::Service for Service {
 				threadid_userids: args.db["threadid_userids"].clone(),
 				threadactivityid_rootid: args.db["threadactivityid_rootid"].clone(),
 				threadrootid_latestcount: args.db["threadrootid_latestcount"].clone(),
-				threadrootid_titlecounts: args.db["threadrootid_titlecounts"].clone(),
+				threadrootid_titlecounts: args
+					.db
+					.get("threadrootid_titlecounts")
+					.ok()
+					.cloned(),
 			},
 			services: args.services.clone(),
 		}))
@@ -587,9 +591,11 @@ impl Service {
 			self.db
 				.threadrootid_latestcount
 				.del_prefix(&shortroomid),
-			self.db
-				.threadrootid_titlecounts
-				.del_prefix(&shortroomid),
+			async {
+				if let Some(titles) = &self.db.threadrootid_titlecounts {
+					titles.del_prefix(&shortroomid).await;
+				}
+			},
 		)
 		.await;
 
@@ -701,8 +707,10 @@ pub(crate) fn stage_redacted_root(&self, txn: &mut Txn, root: &RedactedRoot) {
 			.stage_replace_pdu(txn, id, pdu);
 	}
 
-	for key in title_keys {
-		txn.del_raw(&self.db.threadrootid_titlecounts, key);
+	if let Some(titles) = &self.db.threadrootid_titlecounts {
+		for key in title_keys {
+			txn.del_raw(titles, key);
+		}
 	}
 
 	if *emptied {

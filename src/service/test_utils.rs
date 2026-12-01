@@ -59,6 +59,30 @@ pub(crate) struct Fixture {
 	pub services: Arc<Services>,
 }
 
+impl Fixture {
+	/// Opens a checkpoint after dropping a column to model a pre-upgrade database.
+	pub(crate) async fn read_only_without_column(&self, column: &str) -> Result<Self> {
+		use rust_rocksdb::{DB, Options};
+
+		let path = self
+			.services
+			.server
+			.config
+			.database_path
+			.join("pre-upgrade");
+		self.services.db.engine.checkpoint(&path, 0)?;
+		let drop_column = || -> std::result::Result<_, rust_rocksdb::Error> {
+			let options = Options::default();
+			let columns = DB::list_cf(&options, &path)?;
+			let db = DB::open_cf(&options, &path, columns)?;
+			db.drop_cf(column)
+		};
+		drop_column().map_err(|error| err!("could not drop fixture column {column}: {error}"))?;
+
+		build(Figment::new().merge(("rocksdb.read_only", true)), &path).await
+	}
+}
+
 struct DatabasePath(PathBuf);
 
 type Fields = Vec<Value>;

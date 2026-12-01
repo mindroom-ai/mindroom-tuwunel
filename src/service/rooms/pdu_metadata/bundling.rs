@@ -693,6 +693,7 @@ async fn bundle_thread_previews<'a>(&'a self, user: &'a UserId, root: &'a mut Pd
 			while let Some((count, child)) = replies.next().await {
 				let title = is_thread_title(&child);
 				if (title && found_title.is_some())
+					|| (!title && found_reply.is_some())
 					|| !self
 						.preview_shown_to(user, &ignored, &child)
 						.await
@@ -703,6 +704,8 @@ async fn bundle_thread_previews<'a>(&'a self, user: &'a UserId, root: &'a mut Pd
 					found_title = Some((count, child));
 				} else {
 					found_reply = Some((count, child));
+				}
+				if found_reply.is_some() && found_title.is_some() {
 					break;
 				}
 			}
@@ -802,9 +805,141 @@ async fn preview_visible(&self, user: &UserId, event: &Pdu) -> bool {
 
 #[cfg(test)]
 mod tests {
+	use std::sync::Arc;
+
+	use ruma::{event_id, events::StateEventType, room_id, user_id};
 	use serde_json::{from_str, from_value, json};
+	use tuwunel_core::config::Figment;
+	use tuwunel_database::Json;
 
 	use super::*;
+	use crate::{
+		Services,
+		test_utils::{compress_state, fixture, pdu_json, save_room_state, with_state_key},
+	};
+
+	const TITLES: &str = "threadrootid_titlecounts";
+
+	#[tokio::test]
+	async fn title_in_relation_window_beats_stale_index() -> Result {
+		let Some(fixture) = fixture(Figment::new()).await? else { return Ok(()) };
+		let services = &fixture.services;
+		let mut root = seed_preview_thread(services).await?;
+		let root_id = services
+			.timeline
+			.get_pdu_id(root.event_id())
+			.await?;
+		let (_, indexed) = services
+			.threads
+			.thread_titles(root_id, PREVIEW_ROWS)
+			.boxed()
+			.next()
+			.await
+			.expect("old title is indexed")?;
+		assert_eq!(indexed.event_id(), event_id!("$old-title:localhost"));
+
+		assert_previews(services, &mut root).await
+	}
+
+	#[tokio::test]
+	async fn title_previews_on_read_only_pre_upgrade_database() -> Result {
+		let Some(fixture) = fixture(Figment::new()).await? else { return Ok(()) };
+		let mut root = seed_preview_thread(&fixture.services).await?;
+		let pre_upgrade = fixture.read_only_without_column(TITLES).await?;
+		let services = &pre_upgrade.services;
+		assert!(services.db.is_read_only());
+		assert!(!services.db.engine.has_cf(TITLES));
+		let root_id = services
+			.timeline
+			.get_pdu_id(root.event_id())
+			.await?;
+		assert!(
+			services
+				.threads
+				.thread_titles(root_id, PREVIEW_ROWS)
+				.boxed()
+				.next()
+				.await
+				.is_none()
+		);
+		crate::integrity::short_ids::rooms::inspect(services).await?;
+
+		assert_previews(services, &mut root).await
+	}
+
+	async fn seed_preview_thread(services: &Services) -> Result<Pdu> {
+		let root_id = event_id!("$root:localhost");
+		let room = room_id!("!thread:localhost");
+		let writer = user_id!("@writer:localhost");
+		let history = event_id!("$history:localhost");
+		let shortroomid = services
+			.short
+			.get_or_create_shortroomid(room)
+			.await;
+		let id = |count| {
+			RawPduId::from(PduId {
+				shortroomid,
+				count: PduCount::Normal(count),
+			})
+		};
+		let store = |count, event_id: &EventId, event| {
+			services.db["eventid_pduid"].insert(event_id.as_bytes(), id(count).as_bytes());
+			services.db["pduid_pdu"].raw_put(id(count), Json(event));
+		};
+		store(
+			1,
+			history,
+			with_state_key(
+				pdu_json(
+					history,
+					room,
+					writer,
+					"m.room.history_visibility",
+					&json!({ "history_visibility": "world_readable" }),
+				),
+				"",
+			),
+		);
+		let state =
+			compress_state(services, &StateEventType::RoomHistoryVisibility, "", history).await;
+		save_room_state(services, room, Arc::new([state].into())).await?;
+
+		let mut root = pdu_json(root_id, room, writer, "m.room.message", &json!({}));
+		root["unsigned"] = json!({"m.relations": {"m.thread": {"count": 3}}});
+		store(2, root_id, root.clone());
+		for (count, child, title) in [
+			(3, event_id!("$old-title:localhost"), true),
+			(4, event_id!("$new-title:localhost"), true),
+			(5, event_id!("$reply:localhost"), false),
+		] {
+			let mut content = json!({ "msgtype": "m.text", "body": child.as_str(),
+				"m.relates_to": { "rel_type": "m.thread", "event_id": root_id } });
+			if title {
+				content["msgtype"] = json!("m.notice");
+				content["io.mindroom.thread_summary"] = json!(true);
+			}
+			store(count, child, pdu_json(child, room, writer, "m.room.message", &content));
+			services
+				.pdu_metadata
+				.add_relation(PduCount::Normal(count), PduCount::Normal(2));
+		}
+		// Only the older title was indexed; a downgraded writer added the newer one.
+		let key = [id(2).as_bytes(), &3_u64.to_be_bytes()].concat();
+		services.db[TITLES].insert(&key, []);
+		Ok(from_value(root)?)
+	}
+
+	async fn assert_previews(services: &Services, root: &mut Pdu) -> Result {
+		services
+			.pdu_metadata
+			.bundle_thread_previews(user_id!("@reader:localhost"), root)
+			.await?;
+		let unsigned = unsigned_of(root);
+		let thread = &unsigned["m.relations"]["m.thread"];
+		assert_eq!(thread[TITLE]["event_id"], "$new-title:localhost");
+		assert_eq!(thread[REPLY]["event_id"], "$reply:localhost");
+		Ok(())
+	}
 
 	#[test]
 	fn thread_latest_load_error_drops_bundle() {

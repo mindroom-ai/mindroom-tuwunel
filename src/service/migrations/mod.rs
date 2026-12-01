@@ -107,7 +107,7 @@ const CLEAR_STATE_LOCAL_ERROR_MEMOS: &str = "clear_state_local_error_memos";
 
 const REBUILD_LIVE_THREAD_ACTIVITY: &str = "rebuild_live_thread_activity";
 
-const MINDROOM_REBUILD_THREAD_TITLES: &str = "mindroom_rebuild_thread_titles";
+pub(crate) const MINDROOM_REBUILD_THREAD_TITLES: &str = "mindroom_rebuild_thread_titles";
 
 pub(crate) const ADOPT_ACCOUNT_STATUS: &str = "adopt_foreign_account_status";
 

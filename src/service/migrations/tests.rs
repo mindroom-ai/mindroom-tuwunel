@@ -1,14 +1,17 @@
+use std::time::Duration;
+
 use futures::{Stream, TryStreamExt};
-use ruma::{MilliSecondsSinceUnixEpoch, owned_user_id, server_name, uint, user_id};
+use ruma::{MilliSecondsSinceUnixEpoch, owned_user_id, room_id, server_name, uint, user_id};
 use serde_json::{Value, json};
 use tuwunel_core::{Result, config::Figment, itertools::Itertools, result::NotFound};
 use tuwunel_database::{Json, serialize_key};
 use tuwunel_matrix::pdu::PduCount;
 
 use super::{
-	MARKERS, REBUILD_LIVE_THREAD_ACTIVITY, REBUILD_THREAD_SUMMARIES, RERUNS, Stamp, fresh,
-	local_user_id, marker_present, migrate, migrate_profile_keys::repair as repair_profile_value,
-	moderation::copy as copy_moderation, rerun, rerun_markers, tally::Outcome,
+	MARKERS, MINDROOM_REBUILD_THREAD_TITLES, REBUILD_LIVE_THREAD_ACTIVITY,
+	REBUILD_THREAD_SUMMARIES, RERUNS, Stamp, fresh, local_user_id, marker_present, migrate,
+	migrate_profile_keys::repair as repair_profile_value, moderation::copy as copy_moderation,
+	rerun, rerun_markers, tally::Outcome,
 };
 use crate::{
 	Services,
@@ -258,11 +261,11 @@ async fn emptied_thread_unlisting_runs_once() -> Result {
 }
 
 #[tokio::test]
-async fn thread_titles_rebuild_runs_once() -> Result {
+async fn interrupted_thread_title_rebuild_retries_once() -> Result {
 	let config = Figment::new().merge(("admin.room.create", false));
 	let Some(fixture) = fixture(config).await? else { return Ok(()) };
 	let services = &fixture.services;
-	let marker = "mindroom_rebuild_thread_titles";
+	let marker = MINDROOM_REBUILD_THREAD_TITLES;
 	fresh(services).await?;
 	assert!(marker_present(services, marker).await?);
 
@@ -292,7 +295,36 @@ async fn thread_titles_rebuild_runs_once() -> Result {
 	}
 	let titles = &services.db["threadrootid_titlecounts"];
 	let key = [pdu_id(1).as_bytes(), &2_u64.to_be_bytes()].concat();
-	services.db["global"].remove(marker);
+	let stale_key = [pdu_id(1).as_bytes(), &99_u64.to_be_bytes()].concat();
+	titles.insert(&stale_key, []);
+	// Keep the rebuild blocked in its indexing phase, then cancel it once the
+	// clear has started, as if the admin command stopped before finishing.
+	let lock = services
+		.state
+		.mutex
+		.lock(room_id!("!thread:localhost"))
+		.await;
+	let wait_for_clear = async {
+		while titles
+			.exists(&stale_key)
+			.await
+			.present()?
+			.is_some()
+		{
+			tokio::task::yield_now().await;
+		}
+		Ok::<(), tuwunel_core::Error>(())
+	};
+	tokio::select! {
+		result = services.threads.rebuild_thread_titles() => panic!("rebuild finished while room was locked: {result:?}"),
+		cleared = tokio::time::timeout(Duration::from_secs(10), wait_for_clear) => {
+			cleared.expect("rebuild did not clear the stale key")?;
+		},
+	}
+	drop(lock);
+	assert!(!marker_present(services, marker).await?);
+	assert!(titles.exists(&key).await.is_not_found());
+
 	migrate(services, false).await?;
 	assert!(marker_present(services, marker).await?);
 	assert_eq!(

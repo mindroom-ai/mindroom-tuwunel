@@ -1,12 +1,13 @@
 use futures::TryStreamExt;
 use ruma::{EventId, event_id, room_id, user_id};
-use serde_json::{Value, from_value, json};
+use serde_json::{Value, from_value, json, to_vec};
 use tuwunel_core::{Result, config::Figment, utils::result::NotFound};
-use tuwunel_database::Json;
+use tuwunel_database::{Json, SEP};
 use tuwunel_matrix::{Event, Pdu, PduCount, PduId, RawPduId, pdu::DELAY_ID};
 
 use crate::{
 	Services,
+	migrations::MINDROOM_REBUILD_THREAD_TITLES,
 	test_utils::{fixture, pdu_id, pdu_json},
 };
 
@@ -223,6 +224,33 @@ async fn adopted_titles_are_indexed_and_room_deletion_is_scoped() -> Result {
 			.is_not_found()
 	);
 	assert_eq!(keys(services).await?, [keep]);
+	Ok(())
+}
+
+#[tokio::test]
+async fn rebuild_indexes_title_with_trailing_separator_and_stamps_marker() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else { return Ok(()) };
+	let services = &fixture.services;
+	let root = event_id!("$root:example.com");
+	let mut root_pdu = pdu(root, &json!({}))?;
+	root_pdu.unsigned = Some(ruma::serde::Raw::from_json_string(
+		r#"{"m.relations":{"m.thread":{"count":1}}}"#.into(),
+	)?);
+	store(services, pdu_id(1), &root_pdu);
+	services.db["threadid_userids"].insert(&pdu_id(1), "@writer:example.com");
+
+	let child = pdu(event_id!("$title:example.com"), &title(root))?;
+	let mut row = to_vec(&child)?;
+	row.push(SEP);
+	services.db["pduid_pdu"].insert(&pdu_id(2), row);
+	services
+		.pdu_metadata
+		.add_relation(PduCount::Normal(2), PduCount::Normal(1));
+	services.threads.rebuild_thread_titles().await?;
+	assert_eq!(keys(services).await?, [key(pdu_id(1), 2)]);
+	services.db["global"]
+		.exists(MINDROOM_REBUILD_THREAD_TITLES)
+		.await?;
 	Ok(())
 }
 

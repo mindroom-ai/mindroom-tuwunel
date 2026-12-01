@@ -2,7 +2,7 @@
 
 use std::str::from_utf8;
 
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt, stream::empty};
 use ruma::{EventId, RoomId, events::TimelineEventType};
 use serde_json::Value;
 use tuwunel_core::{
@@ -17,7 +17,10 @@ use tuwunel_database::Txn;
 use tuwunel_matrix::{Event, Pdu, PduCount, RawPduId};
 
 use super::{Service, activity_key, counts_replies, root_id, thread_relation_root};
-use crate::integrity::leading_json;
+use crate::{
+	integrity::{leading_json, leading_record},
+	migrations::MINDROOM_REBUILD_THREAD_TITLES,
+};
 
 const MARKER: &str = "io.mindroom.thread_summary";
 const COUNT_LEN: usize = size_of::<u64>();
@@ -65,8 +68,10 @@ pub(super) fn stage_title(
 	count: PduCount,
 	event: &impl Event,
 ) {
-	if is_thread_title(event) {
-		txn.insert_raw(&self.db.threadrootid_titlecounts, title_key(root_id, count), []);
+	if let Some(titles) = &self.db.threadrootid_titlecounts
+		&& is_thread_title(event)
+	{
+		txn.insert_raw(titles, title_key(root_id, count), []);
 	}
 }
 
@@ -78,7 +83,9 @@ pub(super) async fn redacted_title_keys(
 	reply_count: PduCount,
 	emptied: bool,
 ) -> SmallVec<[TitleKey; 1]> {
-	let titles = &self.db.threadrootid_titlecounts;
+	let Some(titles) = &self.db.threadrootid_titlecounts else {
+		return SmallVec::new();
+	};
 	if emptied {
 		let prefix = title_prefix(root_id);
 		return titles
@@ -106,18 +113,21 @@ pub(crate) fn thread_titles(
 	root_id: RawPduId,
 	limit: usize,
 ) -> impl Stream<Item = Result<(PduCount, Pdu)>> + Send + '_ {
+	let Some(titles) = &self.db.threadrootid_titlecounts else {
+		return empty().left_stream();
+	};
 	let prefix = title_prefix(root_id);
 	let mut seek = [u8::MAX; KEY_LEN];
 	seek[..PREFIX_LEN].copy_from_slice(&prefix);
 
-	self.db
-		.threadrootid_titlecounts
+	titles
 		.rev_raw_keys_from(seek.as_slice())
 		.ready_try_take_while(move |key| Ok(key.starts_with(&prefix)))
 		.take(limit)
 		.ready_try_filter_map(|key| Ok(key.get(PREFIX_LEN..).and_then(normal_count)))
 		.and_then(move |count| self.load_title(root_id, count))
 		.ready_try_filter_map(Ok)
+		.right_stream()
 }
 
 #[implement(Service)]
@@ -141,10 +151,15 @@ async fn load_title(
 /// Rebuild from live thread relations; transient read failures leave it retryable.
 #[implement(Service)]
 pub async fn rebuild_thread_titles(&self) -> Result {
+	let Some(titles) = &self.db.threadrootid_titlecounts else {
+		return Err!(Database("threadrootid_titlecounts column family is unavailable"));
+	};
 	let server = &self.services.server;
 	server.check_running()?;
-	self.db
-		.threadrootid_titlecounts
+	let global = &self.services.db["global"];
+	// Unstamp before clearing so startup retries an interrupted admin rebuild.
+	global.remove_fallible(MINDROOM_REBUILD_THREAD_TITLES)?;
+	titles
 		.for_clear()
 		.ready_try_for_each(|_| server.check_running())
 		.await?;
@@ -172,7 +187,9 @@ pub async fn rebuild_thread_titles(&self) -> Result {
 		return Err!(Database("{unreadable} thread title reads failed"));
 	}
 
-	server.check_running()
+	server.check_running()?;
+	global.insert(MINDROOM_REBUILD_THREAD_TITLES, []);
+	Ok(())
 }
 
 #[implement(Service)]
@@ -211,7 +228,7 @@ async fn index_thread_titles(&self, root_id: RawPduId) -> Result {
 			services.server.check_running()?;
 			let child_id = activity_key(root_id, count);
 			if let Some(raw) = pdus.get(&child_id).await.present()?
-				&& from_utf8(&raw)
+				&& from_utf8(leading_record(&raw).0)
 					.log_err()
 					.is_ok_and(may_carry_title)
 				&& let Ok(child) = leading_json::<Pdu>(&raw).log_err()
