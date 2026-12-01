@@ -5810,6 +5810,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ruma",
+ "rust-rocksdb",
  "rustls",
  "rustyline-async",
  "sd-notify",

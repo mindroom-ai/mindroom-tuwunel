@@ -107,6 +107,8 @@ const CLEAR_STATE_LOCAL_ERROR_MEMOS: &str = "clear_state_local_error_memos";
 
 const REBUILD_LIVE_THREAD_ACTIVITY: &str = "rebuild_live_thread_activity";
 
+pub(crate) const MINDROOM_REBUILD_THREAD_TITLES: &str = "mindroom_rebuild_thread_titles";
+
 pub(crate) const ADOPT_ACCOUNT_STATUS: &str = "adopt_foreign_account_status";
 
 pub(crate) const ADOPT_EMAIL_BINDINGS: &str = "adopt_foreign_email_bindings";
@@ -160,7 +162,7 @@ enum Rerun {
 /// Stamped together on a fresh database, so this list is also what an integrity
 /// check of the schema expects to find. A step gated on a foreign source has no
 /// place here, because a native database never runs it.
-pub(crate) const MARKERS: [&str; 21] = [
+pub(crate) const MARKERS: [&str; 22] = [
 	SHA256_MEDIA,
 	FIX_PDU_MISSING_ROOM_ID,
 	"fix_bad_double_separator_in_state_cache",
@@ -182,14 +184,15 @@ pub(crate) const MARKERS: [&str; 21] = [
 	token_expiry::ADOPT_MARKER,
 	redactions::MARKER,
 	REBUILD_LIVE_THREAD_ACTIVITY,
+	MINDROOM_REBUILD_THREAD_TITLES,
 ];
 
 /// How the repair of each integrity check is scheduled, or why it cannot be.
 ///
 /// These repairs run from the startup ladder, so one is scheduled by clearing
 /// its step's stamp. Only a step safe to run twice lists its markers;
-/// clearing the summaries also clears the activity index, which the ladder
-/// rebuilds after them because a summary rebuild can empty a thread.
+/// repairing summaries also schedules the activity and title indexes after
+/// them, since a summary rebuild can empty a thread or restore its reply count.
 static RERUNS: &[(&str, Rerun)] = &[
 	("schema", Refuse(NO_REPAIR)),
 	("columns", Refuse(NO_REPAIR)),
@@ -215,10 +218,14 @@ static RERUNS: &[(&str, Rerun)] = &[
 	("timestamp-index", Refuse(UNVERIFIED)),
 	("relation-index", Clear(&[REBUILD_RELATESTO_TYPED])),
 	("unrecorded-redactions", Refuse(REDACTIONS)),
-	// Activity first, so a removal cut short leaves only the half safe alone.
+	// Clear the indexes first: each is safe to rebuild without a summary rebuild.
 	(
 		"thread-summaries",
-		Clear(&[REBUILD_LIVE_THREAD_ACTIVITY, REBUILD_THREAD_SUMMARIES]),
+		Clear(&[
+			MINDROOM_REBUILD_THREAD_TITLES,
+			REBUILD_LIVE_THREAD_ACTIVITY,
+			REBUILD_THREAD_SUMMARIES,
+		]),
 	),
 	("thread-activity", Clear(&[REBUILD_LIVE_THREAD_ACTIVITY])),
 	("short-ids", Refuse(OUTCOME_RECORD)),
@@ -504,6 +511,8 @@ pub(crate) async fn migrate(services: &Services, foreign_lineage: bool) -> Resul
 
 	run_once(services, REBUILD_THREAD_SUMMARIES, async |services: &Services| {
 		rebuild_thread_summaries(services).await;
+		// A live rebuild may have stamped the title index before counts were repaired.
+		services.db["global"].remove(MINDROOM_REBUILD_THREAD_TITLES);
 
 		Ok(())
 	})
@@ -558,6 +567,10 @@ pub(crate) async fn migrate(services: &Services, foreign_lineage: bool) -> Resul
 		services.threads.rebuild_thread_activity().await
 	})
 	.await?;
+
+	if pending(services, MINDROOM_REBUILD_THREAD_TITLES).await? {
+		services.threads.rebuild_thread_titles().await?;
+	}
 
 	services.server.check_running()?;
 

@@ -210,7 +210,7 @@ Replace `NAME` with one of the supported check names below.
 - `pdu-room-ids`
 - `highlight-keys`
 - `relation-index`
-- `thread-summaries` (also rebuilds the thread activity index)
+- `thread-summaries` (also rebuilds the thread activity and title indexes)
 - `thread-activity`
 
 The repair runs on the next start with `database_migrations` enabled,

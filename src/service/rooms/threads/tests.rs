@@ -7,6 +7,7 @@ use super::summary::update_thread_bundle_raw;
 
 mod append;
 mod redact;
+mod titles;
 
 #[test]
 fn backfilled_activity_key_sorts_before_normal() {

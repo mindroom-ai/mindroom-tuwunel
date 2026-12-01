@@ -18,7 +18,7 @@ use tuwunel_database::{Database, Interfix};
 use tuwunel_matrix::PduEvent;
 
 use super::sweep;
-use crate::Services;
+use crate::{Services, rooms::threads::TITLE_COUNTS};
 
 pub(crate) mod rows;
 
@@ -68,6 +68,8 @@ pub(crate) async fn census(services: &Services) -> Result<Census> {
 	COLUMNS
 		.into_iter()
 		.enumerate()
+		// Pre-upgrade read-only databases can lack the title index.
+		.filter(|&(_, name)| name != TITLE_COUNTS || services.db.get(name).is_ok())
 		.try_stream()
 		.try_fold(census, async |census, (column, name)| {
 			sweep(services, name, census, |census, key, value| {

@@ -7,13 +7,13 @@ use tuwunel_core::utils::BoolExt;
 use tuwunel_database::{Json, SEP, serialize_val};
 
 use self::Part::{Key, Value};
-use crate::pusher::Notified;
+use crate::{pusher::Notified, rooms::threads::TITLE_COUNTS};
 
 type Spot = Option<(Part, usize)>;
 
 type Record = (Box<[u8]>, Box<[u8]>);
 
-pub(crate) const COLUMNS: [&str; 11] = [
+pub(crate) const COLUMNS: [&str; 12] = [
 	"pduid_pdu",
 	"eventid_pduid",
 	"tokenids",
@@ -25,10 +25,11 @@ pub(crate) const COLUMNS: [&str; 11] = [
 	"servernameevent_data",
 	"servercurrentevent_data",
 	"servershortroomid_park",
+	TITLE_COUNTS,
 ];
 
 // Keys in these columns lead with the short room id, so a prefix scan finds a room's rows.
-pub(super) const SCANNED: [usize; 6] = [0, 2, 3, 4, 5, 6];
+pub(super) const SCANNED: [usize; 7] = [0, 2, 3, 4, 5, 6, 11];
 
 #[derive(Clone, Copy)]
 pub(crate) struct Decoded {
@@ -121,6 +122,12 @@ pub(crate) fn decode(column: usize, key: &[u8], value: &[u8]) -> Option<Decoded>
 
 			valid.into_option()?;
 			[Some((Key, end.saturating_add(1))), None]
+		},
+		| 11 => {
+			// Unlike a raw PDU ID, the root count is one word even if backfilled.
+			normal(short_at(key, 0)?, word(key.get(16..)?)?)?;
+			value.is_empty().into_option()?;
+			[Some((Key, 0)), None]
 		},
 		| _ => return None,
 	};
@@ -295,4 +302,31 @@ fn patch(
 		});
 
 	(key, value)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn title_rows_rewrite_only_the_short_room_id() {
+		let column = COLUMNS
+			.iter()
+			.position(|&name| name == TITLE_COUNTS)
+			.expect("title counts column");
+		assert!(SCANNED.contains(&column));
+
+		for root in [1_i64, 0, -1] {
+			let key = [7_u64.to_be_bytes(), root.to_be_bytes(), 19_u64.to_be_bytes()].concat();
+			let decoded = decode(column, &key, &[]).expect("valid title key");
+			assert_eq!(decoded.rooms, [7, 0]);
+			let (moved, value) =
+				rewrite(decoded, column, &key, &[], 7, 8).expect("title key can be moved");
+			assert_eq!(&moved[..8], &8_u64.to_be_bytes());
+			assert_eq!(moved[8..], key[8..]);
+			assert!(value.is_empty());
+			assert!(decode(column, &key, b"unexpected value").is_none());
+			assert!(decode(column, &key[..16], &[]).is_none());
+		}
+	}
 }

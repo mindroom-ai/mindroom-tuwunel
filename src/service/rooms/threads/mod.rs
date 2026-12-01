@@ -18,6 +18,7 @@ use tuwunel_core::{
 		Either::{Left, Right},
 		Itertools,
 	},
+	smallvec::SmallVec,
 	utils::{
 		BoolExt, ReadyExt,
 		result::{LogErr, NotFound},
@@ -30,11 +31,17 @@ use tuwunel_matrix::{
 	pdu::{PduCount, PduEvent, PduId, RawPduId},
 };
 
-pub(crate) use self::summary::thread_bundle_mut;
-use self::summary::{
-	counts_replies, omit_thread_latest, remove_thread_bundle, set_thread_count,
-	set_thread_latest, thread_bundle, thread_count, thread_latest, thread_reply_json,
-	update_thread_bundle,
+pub(crate) use self::{
+	summary::thread_bundle_mut,
+	titles::{TITLE_COUNTS, is_thread_title},
+};
+use self::{
+	summary::{
+		counts_replies, omit_thread_latest, remove_thread_bundle, set_thread_count,
+		set_thread_latest, thread_bundle, thread_count, thread_latest, thread_reply_json,
+		update_thread_bundle,
+	},
+	titles::TitleKey,
 };
 use crate::{
 	integrity::undecodable_as,
@@ -47,6 +54,7 @@ use crate::{
 mod summary;
 #[cfg(test)]
 mod tests;
+mod titles;
 
 /// Maximum relation hops walked when resolving thread membership, per
 /// the Matrix v1.4 spec recommendation (also MSC3771/MSC3773).
@@ -73,14 +81,16 @@ pub(super) struct Data {
 	threadid_userids: Arc<Map>,
 	threadactivityid_rootid: Arc<Map>,
 	threadrootid_latestcount: Arc<Map>,
+	threadrootid_titlecounts: Option<Arc<Map>>,
 }
 
-/// A thread root rewritten for the redaction of one of its replies.
+/// A thread root and title keys affected by redacting one of its replies.
 ///
 /// A root left with no replies also leaves the room's thread list.
 pub(crate) struct RedactedRoot {
 	id: RawPduId,
-	pdu: CanonicalJsonObject,
+	pdu: Option<CanonicalJsonObject>,
+	title_keys: SmallVec<[TitleKey; 1]>,
 
 	/// No reply remains, so the thread's listing and participants go.
 	emptied: bool,
@@ -136,6 +146,7 @@ impl crate::Service for Service {
 				threadid_userids: args.db["threadid_userids"].clone(),
 				threadactivityid_rootid: args.db["threadactivityid_rootid"].clone(),
 				threadrootid_latestcount: args.db["threadrootid_latestcount"].clone(),
+				threadrootid_titlecounts: args.db.get(TITLE_COUNTS).ok().cloned(),
 			},
 			services: args.services.clone(),
 		}))
@@ -290,6 +301,7 @@ impl Service {
 		if matches!(count, PduCount::Normal(_)) {
 			txn.insert_raw(&self.db.threadactivityid_rootid, pdu_id, root_id);
 			txn.insert_raw(&self.db.threadrootid_latestcount, root_id, count.to_be_bytes());
+			self.stage_title(&mut txn, root_id, count, event);
 		}
 
 		if let CanonicalJsonValue::Object(unsigned) = root_pdu_json
@@ -307,20 +319,21 @@ impl Service {
 		Ok(())
 	}
 
-	/// Returns the root row changed by redacting a counted thread reply.
+	/// Prepares the root and title index updates for a redacted thread reply.
 	///
 	/// The caller holds the room lock while the count decreases and the latest
 	/// reply is replaced. A bounded miss omits the latest event while preserving
 	/// the count; when no reply remains, the whole bundle is removed and the
-	/// result carries what unlisting the thread needs. Missing roots and unchanged
-	/// summaries return `None`; storage errors are logged.
+	/// result carries what unlisting the thread needs. An unchanged or missing
+	/// summary can still require deleting the reply's title key.
 	pub(crate) async fn redacted_reply_root(
 		&self,
 		root_event_id: &EventId,
 		reply_id: &RawPduId,
 		reply_event_id: &EventId,
 	) -> Option<RedactedRoot> {
-		matches!(reply_id.pdu_count(), PduCount::Normal(_)).into_option()?;
+		let reply_count = reply_id.pdu_count();
+		matches!(reply_count, PduCount::Normal(_)).into_option()?;
 
 		let root_id = self
 			.services
@@ -331,11 +344,40 @@ impl Service {
 			.log_err()
 			.ok()??;
 
-		root_id
-			.shortroomid()
-			.eq(&reply_id.shortroomid())
-			.into_option()?;
+		root_id.is_room_eq(*reply_id).into_option()?;
 
+		let pdu = self
+			.redacted_root_pdu(root_id, reply_event_id)
+			.await;
+		let emptied = pdu
+			.as_ref()
+			.is_some_and(|pdu| !counts_replies(pdu));
+		let title_keys = self
+			.redacted_title_keys(root_id, reply_count, emptied)
+			.await;
+		if pdu.is_none() && title_keys.is_empty() {
+			return None;
+		}
+
+		let activity = emptied
+			.then_async(|| self.listed_activity(root_id))
+			.await
+			.flatten();
+
+		Some(RedactedRoot {
+			id: root_id,
+			pdu,
+			title_keys,
+			emptied,
+			activity,
+		})
+	}
+
+	async fn redacted_root_pdu(
+		&self,
+		root_id: RawPduId,
+		reply_event_id: &EventId,
+	) -> Option<CanonicalJsonObject> {
 		let root = self.summary_root(&root_id).await?;
 		let count = thread_count(&root).and_then(|count| count.checked_sub(uint!(1)));
 		let replace =
@@ -352,20 +394,12 @@ impl Service {
 		changed.into_option()?;
 
 		let root = set_thread_count(root, count);
-		let pdu = match (count, latest) {
+		Some(match (count, latest) {
 			| (Some(count), _) if count == uint!(0) => set_thread_latest(root, None),
 			| (_, None) => root,
 			| (_, Some(None)) => omit_thread_latest(root),
 			| (_, Some(Some(latest))) => set_thread_latest(root, Some(latest)),
-		};
-
-		let emptied = !counts_replies(&pdu);
-		let activity = emptied
-			.then_async(|| self.listed_activity(root_id))
-			.await
-			.flatten();
-
-		Some(RedactedRoot { id: root_id, pdu, emptied, activity })
+		})
 	}
 
 	/// Records the standing replies of a root its redaction let root a thread.
@@ -545,6 +579,13 @@ impl Service {
 			return Ok(());
 		};
 
+		if let Some(titles) = &self.db.threadrootid_titlecounts {
+			titles
+				.raw_keys_prefix(&shortroomid.to_be_bytes())
+				.ready_try_for_each(|key| titles.remove_fallible(key))
+				.await?;
+		}
+
 		join3(
 			self.db.threadid_userids.del_prefix(&shortroomid),
 			self.db
@@ -649,18 +690,26 @@ impl Service {
 	}
 }
 
-/// Stages the root row a reply's redaction rewrote.
+/// Stages a reply redaction's root row and title index updates.
 ///
 /// An emptied thread leaves the thread list, and its participants go with it
 /// so a later reply starts the thread afresh. Older activity rows the list
 /// has not reaped yet stay behind unlisted until a later reply or a rebuild.
 #[implement(Service)]
 pub(crate) fn stage_redacted_root(&self, txn: &mut Txn, root: &RedactedRoot) {
-	let RedactedRoot { id, pdu, emptied, activity } = root;
+	let RedactedRoot { id, pdu, title_keys, emptied, activity } = root;
 
-	self.services
-		.timeline
-		.stage_replace_pdu(txn, id, pdu);
+	if let Some(pdu) = pdu {
+		self.services
+			.timeline
+			.stage_replace_pdu(txn, id, pdu);
+	}
+
+	if let Some(titles) = &self.db.threadrootid_titlecounts {
+		for key in title_keys {
+			txn.del_raw(titles, key);
+		}
+	}
 
 	if *emptied {
 		txn.del_raw(&self.db.threadid_userids, id);
@@ -1014,19 +1063,21 @@ pub(crate) fn roots_once_redacted(pdu: &CanonicalJsonObject) -> bool {
 			.is_ok_and(|pdu| pdu.state_key().is_none() && pdu.is_relation_child())
 }
 
-fn is_thread_reply(pdu: &impl Event) -> bool {
-	pdu.get_content()
-		.is_ok_and(|content: ExtractRelatesTo| matches!(content.relates_to, Relation::Thread(_)))
+fn is_thread_reply(pdu: &impl Event) -> bool { thread_relation_root(pdu).is_some() }
+
+fn thread_relation_root(pdu: &impl Event) -> Option<OwnedEventId> {
+	thread_target(pdu.get_content().ok()?)
 }
 
 /// Returns the thread root named by borrowed event content.
 ///
 /// Uses the same relation shape as the timeline append path, including legacy replies.
 pub(crate) fn thread_root(content: &CanonicalJsonValue) -> Option<OwnedEventId> {
-	let content: ExtractRelatesTo =
-		serde_json::from_value(serde_json::to_value(content).ok()?).ok()?;
+	thread_target(serde_json::from_value(serde_json::to_value(content).ok()?).ok()?)
+}
 
-	match content.relates_to {
+fn thread_target(ExtractRelatesTo { relates_to }: ExtractRelatesTo) -> Option<OwnedEventId> {
+	match relates_to {
 		| Relation::Thread(thread) => Some(thread.event_id),
 		| _ => None,
 	}

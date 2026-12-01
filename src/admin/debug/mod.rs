@@ -368,8 +368,7 @@ pub(super) enum DebugCommand {
 	/// - Rebuild the typed relation index (relatesto_typed) from all PDUs
 	RebuildRelationIndex,
 
-	/// - Rebuild the thread activity index (threadactivityid_rootid) from all
-	///   thread roots
+	/// - Rebuild the thread activity and title indexes from all thread roots
 	RebuildThreadIndex,
 
 	/// - Retrieves the saved original PDU before it has been redacted

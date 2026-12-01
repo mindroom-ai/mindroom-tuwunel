@@ -68,7 +68,8 @@ impl Service {
 			.delete_room(room_id, false, state_lock)
 			.boxed() // size firewall
 			.await
-			.expect("unhandled error during room deletion");
+			.log_err()
+			.ok();
 	}
 
 	pub async fn delete_room(
@@ -79,7 +80,8 @@ impl Service {
 	) -> Result<ShutdownRoom> {
 		let summary = self.shutdown_room(room_id, &state_lock).await;
 
-		self.purge_room(room_id, force, &state_lock).await;
+		self.purge_room(room_id, force, &state_lock)
+			.await?;
 
 		debug!(?room_id, "Successfully deleted room from our database");
 
@@ -149,14 +151,17 @@ impl Service {
 
 	/// Wipes the room's storage. `force` widens the erasure of local users'
 	/// left-state (it is not Synapse's `force_purge`).
-	async fn purge_room(&self, room_id: &RoomId, force: bool, state_lock: &RoomMutexGuard) {
+	async fn purge_room(
+		&self,
+		room_id: &RoomId,
+		force: bool,
+		state_lock: &RoomMutexGuard,
+	) -> Result {
 		debug!("Deleting room's threads from database");
 		self.services
 			.threads
 			.delete_all_rooms_threads(room_id)
-			.await
-			.log_err()
-			.ok();
+			.await?;
 
 		debug!("Deleting all the room's search token IDs from our database");
 		self.services
@@ -245,5 +250,7 @@ impl Service {
 			.await
 			.log_err()
 			.ok();
+
+		Ok(())
 	}
 }

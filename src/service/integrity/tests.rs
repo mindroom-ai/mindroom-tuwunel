@@ -729,11 +729,12 @@ async fn thread_summaries_repair_clears_the_finding() -> Result {
 
 	let stamps = rerun(services, "thread-summaries").await?;
 
-	assert_eq!(stamps.filter(|stamp| stamp.cleared).count(), 2);
+	assert_eq!(stamps.filter(|stamp| stamp.cleared).count(), 3);
 	migrate(services, false).await?;
 
 	assert!(marker_present(services, "rebuild_thread_summaries").await?);
 	assert!(marker_present(services, "rebuild_live_thread_activity").await?);
+	assert!(marker_present(services, "mindroom_rebuild_thread_titles").await?);
 	let listed = services.db["threadrootid_latestcount"]
 		.exists(&id)
 		.await
