@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: mindroom-ci-${{ github.workflow }}-${{ github.ref }}
@@ -22,8 +23,57 @@ jobs:
   rust:
     name: Rust
     runs-on: ubuntu-24.04
+    outputs:
+      run_contract: ${{ steps.contract_scope.outputs.run_contract }}
 
     steps:
+      - name: Determine contract check scope
+        id: contract_scope
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          run_contract=false
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch)
+              run_contract=true
+              ;;
+            push)
+              if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+                run_contract=true
+              fi
+              ;;
+            pull_request)
+              if ! changed_files=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" \
+                --jq '.[] | [.filename, (.previous_filename // "")] | @tsv'); then
+                echo "::warning::Could not list PR changed files; running the contract check."
+                run_contract=true
+              elif [[ -n "$changed_files" ]]; then
+                mapfile -t entries <<< "$changed_files"
+                if (( ${#entries[@]} >= 3000 )); then
+                  echo "::warning::PR files reached GitHub's 3,000-file limit; running the contract check."
+                  run_contract=true
+                else
+                  # A rename can touch a watched path on either side.
+                  for entry in "${entries[@]}"; do
+                    IFS=$'\t' read -r current_path previous_path <<< "$entry"
+                    for path in "$current_path" "$previous_path"; do
+                      case "$path" in
+                        src/*|Cargo.toml|Cargo.lock|docker/Dockerfile.release-binary|.github/workflows/mindroom-ci.yml)
+                          run_contract=true
+                          break 2
+                          ;;
+                      esac
+                    done
+                  done
+                fi
+              fi
+              ;;
+          esac
+          printf 'run_contract=%s\n' "$run_contract" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@v5
 
@@ -70,3 +120,22 @@ jobs:
 
       - name: Build release binary
         run: cargo build --locked --release -p tuwunel
+
+      - name: Upload Tuwunel PR binary for contract checks
+        if: steps.contract_scope.outputs.run_contract == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tuwunel-pr-binary
+          path: |
+            target/release/tuwunel
+            docker/Dockerfile.release-binary
+          retention-days: 1
+          if-no-files-found: error
+
+  tuwunel-contract:
+    name: MindRoom Chat contract
+    needs: [rust]
+    if: needs.rust.outputs.run_contract == 'true'
+    uses: mindroom-ai/mindroom-chat/.github/workflows/tuwunel-contract.yml@main
+    with:
+      artifact_name: tuwunel-pr-binary
