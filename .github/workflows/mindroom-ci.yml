@@ -61,35 +61,7 @@ jobs:
                     IFS=$'\t' read -r current_path previous_path <<< "$entry"
                     for path in "$current_path" "$previous_path"; do
                       case "$path" in
-                        src/service/rooms/pdu_metadata/*|\
-                        src/service/rooms/threads/*|\
-                        src/service/rooms/ephemeral/*|\
-                        src/service/rooms/read_receipt/*|\
-                        src/service/rooms/timeline/*|\
-                        src/api/client/sync/*|\
-                        src/api/client/read_marker/*|\
-                        src/api/client/delayed_events/*|\
-                        src/api/client/rtc/*|\
-                        src/api/client/ephemeral.rs|\
-                        src/api/client/openid.rs|\
-                        src/api/client/versions.rs|\
-                        src/api/client/relations.rs|\
-                        src/api/client/threads.rs|\
-                        src/api/client/message.rs|\
-                        src/api/client/context.rs|\
-                        src/api/client/redact.rs|\
-                        src/api/client/send.rs|\
-                        src/api/client/room/event.rs|\
-                        src/api/federation/openid.rs|\
-                        src/api/client/push/notifications.rs|\
-                        src/service/pusher/*|\
-                        src/service/sync/*|\
-                        src/service/users/mod.rs|\
-                        src/core/config/*|\
-                        docker/Dockerfile.release-binary|\
-                        Cargo.toml|\
-                        Cargo.lock|\
-                        .github/workflows/mindroom-ci.yml)
+                        src/*|Cargo.toml|Cargo.lock|docker/Dockerfile.release-binary|.github/workflows/mindroom-ci.yml)
                           run_contract=true
                           break 2
                           ;;
