@@ -162,7 +162,19 @@ async fn sends(services: &Services, session: &str, initial: &str) -> Result {
 	let duplicated = format!(r#"{{"sequence_token":"{current}","data":"old","data":"third"}}"#);
 	let last = raw(services, Method::PUT, &unsent, &duplicated).await?;
 	let last = accepted(last).await?;
-	let stored = ("third".to_owned(), field(&last, "sequence_token")?.to_owned());
+	let next = field(&last, "sequence_token")?;
+	let stored = ("third".to_owned(), next.to_owned());
+
+	assert_eq!(read(services, session).await?, stored);
+
+	// A maximum-size payload still fits with six wire bytes per decoded byte.
+	let expected = "a".repeat(4_096);
+	let escaped = r"\u0061".repeat(expected.len());
+	let body = format!(r#"{{"sequence_token":"{next}","data":"{escaped}"}}"#);
+	let url = format!("{session}/three");
+	let updated = raw(services, Method::PUT, &url, &body).await?;
+	let updated = accepted(updated).await?;
+	let stored = (expected, field(&updated, "sequence_token")?.to_owned());
 
 	assert_eq!(read(services, session).await?, stored);
 
