@@ -40,7 +40,7 @@ use tuwunel_service::{Services, appservice::RegistrationInfo};
 pub use self::uiaa::auth_uiaa;
 pub(super) use self::{
 	dispatch::{AuthDispatch, Scheme},
-	server::origin_key,
+	server::{check_origin_header, fetch_origin_key},
 };
 use super::request::Request;
 

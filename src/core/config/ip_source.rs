@@ -3,7 +3,7 @@
 //! [`IpSource`] enumerates the TCP peer address and supported forwarding
 //! headers. The default uses the TCP peer address without trusting a proxy.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use serde::Deserialize;
 
@@ -69,18 +69,3 @@ pub fn identifies_client(self, address: IpAddr) -> bool {
 #[inline]
 #[must_use]
 pub fn is_header(self) -> bool { !matches!(self, Self::ConnectInfo) }
-
-/// Maps a client address to its budget key: an IPv4 address or an IPv6 /64.
-///
-/// IPv4-mapped IPv6 addresses share their corresponding IPv4 key.
-#[must_use]
-pub fn address_key(address: IpAddr) -> IpAddr {
-	match address.to_canonical() {
-		| IpAddr::V4(address) => address.into(),
-		| IpAddr::V6(address) => {
-			let [a, b, c, d, ..] = address.segments();
-
-			Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0).into()
-		},
-	}
-}

@@ -83,7 +83,9 @@ where
 		let status = error.status_code();
 		let code = match status {
 			| StatusCode::TOO_MANY_REQUESTS => "slow_down",
-			| StatusCode::PAYLOAD_TOO_LARGE | StatusCode::REQUEST_TIMEOUT => "invalid_request",
+			| StatusCode::BAD_REQUEST
+			| StatusCode::PAYLOAD_TOO_LARGE
+			| StatusCode::REQUEST_TIMEOUT => "invalid_request",
 			| _ => "temporarily_unavailable",
 		};
 

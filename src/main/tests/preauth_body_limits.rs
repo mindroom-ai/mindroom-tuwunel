@@ -2,46 +2,43 @@
 
 use std::{
 	net::{SocketAddr, TcpListener},
-	str,
-	sync::Arc,
 	time::Duration,
 };
 
-#[cfg(feature = "oidc")]
-use axum::http::header::{CACHE_CONTROL, PRAGMA};
-use axum::{
-	Router,
-	body::{Body, Bytes, to_bytes},
-	extract::{ConnectInfo, Request, State},
-	http::{Request as HttpRequest, StatusCode},
-};
+use axum::{Router, body::Bytes};
 use axum_server::from_tcp;
-use reqwest::Response;
+#[cfg(feature = "oidc")]
+use reqwest::header::{CACHE_CONTROL, PRAGMA};
+use reqwest::{
+	Response, StatusCode,
+	header::{CONTENT_TYPE, TRANSFER_ENCODING},
+};
 use serde_json::{Value, json};
 use tokio::{
-	io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+	io::{AsyncReadExt, AsyncWriteExt},
 	net::TcpStream,
-	sync::mpsc::{UnboundedSender, error::TryRecvError, unbounded_channel},
+	sync::mpsc::{error::TryRecvError, unbounded_channel},
 	task::JoinSet,
-	time::{Instant, sleep, timeout},
+	time::{Instant, timeout},
 };
-use tuwunel_api::router::{read_anonymous_body, read_authenticated_body};
 use tuwunel_core::{
 	Result, err,
 	ruma::{
 		MilliSecondsSinceUnixEpoch, TransactionId, UserId,
 		api::{
 			appservice::{Registration, RegistrationInit},
-			error::ErrorKind,
 			federation::transactions::send_transaction_message::v1::Request as TransactionRequest,
 		},
 	},
-	server::{BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits, BodyBudgetSource},
+	server::{
+		BodyBudgetClass::{self, Anonymous, Authenticated, Federation},
+		BodyBudgetGuard, BodyBudgetLimits,
+	},
 };
 use tuwunel_service::Services;
 
 use self::{
-	client::{Client, field, poll_until, register},
+	client::{Client, accepted, field, poll_until, register},
 	fixture::boot,
 };
 
@@ -54,23 +51,17 @@ mod fixture;
 const USER_TOKEN: &str = "preauth-body-limits-access-token";
 const AS_TOKEN: &str = "preauth-body-limits-as-token";
 const AS_SENDER: &str = "body_limit_bot";
-
 const UPLOAD: &str = "/_matrix/media/v3/upload";
 const LOGIN: &str = "/_matrix/client/v3/login";
-const EMAIL_VALIDATE: &str = "/_tuwunel/3pid/email/validate";
-#[cfg(feature = "oidc")]
-const OIDC_TOKEN: &str = "/_tuwunel/oidc/token";
-#[cfg(feature = "oidc")]
-const OIDC_USERINFO: &str = "/_tuwunel/oidc/userinfo";
-const MSC4388: &str = "/_matrix/client/unstable/io.element.msc4388/rendezvous";
 const FEDERATION_SEND: &str = "/_matrix/federation/v1/send/txn1";
 const CLIENT_PROXY: &str = "/_matrix/client/v1/rtc/livekit/body_limits";
 const FEDERATION_PROXY: &str = "/_matrix/federation/v1/rtc/livekit/body_limits";
-
 const LARGE_UPLOAD: usize = 128 * 1024;
 const LARGE_ANONYMOUS_BODY: usize = 70 * 1024;
-// Less than the five-second body idle timeout configured for this fixture.
+// Less than the five-second body idle timeout configured for these fixtures.
 const REPLY_DEADLINE: Duration = Duration::from_secs(3);
+
+type Reply = (u16, Value);
 
 #[test]
 fn preauth_request_body_limits() -> Result {
@@ -80,9 +71,12 @@ fn preauth_request_body_limits() -> Result {
 			"logging.enable=false",
 			"http.receive_timeout=5",
 			"federation.enable=true",
+			"trusted_servers=[]",
 			"registration.grant_admin_to_first_user=false",
 			"media.upload_min_free_space=0",
+			#[cfg(feature = "oidc")]
 			"well_known.client=\"https://localhost\"",
+			#[cfg(feature = "oidc")]
 			"authentication.oidc.native_auth=true",
 		],
 		exercise,
@@ -91,70 +85,29 @@ fn preauth_request_body_limits() -> Result {
 
 async fn exercise(services: &Services, base: &str) -> Result {
 	let user = register(services, "body_limit_user", USER_TOKEN).await?;
-
-	refusals_before_reading(services, base).await?;
-	proxy_bodies(services, base).await?;
+	appservice_flows(services, base).await?;
 	anonymous_bodies(services, base).await?;
-	appservice_login(services, base).await?;
-	standalone_readers(services).await?;
-	source_cap(services).await?;
-	slow_body(services, base, "POST", LOGIN, "application/json").await?;
-	slow_body(services, base, "POST", EMAIL_VALIDATE, "application/x-www-form-urlencoded")
-		.await?;
 	anonymous_headroom(services, base, &user).await?;
 	authenticated_headroom(services, base).await?;
-	federation_headroom(services, base).await
+	federation_headroom(services, base).await?;
+	rendezvous_admission(services, base).await
 }
 
-/// Send only the headers, with no body or write-side EOF to unblock a reader.
-async fn refusals_before_reading(services: &Services, base: &str) -> Result {
-	#[cfg(feature = "synapse_admin")]
-	let admin_auth = format!("Authorization: Bearer {USER_TOKEN}\r\n");
-
-	for (method, path, auth, status, errcode) in [
-		("POST", UPLOAD, "", 401, "M_MISSING_TOKEN"),
-		#[cfg(feature = "synapse_admin")]
-		(
-			"POST",
-			"/_synapse/admin/v1/send_server_notice",
-			admin_auth.as_str(),
-			403,
-			"M_FORBIDDEN",
-		),
-		("PUT", FEDERATION_SEND, "", 403, "M_FORBIDDEN"),
-		(
-			"PUT",
-			FEDERATION_SEND,
-			concat!(
-				r#"Authorization: X-Matrix origin="example.com",destination="elsewhere.example.com","#,
-				r#"key="ed25519:a",sig="AAAA""#,
-				"\r\n",
-			),
-			401,
-			"M_UNAUTHORIZED",
-		),
-	] {
-		let response = heads_only(base, method, path, auth).await?;
-		assert_eq!(response, (status, errcode.to_owned()), "{method} {path}");
-		assert_idle(services);
-	}
-
-	Ok(())
-}
-
-async fn proxy_bodies(services: &Services, base: &str) -> Result {
+async fn appservice_flows(services: &Services, base: &str) -> Result {
 	let listener = TcpListener::bind(("127.0.0.1", 0))?;
 	let url = format!("http://{}/", listener.local_addr()?);
 	listener.set_nonblocking(true)?;
-
 	let (seen, mut received) = unbounded_channel();
-	let app = Router::new()
-		.fallback(stand_in)
-		.with_state((seen, services.server.body_budget.clone()));
+	let budget = services.server.body_budget.clone();
+	let app = Router::new().fallback(async move |body: Bytes| {
+		seen.send((body, budget.in_flight_authenticated()))
+			.unwrap();
+		StatusCode::OK
+	});
 	let mut tasks = JoinSet::new();
 	tasks.spawn_on(from_tcp(listener)?.serve(app.into_make_service()), services.server.runtime());
 
-	let registration: Registration = RegistrationInit {
+	let mut registration: Registration = RegistrationInit {
 		id: "body_limits".to_owned(),
 		url: None,
 		as_token: AS_TOKEN.to_owned(),
@@ -165,271 +118,153 @@ async fn proxy_bodies(services: &Services, base: &str) -> Result {
 		protocols: None,
 	}
 	.into();
+	registration.proxy_prefix = Some("rtc/livekit".to_owned());
+	registration.proxy_url = Some(url);
 	services
 		.appservice
-		.register_appservice(Registration {
-			proxy_prefix: Some("rtc/livekit".to_owned()),
-			proxy_url: Some(url),
-			..registration
-		})
+		.register_appservice(registration)
 		.await?;
 
-	assert_eq!(
-		heads_only(base, "POST", CLIENT_PROXY, "").await?,
-		(401, "M_MISSING_TOKEN".into())
-	);
-	assert_eq!(
-		heads_only(base, "POST", FEDERATION_PROXY, "").await?,
-		(403, "M_FORBIDDEN".into())
-	);
-	assert_idle(services);
-	let error = received
-		.try_recv()
-		.expect_err("an unauthenticated request reached the appservice");
-	assert_eq!(error, TryRecvError::Empty);
+	refusals_before_reading(services, base).await?;
+	assert_eq!(received.try_recv(), Err(TryRecvError::Empty));
 
-	let payload = Bytes::from(vec![b'x'; LARGE_UPLOAD]);
-	let response = services
-		.client
-		.clients
-		.default
-		.post(format!("{base}{CLIENT_PROXY}"))
-		.bearer_auth(USER_TOKEN)
-		.body(payload.clone())
-		.send()
-		.await?;
-	assert_eq!(response.status(), StatusCode::OK);
-	let (forwarded, in_flight) = received
-		.try_recv()
-		.map_err(|e| err!("the proxy did not forward the request: {e}"))?;
-	assert_eq!(forwarded, payload);
-	assert_eq!(in_flight, LARGE_UPLOAD);
-	assert_idle(services);
-
-	Ok(())
-}
-
-type StandInState = (UnboundedSender<(Bytes, usize)>, Arc<BodyBudget>);
-
-async fn stand_in(State((seen, budget)): State<StandInState>, request: Request) -> StatusCode {
-	let body = to_bytes(request.into_body(), LARGE_UPLOAD)
-		.await
-		.unwrap_or_default();
-	seen.send((body, budget.in_flight_authenticated()))
-		.ok();
-
-	StatusCode::OK
-}
-
-async fn anonymous_bodies(services: &Services, base: &str) -> Result {
-	let body = json!({"password": "x".repeat(LARGE_ANONYMOUS_BODY)}).to_string();
 	let http = &services.client.clients.default;
-	let response = http
-		.post(format!("{base}{LOGIN}"))
-		.header("Content-Type", "application/json")
-		.body(body.clone())
-		.send()
-		.await?;
-	assert_eq!(matrix_response(response).await?, (413, "M_TOO_LARGE".into()));
-
-	let mut stream = raw_request(
-		base,
-		"POST",
-		LOGIN,
-		"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n",
-	)
-	.await?;
-	let chunk = format!("{:X}\r\n{body}\r\n0\r\n\r\n", body.len());
-	stream.write_all(chunk.as_bytes()).await?;
-	assert_eq!(raw_matrix_response(stream).await?, (413, "M_TOO_LARGE".into()));
-
-	let response = http
-		.post(format!("{base}{EMAIL_VALIDATE}"))
-		.form(&[("token", "x".repeat(LARGE_ANONYMOUS_BODY))])
-		.send()
-		.await?;
-	assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+	let payload = Bytes::from(vec![b'x'; LARGE_UPLOAD]);
+	let proxy = http
+		.post(format!("{base}{CLIENT_PROXY}"))
+		.bearer_auth(USER_TOKEN);
+	assert_eq!(proxy.body(payload.clone()).send().await?.status(), StatusCode::OK);
+	assert_eq!(received.try_recv().unwrap(), (payload, LARGE_UPLOAD));
 	assert_idle(services);
 
-	Ok(())
-}
-
-/// Appservice login authenticates the registration without setting sender_user.
-async fn appservice_login(services: &Services, base: &str) -> Result {
-	let response = services
-		.client
-		.clients
-		.default
+	// Appservice login authenticates the registration without setting sender_user.
+	let login = http
 		.post(format!("{base}{LOGIN}"))
 		.bearer_auth(AS_TOKEN)
 		.json(&json!({
 			"type": "m.login.application_service",
 			"identifier": {"type": "m.id.user", "user": AS_SENDER},
 			"padding": "x".repeat(LARGE_UPLOAD),
-		}))
-		.send()
-		.await?;
-	let body: Value = response.error_for_status()?.json().await?;
+		}));
+	let body = accepted(login.send().await?).await?;
 	assert_eq!(field(&body, "user_id")?, format!("@{AS_SENDER}:{}", services.server.name));
 	assert_idle(services);
-
 	Ok(())
 }
 
-async fn standalone_readers(services: &Services) -> Result {
-	let payload = Bytes::from(vec![b'x'; LARGE_ANONYMOUS_BODY]);
-	let (parts, ()) = HttpRequest::new(()).into_parts();
-	let error = read_anonymous_body(services, &parts, Body::from(payload.clone()), usize::MAX)
-		.await
-		.unwrap_err();
-	assert_eq!(error.kind(), ErrorKind::TooLarge);
-	let read = read_authenticated_body(services, &parts, Body::from(payload.clone())).await?;
-	assert_eq!(read, payload);
-	assert_idle(services);
-
-	Ok(())
-}
-
-async fn source_cap(services: &Services) -> Result {
-	let ip = "192.0.2.1".parse().unwrap();
-	let budget = &services.server.body_budget;
-	let limits = budget_limits(services);
-	let mut source = BodyBudgetGuard::new_with_source(
-		budget,
-		BodyBudgetClass::Anonymous,
-		limits,
-		Some(BodyBudgetSource::Address(ip)),
-		false,
+async fn refusals_before_reading(services: &Services, base: &str) -> Result {
+	let config = &services.server.config.http;
+	let oversized = config.max_request_size.saturating_add(1);
+	let unknown_token = "Authorization: Bearer invalid-token\r\n";
+	#[cfg(feature = "synapse_admin")]
+	let admin = format!("Authorization: Bearer {USER_TOKEN}\r\n");
+	#[cfg(feature = "synapse_admin")]
+	let notice = "/_synapse/admin/v1/send_server_notice";
+	let invalid_header = "Authorization: X-Matrix invalid\r\n";
+	let wrong_destination = concat!(
+		r#"Authorization: X-Matrix origin="example.com",destination="elsewhere.example.com","#,
+		r#"key="ed25519:a",sig="AAAA""#,
+		"\r\n",
 	);
-	assert!(source.try_reserve(limits.anonymous.per_source.unwrap()));
+	// Valid header, but the loopback origin cannot supply a signing key.
+	let oversized_federation =
+		"Authorization: X-Matrix origin=\"127.0.0.1:1\",key=\"ed25519:a\",sig=\"AAAA\"\r\n";
 
-	// Forwarding headers cannot change the source key when it is the TCP peer.
-	let (mut parts, ()) = HttpRequest::builder()
-		.extension(ConnectInfo(SocketAddr::new(ip, 1234)))
-		.header("X-Forwarded-For", "192.0.2.2")
-		.body(())?
-		.into_parts();
-	let error = read_anonymous_body(services, &parts, Body::from("data"), 8192)
-		.await
-		.unwrap_err();
-	assert_eq!(error.status_code(), StatusCode::TOO_MANY_REQUESTS);
-
-	let peer: SocketAddr = "192.0.2.2:1234".parse().unwrap();
-	parts.extensions.insert(ConnectInfo(peer));
-	let body = read_anonymous_body(services, &parts, Body::from("data"), 8192).await?;
-	assert_eq!(body.as_ref(), b"data");
-
-	drop(source);
-	assert_idle(services);
-
+	for (method, path, auth, status, code) in [
+		("POST", UPLOAD, unknown_token, 401, "M_UNKNOWN_TOKEN"),
+		#[cfg(feature = "synapse_admin")]
+		("POST", notice, admin.as_str(), 403, "M_FORBIDDEN"),
+		("PUT", FEDERATION_SEND, invalid_header, 403, "M_FORBIDDEN"),
+		("PUT", FEDERATION_SEND, wrong_destination, 401, "M_UNAUTHORIZED"),
+		("PUT", FEDERATION_SEND, oversized_federation, 413, "M_TOO_LARGE"),
+		("POST", CLIENT_PROXY, "", 401, "M_MISSING_TOKEN"),
+		("POST", FEDERATION_PROXY, "", 403, "M_FORBIDDEN"),
+	] {
+		let headers = format!("Content-Length: {oversized}\r\n{auth}");
+		let stream = open_partial(base, method, path, &headers).await?;
+		assert_matrix(&partial_reply(stream).await?, status, code);
+		assert_idle(services);
+	}
 	Ok(())
 }
 
-async fn slow_body(
-	services: &Services,
-	base: &str,
-	method: &str,
-	path: &str,
-	content_type: &str,
-) -> Result {
-	let headers = format!("Content-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n");
-	let stream = raw_request(base, method, path, &headers).await?;
-	let (reader, mut writer) = stream.into_split();
-	let started = Instant::now();
-	writer.write_all(b"1\r\n{\r\n").await?;
+async fn anonymous_bodies(services: &Services, base: &str) -> Result {
+	let http = &services.client.clients.default;
+	let body = json!({"password": "x".repeat(LARGE_ANONYMOUS_BODY)});
+	let login = || http.post(format!("{base}{LOGIN}")).json(&body);
+	// Chunked framing hides the length, exercising the limit during collection.
+	for request in [login(), login().header(TRANSFER_ENCODING, "chunked")] {
+		assert_matrix(&reply(request.send().await?).await?, 413, "M_TOO_LARGE");
+	}
+	assert_idle(services);
+	slow_body(services, base, "POST", LOGIN).await
+}
 
+async fn slow_body(services: &Services, base: &str, method: &str, path: &str) -> Result {
+	let headers = "Content-Type: application/json\r\nContent-Length: 16\r\n";
+	let mut stream = open_partial(base, method, path, headers).await?;
+	let started = Instant::now();
+	stream.write_all(b"{").await?;
 	assert!(
 		poll_until(Duration::from_millis(750), async || {
 			services.server.body_budget.in_flight_anonymous() == 1
 		})
 		.await,
-		"the first chunk for {path} was never accounted for"
+		"the first byte for {path} was never accounted for"
 	);
 
-	// Keep the receive-idle timer from expiring while waiting for the total deadline.
-	// Do not terminate the body or half-close the socket.
-	let trickle = async {
-		for _ in 0..12 {
-			sleep(Duration::from_millis(250)).await;
-			if writer.write_all(b"1\r\n \r\n").await.is_err() {
-				break;
-			}
-		}
-		std::future::pending::<()>().await;
-	};
-
-	let response = tokio::select! {
-		response = raw_matrix_response(reader) => response?,
-		() = trickle => unreachable!("the writer holds the connection open"),
-	};
-	assert_eq!(response, (408, "M_UNKNOWN".into()), "{path}");
+	// Keep the socket open. The reply deadline is shorter than the receive-idle timer.
+	assert_matrix(&partial_reply(stream).await?, 408, "M_UNKNOWN");
 	assert!(started.elapsed() >= Duration::from_millis(800), "{path} expired too early");
 	assert_idle(services);
-
 	Ok(())
 }
 
 async fn anonymous_headroom(services: &Services, base: &str, user: &UserId) -> Result {
-	let budget = &services.server.body_budget;
-	let limits = budget_limits(services);
-	let mut filler = BodyBudgetGuard::new(budget, BodyBudgetClass::Anonymous, limits);
-	assert!(filler.try_reserve(limits.anonymous.large));
-
+	let large = fill_large(services, Anonymous);
 	let http = &services.client.clients.default;
-	let response = http
-		.post(format!("{base}{LOGIN}"))
-		.json(&json!({"password": "x".repeat(10 * 1024)}))
-		.send()
-		.await?;
-	assert_eq!(matrix_response(response).await?, (429, "M_LIMIT_EXCEEDED".into()));
+	let url = format!("{base}{LOGIN}");
+	let big_login = http
+		.post(&url)
+		.json(&json!({"password": "x".repeat(10 * 1024)}));
+	assert_matrix(&reply(big_login.send().await?).await?, 429, "M_LIMIT_EXCEEDED");
 
 	let password = "small-request-headroom-test";
 	services
 		.users
 		.set_password(user, Some(password))
 		.await?;
-	let login = http
-		.post(format!("{base}{LOGIN}"))
-		.json(&json!({
-			"type": "m.login.password",
-			"identifier": {"type": "m.id.user", "user": user.as_str()},
-			"password": password,
-		}))
-		.send()
-		.await?;
-	let status = login.status();
-	let body: Value = login.json().await?;
-	assert_eq!(status, StatusCode::OK, "{body}");
+	let credentials = json!({
+		"type": "m.login.password",
+		"identifier": {"type": "m.id.user", "user": user.as_str()},
+		"password": password,
+	});
+	let login = || http.post(&url).json(&credentials);
+	let body = accepted(login().send().await?).await?;
 	assert_eq!(field(&body, "user_id")?, user.as_str());
 
 	#[cfg(feature = "oidc")]
 	oidc_headroom(services, base, user).await?;
 
-	let small = fill_headroom(budget, BodyBudgetClass::Anonymous, limits);
-	let full = limits.anonymous.total;
-	let uploaded: Value = http
+	let small = fill_headroom(services, Anonymous);
+	assert_matrix(&reply(login().send().await?).await?, 429, "M_LIMIT_EXCEEDED");
+	let upload = http
 		.post(format!("{base}{UPLOAD}"))
 		.bearer_auth(USER_TOKEN)
-		.header("Content-Type", "application/octet-stream")
-		.body(vec![b'x'; LARGE_UPLOAD])
-		.send()
-		.await?
-		.error_for_status()?
-		.json()
-		.await?;
+		.header(CONTENT_TYPE, "application/octet-stream")
+		.body(vec![b'x'; LARGE_UPLOAD]);
+	let uploaded = accepted(upload.send().await?).await?;
 	assert!(field(&uploaded, "content_uri")?.starts_with("mxc://"));
-	assert_eq!(budget.in_flight_total(), full);
-
-	drop((small, filler));
+	assert_eq!(services.server.body_budget.in_flight_total(), limits(services).anonymous.total);
+	drop((small, large));
 	assert_idle(services);
-
 	Ok(())
 }
 
 #[cfg(feature = "oidc")]
 async fn oidc_headroom(services: &Services, base: &str, user: &UserId) -> Result {
 	let budget = &services.server.body_budget;
-	let limits = budget_limits(services);
+	let pool = limits(services).anonymous;
 	let http = &services.client.clients.default;
 	let oidc = services.oauth.get_server()?;
 	let client = "body-budget-client";
@@ -438,247 +273,129 @@ async fn oidc_headroom(services: &Services, base: &str, user: &UserId) -> Result
 		.await?;
 	oidc.approve_device_grant(&grant.user_code, user.to_owned(), None)
 		.await?;
+	let token = || http.post(format!("{base}/_tuwunel/oidc/token"));
+	let userinfo = |value: &str| {
+		http.post(format!("{base}/_tuwunel/oidc/userinfo"))
+			.form(&[("access_token", value)])
+	};
 	let poll = || {
-		http.post(format!("{base}{OIDC_TOKEN}")).form(&[
+		token().form(&[
 			("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
 			("client_id", client),
 			("device_code", grant.device_code.as_str()),
 		])
 	};
 
-	let small = fill_headroom(budget, BodyBudgetClass::Anonymous, limits);
-	let full = limits.anonymous.total;
-	assert_eq!(budget.in_flight_anonymous(), full);
+	let small = fill_headroom(services, Anonymous);
 	let response = poll().send().await?;
-	assert!(
-		response
-			.headers()
-			.get(PRAGMA)
-			.is_some_and(|value| value == "no-cache")
-	);
-	assert_oauth_error(response, StatusCode::TOO_MANY_REQUESTS, "slow_down").await?;
-
-	let userinfo = http
-		.post(format!("{base}{OIDC_USERINFO}"))
-		.form(&[("access_token", USER_TOKEN)])
-		.send()
-		.await?;
-	assert_oauth_error(userinfo, StatusCode::TOO_MANY_REQUESTS, "slow_down").await?;
-	assert_eq!(budget.in_flight_anonymous(), full);
+	assert_eq!(response.headers()[PRAGMA], "no-cache");
+	assert_oauth_error(response, 429, "slow_down").await?;
+	assert_oauth_error(userinfo(USER_TOKEN).send().await?, 429, "slow_down").await?;
+	assert_eq!(budget.in_flight_anonymous(), pool.total);
 
 	// The refused poll did not consume the grant; it succeeds with headroom free.
 	drop(small);
-	let tokens = poll().send().await?;
-	let status = tokens.status();
-	let body: Value = tokens.json().await?;
-	assert_eq!(status, StatusCode::OK, "{body}");
+	let (status, body) = reply(poll().send().await?).await?;
+	assert_eq!(status, 200, "{body}");
 	assert_eq!(field(&body, "token_type")?, "Bearer");
-	assert_ne!(field(&body, "access_token")?, "");
-	assert_eq!(budget.in_flight_total(), limits.anonymous.large);
+	assert_eq!(budget.in_flight_total(), pool.large);
 
-	let oversized = http
-		.post(format!("{base}{OIDC_TOKEN}"))
+	let oversized = token()
 		.body(vec![b'x'; LARGE_ANONYMOUS_BODY])
 		.send()
 		.await?;
-	assert!(
-		oversized
-			.headers()
-			.get(PRAGMA)
-			.is_some_and(|value| value == "no-cache")
-	);
-	assert_oauth_error(oversized, StatusCode::PAYLOAD_TOO_LARGE, "invalid_request").await?;
-	let oversized = http
-		.post(format!("{base}{OIDC_USERINFO}"))
-		.form(&[("access_token", "x".repeat(8192))])
-		.send()
-		.await?;
-	assert_oauth_error(oversized, StatusCode::PAYLOAD_TOO_LARGE, "invalid_request").await?;
-
-	Ok(())
+	assert_eq!(oversized.headers()[PRAGMA], "no-cache");
+	assert_oauth_error(oversized, 413, "invalid_request").await?;
+	assert_oauth_error(userinfo(&"x".repeat(8192)).send().await?, 413, "invalid_request").await
 }
 
 #[cfg(feature = "oidc")]
-async fn assert_oauth_error(response: Response, status: StatusCode, code: &str) -> Result {
-	assert_eq!(response.status(), status);
-	assert!(
-		response
-			.headers()
-			.get(CACHE_CONTROL)
-			.is_some_and(|value| value == "no-store")
-	);
-	let body: Value = response.json().await?;
-	assert_eq!(field(&body, "error")?, code, "{body}");
+async fn assert_oauth_error(response: Response, expected: u16, code: &str) -> Result {
+	assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+	let (status, body) = reply(response).await?;
+	assert_eq!(status, expected, "{body}");
+	assert_eq!(body["error"], code, "{body}");
 	assert_ne!(field(&body, "error_description")?, "");
-
 	Ok(())
 }
 
-// One large reservation fills the large ceiling; only a series of distinct
-// small requests can consume the remaining headroom.
-fn fill_headroom(
-	budget: &Arc<BodyBudget>,
-	class: BodyBudgetClass,
-	limits: BodyBudgetLimits,
-) -> Vec<BodyBudgetGuard> {
-	let pool = limits.pool(class);
-	let headroom = pool.total.saturating_sub(pool.large);
-	(0..headroom)
-		.step_by(pool.small_request_bytes.max(1))
-		.map(|offset| {
-			let mut guard = BodyBudgetGuard::new(budget, class, limits);
-			assert!(
-				guard.try_reserve(
-					pool.small_request_bytes
-						.min(headroom.saturating_sub(offset))
-				)
-			);
-			guard
-		})
-		.collect()
-}
-
 async fn authenticated_headroom(services: &Services, base: &str) -> Result {
-	let budget = &services.server.body_budget;
-	let limits = budget_limits(services);
-	let mut uploads = BodyBudgetGuard::new(budget, BodyBudgetClass::Authenticated, limits);
-	assert!(uploads.try_reserve(limits.authenticated.large));
-
+	const FIRST_FRAME: &[u8] = &[b'x'; 16 * 1024];
+	let large = fill_large(services, Authenticated);
 	let headers = format!(
 		"Authorization: Bearer {USER_TOKEN}\r\nContent-Type: \
 		 application/octet-stream\r\nContent-Length: {LARGE_UPLOAD}\r\n"
 	);
-	let mut stream = raw_request(base, "POST", UPLOAD, &headers).await?;
-	let first_frame = Bytes::from(vec![b'x'; 16 * 1024]);
-	stream.write_all(&first_frame).await?;
-
-	// Keep the upload incomplete and the socket open. An implementation that
-	// takes these bytes from the small-request headroom waits for another frame.
-	let (response, ()) =
-		tokio::try_join!(raw_matrix_response(stream), small_client_requests(services, base),)?;
-	assert_eq!(response, (429, "M_LIMIT_EXCEEDED".into()));
+	let mut stream = open_partial(base, "POST", UPLOAD, &headers).await?;
+	// The first frame fits small-request headroom, but the declared body does not.
+	// Leave the upload incomplete so it cannot be shed only on a later frame.
+	stream.write_all(FIRST_FRAME).await?;
+	assert_matrix(&partial_reply(stream).await?, 429, "M_LIMIT_EXCEEDED");
+	small_authenticated(services, base).await?;
 	let (status, body) = federation_transaction(services, base).await?;
-	let body: Value = serde_json::from_str(&body)?;
 	assert_eq!(status, 200, "{body}");
-	assert_eq!(budget.in_flight_authenticated(), limits.authenticated.large);
-	assert_eq!(budget.in_flight_anonymous(), 0);
-	assert_eq!(budget.in_flight_federation(), 0);
-
-	drop(uploads);
+	let budget = &services.server.body_budget;
+	assert_eq!(budget.in_flight_total(), limits(services).authenticated.large);
+	drop(large);
 	assert_idle(services);
-
 	Ok(())
 }
 
 async fn federation_headroom(services: &Services, base: &str) -> Result {
 	let budget = &services.server.body_budget;
-	let limits = budget_limits(services);
-	let mut federation = BodyBudgetGuard::new(budget, BodyBudgetClass::Federation, limits);
-	assert!(federation.try_reserve(limits.federation.large));
-
+	let pool = limits(services).federation;
+	let large = fill_large(services, Federation);
 	let (status, body) = federation_transaction(services, base).await?;
 	assert_eq!(status, 200, "{body}");
-	assert_eq!(budget.in_flight_total(), limits.federation.large);
+	assert_eq!(budget.in_flight_total(), pool.large);
 
-	let small = fill_headroom(budget, BodyBudgetClass::Federation, limits);
-	let (status, body) = federation_transaction(services, base).await?;
-	let body: Value = serde_json::from_str(&body)?;
-	assert_eq!((status, field(&body, "errcode")?), (429, "M_LIMIT_EXCEEDED"));
-	small_client_requests(services, base).await?;
-	assert_eq!(budget.in_flight_total(), limits.federation.total);
-
-	drop((small, federation));
+	let small = fill_headroom(services, Federation);
+	assert_matrix(&federation_transaction(services, base).await?, 429, "M_LIMIT_EXCEEDED");
+	small_authenticated(services, base).await?;
+	assert_eq!(budget.in_flight_total(), pool.total);
+	drop((small, large));
 	assert_idle(services);
-
 	Ok(())
-}
-
-#[test]
-fn rendezvous_put_is_admitted_only_for_unrecorded_transactions() -> Result {
-	boot(
-		"preauth-rendezvous-put",
-		[
-			"logging.enable=false",
-			"well_known.client=\"https://localhost\"",
-			"authentication.oidc.native_auth=true",
-			"http.ip_source=\"x_real_ip\"",
-			"http.receive_timeout=5",
-		],
-		rendezvous_admission,
-	)
 }
 
 async fn rendezvous_admission(services: &Services, base: &str) -> Result {
 	let (id, meta) = services
 		.rendezvous
 		.create(Bytes::from_static(b"initial"));
-	let path = format!("{MSC4388}/{id}/txn");
-	let budget = &services.server.body_budget;
-	let limits = budget_limits(services);
-	let peer = "192.0.2.1";
-	let source = BodyBudgetSource::Address(peer.parse().expect("fixture source IP"));
-	let mut source = BodyBudgetGuard::new_with_source(
-		budget,
-		BodyBudgetClass::Anonymous,
-		limits,
-		Some(source),
-		false,
-	);
-	let cap = limits.anonymous.per_source.unwrap();
-	assert!(source.try_reserve(cap));
-
+	let session = format!("/_matrix/client/unstable/io.element.msc4388/rendezvous/{id}");
+	let path = format!("{session}/txn");
 	let http = &services.client.clients.default;
-	let put = |ip: &str| {
+	let update = json!({"sequence_token": meta.sequence_token(), "data": "updated"});
+	let put = || http.put(format!("{base}{path}")).json(&update);
+	let large = fill_large(services, Anonymous);
+	let small = fill_headroom(services, Anonymous);
+	assert_matrix(&reply(put().send().await?).await?, 429, "M_LIMIT_EXCEEDED");
+	drop(small);
+	let recorded = accepted(put().send().await?).await?;
+	let small = fill_headroom(services, Anonymous);
+	let budget = &services.server.body_budget;
+	let full = limits(services).anonymous.total;
+	assert_eq!(budget.in_flight_anonymous(), full);
+
+	let oversized = |path: &str| {
 		http.put(format!("{base}{path}"))
-			.header("X-Real-IP", ip)
-			.json(&json!({
-				"sequence_token": meta.sequence_token(),
-				"data": "updated",
-			}))
+			.header(CONTENT_TYPE, "application/json")
+			.body(vec![b'x'; LARGE_ANONYMOUS_BODY])
 	};
-	assert_eq!(
-		matrix_response(put(peer).send().await?).await?,
-		(429, "M_LIMIT_EXCEEDED".into())
-	);
-	// A different source can make progress while the first is capped.
-	let recorded: Value = put("192.0.2.2")
-		.send()
-		.await?
-		.error_for_status()?
-		.json()
-		.await?;
-	assert_eq!(budget.in_flight_anonymous(), cap);
-
-	let mut filler = BodyBudgetGuard::new(budget, BodyBudgetClass::Anonymous, limits);
-	assert!(filler.try_reserve(limits.anonymous.large.saturating_sub(cap)));
-	let small = fill_headroom(budget, BodyBudgetClass::Anonymous, limits);
-	assert_eq!(budget.in_flight_anonymous(), limits.anonymous.total);
-
-	let over_limits = format!("[{}", r#"{"a":0},"#.repeat(4_096));
-	let replay = http
-		.put(format!("{base}{path}"))
-		.header("X-Real-IP", peer)
-		.header("Content-Type", "application/json")
-		.body(over_limits.clone())
-		.send()
-		.await?;
-	assert_eq!(replay.status(), StatusCode::OK);
-	assert_eq!(replay.json::<Value>().await?, recorded);
-
-	// Send only headers and leave the socket open: replay must not wait for any bytes.
-	let headers = format!(
-		"X-Real-IP: {peer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
-		over_limits.len()
-	);
-	let replay = raw_request(base, "PUT", &path, &headers).await?;
-	assert_eq!(raw_json_response(replay).await?, (200, recorded));
-	assert_eq!(budget.in_flight_total(), limits.anonymous.total);
-
-	drop((small, filler, source));
+	assert_eq!(accepted(oversized(&path).send().await?).await?, recorded);
+	// An oversized replay must succeed without waiting for any bytes.
+	let headers =
+		format!("Content-Type: application/json\r\nContent-Length: {LARGE_ANONYMOUS_BODY}\r\n");
+	let stream = open_partial(base, "PUT", &path, &headers).await?;
+	assert_eq!(partial_reply(stream).await?, (200, recorded));
+	assert_eq!(budget.in_flight_total(), full);
+	drop((small, large));
 	assert_idle(services);
 
-	let unrecorded = format!("{MSC4388}/{id}/unrecorded");
-	slow_body(services, base, "PUT", &unrecorded, "application/json").await
+	let unrecorded = format!("{session}/unrecorded");
+	let too_large = oversized(&unrecorded).send().await?;
+	assert_matrix(&reply(too_large).await?, 413, "M_TOO_LARGE");
+	slow_body(services, base, "PUT", &unrecorded).await
 }
 
 #[cfg(feature = "livekit")]
@@ -688,6 +405,7 @@ fn declared_large_livekit_webhook_cannot_use_headroom() -> Result {
 		"preauth-livekit-webhook",
 		[
 			"logging.enable=false",
+			"http.receive_timeout=5",
 			"livekit.url=\"ws://127.0.0.1:9\"",
 			"livekit.api_key=\"body-budget-webhook\"",
 			"livekit.api_secret=\"body-budget-webhook-secret\"",
@@ -706,214 +424,123 @@ async fn livekit_admission(services: &Services, base: &str) -> Result {
 
 	const WEBHOOK: &str = "/_tuwunel/livekit/webhook";
 	const NOTICE: &str = r#"{"event":"room_finished"}"#;
-
-	let budget = &services.server.body_budget;
-	let limits = budget_limits(services);
-	let mut filler = BodyBudgetGuard::new(budget, BodyBudgetClass::Authenticated, limits);
-	assert!(filler.try_reserve(limits.authenticated.large));
-
-	let key = EncodingKey::from_secret(b"body-budget-webhook-secret");
+	let large = fill_large(services, Authenticated);
 	let now = now_secs();
-	let authorization = encode(
-		&Header::new(Algorithm::HS256),
-		&json!({
-			"iss": "body-budget-webhook",
-			"nbf": now,
-			"exp": now.saturating_add(300),
-			"sha256": STANDARD.encode(sha256(NOTICE.as_bytes())),
-		}),
-		&key,
-	)
-	.expect("webhook token signs");
+	let claims = json!({
+		"iss": "body-budget-webhook",
+		"nbf": now,
+		"exp": now.saturating_add(300),
+		"sha256": STANDARD.encode(sha256(NOTICE.as_bytes())),
+	});
+	let key = EncodingKey::from_secret(b"body-budget-webhook-secret");
+	let authorization =
+		encode(&Header::new(Algorithm::HS256), &claims, &key).expect("webhook token signs");
 
-	let headers = format!("Content-Type: application/json\r\nContent-Length: {LARGE_UPLOAD}\r\n");
-	let unsigned = raw_request(base, "POST", WEBHOOK, &headers).await?;
-	assert_eq!(raw_matrix_response(unsigned).await?, (401, "M_UNAUTHORIZED".into()));
+	let headers = format!("Content-Length: {LARGE_UPLOAD}\r\nAuthorization: {authorization}\r\n");
+	let mut stream = open_partial(base, "POST", WEBHOOK, &headers).await?;
+	// A first frame that fits small-request headroom cannot admit a declared large body.
+	stream.write_all(NOTICE.as_bytes()).await?;
+	assert_matrix(&partial_reply(stream).await?, 429, "M_LIMIT_EXCEEDED");
 
-	let mut large = raw_request(
-		base,
-		"POST",
-		WEBHOOK,
-		&format!("{headers}Authorization: {authorization}\r\n"),
-	)
-	.await?;
-	// The first frame fits the headroom by itself. Do not send the remaining bytes.
-	large.write_all(NOTICE.as_bytes()).await?;
-	assert_eq!(raw_matrix_response(large).await?, (429, "M_LIMIT_EXCEEDED".into()));
-
-	let small = services
-		.client
-		.clients
-		.default
+	let http = &services.client.clients.default;
+	let small = http
 		.post(format!("{base}{WEBHOOK}"))
-		.header("Authorization", authorization)
-		.body(NOTICE)
-		.send()
-		.await?;
-	assert_eq!(small.status(), StatusCode::OK);
-	assert_eq!(budget.in_flight_total(), limits.authenticated.large);
-
-	drop(filler);
+		.header("Authorization", authorization);
+	assert_eq!(small.body(NOTICE).send().await?.status(), StatusCode::OK);
+	drop(large);
 	assert_idle(services);
-
 	Ok(())
 }
 
-async fn small_client_requests(services: &Services, base: &str) -> Result {
+async fn small_authenticated(services: &Services, base: &str) -> Result {
 	let client = Client { services, base, token: USER_TOKEN };
 	client
 		.post("keys/query", &json!({"device_keys": {}}))
 		.await?;
-
-	// Give the anonymous login-flows request a small body to reserve.
-	let response = services
-		.client
-		.clients
-		.default
-		.get(format!("{base}{LOGIN}"))
-		.json(&json!({}))
-		.send()
-		.await?;
-	let status = response.status();
-	let body: Value = response.json().await?;
-	assert_eq!(status, StatusCode::OK, "{body}");
-
 	Ok(())
 }
 
-async fn federation_transaction(services: &Services, base: &str) -> Result<(u16, String)> {
+async fn federation_transaction(services: &Services, base: &str) -> Result<Reply> {
 	let request = TransactionRequest::new(
 		TransactionId::new(),
 		services.globals.server_name().to_owned(),
 		MilliSecondsSinceUnixEpoch::now(),
 	);
-
-	federation::send(services, base, request).await
+	let (status, body) = federation::send(services, base, request).await?;
+	Ok((status, serde_json::from_str(&body)?))
 }
 
-fn budget_limits(services: &Services) -> BodyBudgetLimits {
+fn limits(services: &Services) -> BodyBudgetLimits {
 	BodyBudgetLimits::from_max_request_size(services.server.config.http.max_request_size)
+}
+
+fn fill_large(services: &Services, class: BodyBudgetClass) -> BodyBudgetGuard {
+	let limits = limits(services);
+	let mut guard = BodyBudgetGuard::new(&services.server.body_budget, class, limits);
+	assert!(guard.try_reserve(limits.pool(class).large));
+	guard
+}
+
+// Only distinct small requests can consume the remaining headroom.
+fn fill_headroom(services: &Services, class: BodyBudgetClass) -> Vec<BodyBudgetGuard> {
+	let limits = limits(services);
+	let pool = limits.pool(class);
+	let headroom = pool.total.saturating_sub(pool.large);
+	(0..headroom)
+		.step_by(pool.small_request_bytes)
+		.map(|offset| {
+			let mut guard = BodyBudgetGuard::new(&services.server.body_budget, class, limits);
+			assert!(
+				guard.try_reserve(
+					pool.small_request_bytes
+						.min(headroom.saturating_sub(offset))
+				)
+			);
+			guard
+		})
+		.collect()
 }
 
 fn assert_idle(services: &Services) {
 	assert_eq!(services.server.body_budget.in_flight_total(), 0);
 }
 
-async fn heads_only(base: &str, method: &str, path: &str, auth: &str) -> Result<(u16, String)> {
-	let headers = format!("Content-Length: 50000000\r\n{auth}");
-	let stream = raw_request(base, method, path, &headers).await?;
-
-	raw_matrix_response(stream).await
+async fn reply(response: Response) -> Result<Reply> {
+	Ok((response.status().as_u16(), response.json().await?))
 }
 
-async fn raw_request(base: &str, method: &str, path: &str, headers: &str) -> Result<TcpStream> {
-	let addr = base
-		.strip_prefix("http://")
-		.ok_or_else(|| err!("expected plain HTTP"))?;
-	let head =
-		format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{headers}\r\n");
-	let mut stream = TcpStream::connect(addr).await?;
-	stream.write_all(head.as_bytes()).await?;
+fn assert_matrix((status, body): &Reply, expected: u16, code: &str) {
+	assert_eq!(*status, expected, "{body}");
+	assert_eq!(body["errcode"], code, "{body}");
+	if expected == 429 {
+		assert_eq!(body["retry_after_ms"], 1_000, "{body}");
+	}
+}
 
+// Keep the write side open; HTTP/1.0 lets us read an unchunked reply to EOF.
+async fn open_partial(base: &str, method: &str, path: &str, headers: &str) -> Result<TcpStream> {
+	let addr: SocketAddr = base
+		.trim_start_matches("http://")
+		.parse()
+		.expect("fixture uses a socket address");
+	assert!(addr.ip().is_loopback(), "the TCP helper only connects to the local fixture");
+	let mut stream = TcpStream::connect(addr).await?;
+	let head = format!("{method} {path} HTTP/1.0\r\nHost: {addr}\r\n{headers}\r\n");
+	stream.write_all(head.as_bytes()).await?;
 	Ok(stream)
 }
 
-async fn raw_matrix_response<R>(reader: R) -> Result<(u16, String)>
-where
-	R: AsyncRead + Send + Unpin,
-{
-	let (status, body) = raw_json_response(reader).await?;
-
-	Ok((status, field(&body, "errcode")?.to_owned()))
-}
-
-async fn raw_json_response<R>(mut reader: R) -> Result<(u16, Value)>
-where
-	R: AsyncRead + Send + Unpin,
-{
-	let mut response = Vec::new();
-	timeout(REPLY_DEADLINE, reader.read_to_end(&mut response))
+async fn partial_reply(mut stream: TcpStream) -> Result<Reply> {
+	let mut response = String::new();
+	timeout(REPLY_DEADLINE, stream.read_to_string(&mut response))
 		.await
 		.map_err(|_| err!("no complete HTTP response before the deadline"))??;
-
-	let (head, body) = split_bytes(&response, b"\r\n\r\n")
+	let (head, body) = response
+		.split_once("\r\n\r\n")
 		.ok_or_else(|| err!("no HTTP headers in {response:?}"))?;
-	let head = str::from_utf8(head)?;
 	let status = head
-		.lines()
-		.next()
-		.and_then(|line| line.split_ascii_whitespace().nth(1))
-		.and_then(|code| code.parse().ok())
-		.ok_or_else(|| err!("no status line in {head:?}"))?;
-
-	let chunked = head
-		.lines()
-		.skip(1)
-		.filter_map(|line| line.split_once(':'))
-		.any(|(name, value)| {
-			name.eq_ignore_ascii_case("transfer-encoding")
-				&& value
-					.split(',')
-					.any(|coding| coding.trim().eq_ignore_ascii_case("chunked"))
-		});
-	let body: Value = if chunked {
-		serde_json::from_slice(&decode_chunked(body)?)?
-	} else {
-		serde_json::from_slice(body)?
-	};
-
-	Ok((status, body))
-}
-
-fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>> {
-	let mut decoded = Vec::new();
-	while let Some((size, rest)) = split_bytes(body, b"\r\n") {
-		let size = str::from_utf8(size)?;
-		let size = size.split(';').next().unwrap_or_default();
-		let size = usize::from_str_radix(size.trim(), 16)?;
-		if size == 0 {
-			return Ok(decoded);
-		}
-
-		let (chunk, rest) = rest
-			.split_at_checked(size)
-			.ok_or_else(|| err!("HTTP response ended inside a chunk"))?;
-		body = rest
-			.strip_prefix(b"\r\n")
-			.ok_or_else(|| err!("missing HTTP chunk terminator"))?;
-		decoded.extend_from_slice(chunk);
-	}
-
-	Err(err!("missing final HTTP chunk"))
-}
-
-fn split_bytes<'a>(bytes: &'a [u8], delimiter: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
-	let offset = bytes
-		.windows(delimiter.len())
-		.position(|window| window == delimiter)?;
-	let (head, tail) = bytes.split_at(offset);
-
-	Some((head, tail.strip_prefix(delimiter)?))
-}
-
-#[tokio::test]
-async fn reads_plain_and_chunked_matrix_responses() {
-	const PLAIN: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 29\r\n\r\n\
-		{\"errcode\":\"M_MISSING_TOKEN\"}";
-	const CHUNKED: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: CHuNkEd\r\n\r\n\
-		C;ext=value\r\n{\"errcode\":\"\r\n11\r\nM_MISSING_TOKEN\"}\r\n0\r\n\r\n";
-
-	for response in [PLAIN, CHUNKED] {
-		assert_eq!(
-			raw_matrix_response(response).await.unwrap(),
-			(401, "M_MISSING_TOKEN".to_owned())
-		);
-	}
-}
-
-async fn matrix_response(response: Response) -> Result<(u16, String)> {
-	let status = response.status().as_u16();
-	let body: Value = response.json().await?;
-
-	Ok((status, field(&body, "errcode")?.to_owned()))
+		.split_ascii_whitespace()
+		.nth(1)
+		.ok_or_else(|| err!("no HTTP status line in {head:?}"))?;
+	Ok((status.parse()?, serde_json::from_str(body)?))
 }

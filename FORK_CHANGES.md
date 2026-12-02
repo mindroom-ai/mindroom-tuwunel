@@ -655,9 +655,10 @@ tests in `src/api/client/rendezvous/msc4388/tests.rs` and
 The Matrix body extractor authenticates client requests before reading and
 checks admin permissions first on `ArgsAdmin` routes. A valid appservice
 token counts as authenticated even on a route that does not require a token.
-Federation checks the X-Matrix header and resolves the signing key before
-reading, then verifies the signature over the body. The appservice proxy
-uses the same authentication order.
+Federation checks the X-Matrix header and origin first, then rejects a body
+whose declared or minimum known length exceeds the limit without fetching the
+signing key. Otherwise it resolves the key before reading and verifies the
+signature over the body. The appservice proxy uses the same order.
 
 Anonymous bodies are capped at 64 KiB and must finish reading within one
 fifth of `http.receive_timeout` (15 seconds by default). Federation bodies
@@ -669,22 +670,19 @@ limits still apply. The LiveKit webhook uses authenticated admission after
 its token verifies. Authenticated and federation bodies still have a
 per-request limit of `http.max_request_size`.
 
-The pools are independent. At defaults, the anonymous pool allows 4 MiB
-plus 1 MiB of headroom for bodies up to 4 KiB; federation and authenticated
-pools each allow 96 MiB (four times `http.max_request_size`) plus 4 MiB for
-bodies up to 64 KiB. Declared-large bodies cannot use the headroom even for
-the first frame, and streaming bodies stop qualifying if they grow past the
-threshold. Anonymous and federation bodies also have default per-source caps
-of 512 KiB and 24 MiB respectively, keyed by IPv4 address or IPv6 /64. The
-caps use the IP source installed on the router. Missing or invalid configured
-forwarding headers share an unknown-source bucket; loopback socket peers
-remain exempt when the socket itself is the source.
+There are three independent pools: anonymous, federation, and authenticated.
+The anonymous pool allows 4 MiB plus 1 MiB of headroom for bodies up to
+4 KiB. The federation and authenticated pools each allow four times
+`http.max_request_size` (96 MiB by default) plus 4 MiB of headroom for
+bodies up to 64 KiB. Bodies known to exceed the small-request threshold
+cannot use the headroom even for their first frame. Streaming bodies stop
+qualifying once they grow past the threshold.
 
-An exhausted pool or source cap answers 429 (`M_LIMIT_EXCEEDED` for Matrix
-and `slow_down` for OAuth/OIDC API responses). OAuth/OIDC API body size and
-read deadline errors use `invalid_request`. Request leases keep the raw
-bytes counted until the handler returns; the budget does not count parsed
-bodies or handler state.
+An exhausted pool answers 429 (`M_LIMIT_EXCEEDED` with a one-second retry
+delay for Matrix, `slow_down` for OAuth/OIDC API responses). OAuth/OIDC API
+body size, timeout, and stream read errors use `invalid_request`. Request
+leases keep the raw bytes counted until the handler returns; the budget does
+not count parsed bodies or handler state.
 Files: `src/core/server/body_budget.rs`, `src/api/router/{body,args,proxy,request}.rs`,
 `src/api/client/{routes.rs,rtc/livekit_webhook.rs,rendezvous/}`,
 `src/api/oidc/{routes,userinfo}.rs`, `src/router/{layers,request}.rs`;

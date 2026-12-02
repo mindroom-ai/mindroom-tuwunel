@@ -28,8 +28,11 @@ use tuwunel_core::{
 use tuwunel_service::{Services, appservice::RegistrationInfo};
 
 use super::{
-	auth::{Auth, AuthDispatch, Scheme, admin::require_admin, auth, origin_key},
-	body::{BodyPolicy, read_body_for_request},
+	auth::{
+		Auth, AuthDispatch, Scheme, admin::require_admin, auth, check_origin_header,
+		fetch_origin_key,
+	},
+	body::{BodyPolicy, check_request_length, read_body_for_request},
 	client_ip::rate_limit_ip,
 	request::{Request, from as request_from},
 };
@@ -196,16 +199,19 @@ where
 	}
 }
 
-/// Resolves the origin key before reading the canonical body it signs.
+/// Checks the origin and known body length before fetching the key and reading the body.
 pub(super) async fn read_signed(
 	services: &Services,
 	request: &mut Request,
 	raw_body: Body,
 	route: TypeId,
 ) -> Result<(Bytes, Option<BodyBudgetGuard>, Option<CanonicalJsonValue>)> {
-	let origin_key = origin_key(services, request).await?;
-	request.parts.extensions.insert(origin_key);
+	let x_matrix = check_origin_header(services, request).await?;
 	let policy = BodyPolicy::federation(&services.server.config.http);
+	check_request_length(&request.parts, &raw_body, policy.max_bytes)?;
+	let origin_key = fetch_origin_key(services, x_matrix).await?;
+	request.parts.extensions.insert(origin_key);
+
 	let (body, guard) = read_body_for_request(services, &request.parts, raw_body, policy).await?;
 	let json_body = parse_json(&request.parts.method, &body, route, Scheme::ServerSignatures)?;
 

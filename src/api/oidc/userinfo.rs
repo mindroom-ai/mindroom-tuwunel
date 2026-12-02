@@ -34,8 +34,9 @@ pub(crate) async fn userinfo_route(
 			let status = e.status_code();
 			let code = match status {
 				| StatusCode::TOO_MANY_REQUESTS => "slow_down",
-				| StatusCode::PAYLOAD_TOO_LARGE | StatusCode::REQUEST_TIMEOUT =>
-					"invalid_request",
+				| StatusCode::BAD_REQUEST
+				| StatusCode::PAYLOAD_TOO_LARGE
+				| StatusCode::REQUEST_TIMEOUT => "invalid_request",
 				| _ => "invalid_token",
 			};
 			let mut resp = oauth_error(status, code, &e.sanitized_message());
