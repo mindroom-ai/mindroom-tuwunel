@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use std::{net::TcpListener, sync::Arc, time::Duration};
+use std::{net::TcpListener, str, sync::Arc, time::Duration};
 
 use axum::{
 	Router,
@@ -356,22 +356,82 @@ async fn raw_matrix_response<R>(mut reader: R) -> Result<(u16, String)>
 where
 	R: AsyncRead + Send + Unpin,
 {
-	let mut response = String::new();
-	timeout(REPLY_DEADLINE, reader.read_to_string(&mut response))
+	let mut response = Vec::new();
+	timeout(REPLY_DEADLINE, reader.read_to_end(&mut response))
 		.await
 		.map_err(|_| err!("no complete HTTP response before the deadline"))??;
 
-	let (head, body) = response
-		.split_once("\r\n\r\n")
+	let (head, body) = split_bytes(&response, b"\r\n\r\n")
 		.ok_or_else(|| err!("no HTTP headers in {response:?}"))?;
+	let head = str::from_utf8(head)?;
 	let status = head
-		.split(' ')
-		.nth(1)
+		.lines()
+		.next()
+		.and_then(|line| line.split_ascii_whitespace().nth(1))
 		.and_then(|code| code.parse().ok())
 		.ok_or_else(|| err!("no status line in {head:?}"))?;
-	let body: Value = serde_json::from_str(body)?;
+
+	let chunked = head
+		.lines()
+		.skip(1)
+		.filter_map(|line| line.split_once(':'))
+		.any(|(name, value)| {
+			name.eq_ignore_ascii_case("transfer-encoding")
+				&& value
+					.split(',')
+					.any(|coding| coding.trim().eq_ignore_ascii_case("chunked"))
+		});
+	let body: Value = if chunked {
+		serde_json::from_slice(&decode_chunked(body)?)?
+	} else {
+		serde_json::from_slice(body)?
+	};
 
 	Ok((status, field(&body, "errcode")?.to_owned()))
+}
+
+fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>> {
+	let mut decoded = Vec::new();
+	while let Some((size, rest)) = split_bytes(body, b"\r\n") {
+		let size = str::from_utf8(size)?;
+		let size = size.split(';').next().unwrap_or_default();
+		let size = usize::from_str_radix(size.trim(), 16)?;
+		if size == 0 {
+			return Ok(decoded);
+		}
+
+		let (chunk, rest) = rest
+			.split_at_checked(size)
+			.ok_or_else(|| err!("HTTP response ended inside a chunk"))?;
+		body = rest
+			.strip_prefix(b"\r\n")
+			.ok_or_else(|| err!("missing HTTP chunk terminator"))?;
+		decoded.extend_from_slice(chunk);
+	}
+
+	Err(err!("missing final HTTP chunk"))
+}
+
+fn split_bytes<'a>(bytes: &'a [u8], delimiter: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+	let offset = bytes.windows(delimiter.len()).position(|window| window == delimiter)?;
+	let (head, tail) = bytes.split_at(offset);
+
+	Some((head, tail.strip_prefix(delimiter)?))
+}
+
+#[tokio::test]
+async fn reads_plain_and_chunked_matrix_responses() {
+	const PLAIN: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 29\r\n\r\n\
+		{\"errcode\":\"M_MISSING_TOKEN\"}";
+	const CHUNKED: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: CHuNkEd\r\n\r\n\
+		C;ext=value\r\n{\"errcode\":\"\r\n11\r\nM_MISSING_TOKEN\"}\r\n0\r\n\r\n";
+
+	for response in [PLAIN, CHUNKED] {
+		assert_eq!(
+			raw_matrix_response(response).await.unwrap(),
+			(401, "M_MISSING_TOKEN".to_owned())
+		);
+	}
 }
 
 async fn matrix_response(response: Response) -> Result<(u16, String)> {
