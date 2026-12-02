@@ -3,6 +3,7 @@
 //! The server coordinates reload, restart, and shutdown notifications. Shared
 //! services use its state to stop work promptly during teardown.
 
+pub mod body_budget;
 mod progress;
 #[cfg(test)]
 mod tests;
@@ -18,7 +19,14 @@ use std::{
 use ruma::OwnedServerName;
 use tokio::{runtime, sync::broadcast};
 
-pub use self::progress::Progress;
+pub use self::{
+	body_budget::{
+		ANONYMOUS_BODY_TIMEOUT_DIVISOR, BodyBudget, BodyBudgetClass, BodyBudgetGuard,
+		BodyBudgetLimits, MAX_ANONYMOUS_BODY_BYTES, RequestBodyGuard, RequestBodyLease,
+		anonymous_body_timeout,
+	},
+	progress::Progress,
+};
 use crate::{Err, Result, config, config::Config, log::Logging, metrics::Metrics};
 
 /// Server runtime state; public portion
@@ -65,6 +73,9 @@ pub struct Server {
 	/// Metrics subsystem state
 	pub metrics: Arc<Metrics>,
 
+	/// Byte budget shared by all in-flight request bodies.
+	pub body_budget: Arc<BodyBudget>,
+
 	/// Progress of the long startup phase in flight, when there is one.
 	pub progress: Progress,
 }
@@ -96,6 +107,7 @@ impl Server {
 			signal: broadcast::channel::<&'static str>(1).0,
 			log,
 			metrics,
+			body_budget: Arc::default(),
 			progress: Progress::default(),
 		}
 	}

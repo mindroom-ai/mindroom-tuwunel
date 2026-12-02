@@ -1,5 +1,6 @@
 mod args;
 pub(crate) mod auth;
+mod body;
 mod client_ip;
 mod handler;
 mod html;

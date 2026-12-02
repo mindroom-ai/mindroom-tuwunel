@@ -10,13 +10,17 @@ use axum::{
 	response::{IntoResponse, Response},
 };
 use futures::FutureExt;
-use http::{Method, StatusCode, Uri};
+use http::{
+	Method, StatusCode, Uri,
+	header::{CONTENT_LENGTH, TRANSFER_ENCODING},
+};
 use ruma::api::error::ErrorKind;
 use tokio::{sync::Notify, task, time::sleep};
 use tower::{Service, ServiceExt};
 use tracing::{Span, field::Empty};
 use tuwunel_core::{
-	Error, Result, debug, debug_error, debug_warn, defer, error, trace, utils::SanitizedUri,
+	Error, Result, debug, debug_error, debug_warn, defer, error, server::RequestBodyGuard,
+	trace, utils::SanitizedUri,
 };
 use tuwunel_service::Services;
 
@@ -134,13 +138,12 @@ where
 		task = %task::id(),
 	)
 )]
-#[cfg_attr(not(debug_assertions), expect(unused_variables))]
 async fn execute<S>(
 	// we made a safety contract that Services will not go out of scope
 	// during the request; this ensures a reference is accounted for at
 	// the base frame of the task regardless of its detachment.
 	services: &Arc<Services>,
-	req: Request,
+	mut req: Request,
 	inner: S,
 	parent: &Span,
 ) -> Response
@@ -167,10 +170,22 @@ where
 			.fetch_sub(1, Ordering::Relaxed);
 	}};
 
-	inner
-		.oneshot(req)
-		.map(IntoResponse::into_response)
-		.await
+	let body_guard = may_have_body(&req).then(|| {
+		let guard = RequestBodyGuard::new(&services.server.body_budget);
+		req.extensions_mut().insert(guard.lease());
+		guard
+	});
+
+	let response = inner.oneshot(req).map(IntoResponse::into_response).await;
+	drop(body_guard);
+
+	response
+}
+
+fn may_have_body(req: &Request) -> bool {
+	matches!(*req.method(), Method::POST | Method::PUT | Method::DELETE | Method::PATCH)
+		|| req.headers().contains_key(CONTENT_LENGTH)
+		|| req.headers().contains_key(TRANSFER_ENCODING)
 }
 
 fn handle_result(

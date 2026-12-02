@@ -630,6 +630,25 @@ and colons outside strings; those bodies hold a few dozen values. Upstream has
 the same bug. Files: `src/api/router/args.rs`, `src/api/router.rs`,
 `src/api/mas/mod.rs`; test in `src/main/tests/client_body_after_auth.rs`.
 
+### Request bodies have admission limits before collection
+
+Client routes authenticate access tokens and check admin permissions before
+reading the body. Federation routes check the X-Matrix header and resolve
+its signing key before reading, then verify the signature over the body.
+These rules also apply to appservice proxy requests. The Matrix body
+extractor caps anonymous bodies at 64 KiB and answers 408 if reading takes
+longer than one fifth of `http.receive_timeout` (15 seconds by default),
+even if data keeps arriving. Standard form and JSON extractors also default
+to 64 KiB, while authenticated Matrix and federation requests can still read
+up to `http.max_request_size`. Bytes collected by the Matrix extractor and
+proxy count towards an in-flight budget until the handler returns: 96 MiB
+total, including up to 48 MiB for federation and 4 MiB for anonymous
+requests by default. A full pool answers 429 `M_LIMIT_EXCEEDED` without
+waiting for another request to finish. This counts body bytes, not the
+memory used by parsed bodies or handler state.
+Files: `src/core/server/body_budget.rs`, `src/api/router/{body,args,proxy,request}.rs`,
+`src/router/{layers,request}.rs`; test in `src/main/tests/preauth_body_limits.rs`.
+
 ### Missing-event and state id answers are read up to a limit
 
 An incoming event whose prev events are missing asks the sending server for

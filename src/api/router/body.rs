@@ -1,0 +1,362 @@
+//! Admission and streaming collection for Matrix request bodies.
+
+use std::{error::Error as StdError, io, sync::Arc, time::Duration};
+
+use axum::body::Body;
+use bytes::{Bytes, BytesMut};
+use http::{HeaderMap, StatusCode, header::CONTENT_LENGTH, request::Parts};
+use http_body_util::{BodyExt, LengthLimitError};
+use hyper::body::Body as _;
+use ruma::api::error::{ErrorKind, LimitExceededErrorData};
+use tokio::time::timeout;
+use tower_http::timeout::TimeoutError;
+use tuwunel_core::{
+	Error, Result, err,
+	server::{
+		BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits, MAX_ANONYMOUS_BODY_BYTES,
+		RequestBodyLease, anonymous_body_timeout,
+	},
+};
+use tuwunel_service::Services;
+
+#[derive(Clone, Copy)]
+pub(super) struct BodyPolicy {
+	max_bytes: usize,
+	class: BodyBudgetClass,
+	timeout: Option<Duration>,
+}
+
+impl BodyPolicy {
+	pub(super) fn authenticated(services: &Services) -> Self {
+		Self {
+			max_bytes: services.server.config.http.max_request_size,
+			class: BodyBudgetClass::Authenticated,
+			timeout: None,
+		}
+	}
+
+	pub(super) fn anonymous(services: &Services) -> Self {
+		let http = &services.server.config.http;
+
+		Self {
+			max_bytes: MAX_ANONYMOUS_BODY_BYTES.min(http.max_request_size),
+			class: BodyBudgetClass::Anonymous,
+			timeout: Some(anonymous_body_timeout(http.receive_timeout)),
+		}
+	}
+
+	pub(super) fn federation(services: &Services) -> Self {
+		Self { class: BodyBudgetClass::Federation, ..Self::authenticated(services) }
+	}
+}
+
+pub(super) async fn read_body_for_request(
+	services: &Services,
+	parts: &Parts,
+	body: Body,
+	policy: BodyPolicy,
+) -> Result<(Bytes, Option<BodyBudgetGuard>)> {
+	let limits = budget_limits(services);
+	let (bytes, mut guard) =
+		read(&services.server.body_budget, limits, Some(&parts.headers), body, policy).await?;
+
+	if let Some(lease) = parts.extensions.get::<RequestBodyLease>() {
+		guard.transfer_to(lease);
+		Ok((bytes, None))
+	} else {
+		Ok((bytes, Some(guard)))
+	}
+}
+
+pub(super) async fn read_body_unattached(services: &Services, body: Body) -> Result<Bytes> {
+	let limits = budget_limits(services);
+	let (bytes, _guard) = read(
+		&services.server.body_budget,
+		limits,
+		None,
+		body,
+		BodyPolicy::authenticated(services),
+	)
+	.await?;
+
+	Ok(bytes)
+}
+
+fn budget_limits(services: &Services) -> BodyBudgetLimits {
+	BodyBudgetLimits::from_max_request_size(services.server.config.http.max_request_size)
+}
+
+fn check_content_length(headers: Option<&HeaderMap>, body: &Body, max_bytes: usize) -> Result {
+	let max_bytes = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+	let oversized = headers.is_some_and(|headers| {
+		headers.get_all(CONTENT_LENGTH).iter().any(|value| {
+			let value = value.to_str().unwrap_or_default().trim_ascii();
+			!value.is_empty()
+				&& value.as_bytes().iter().all(u8::is_ascii_digit)
+				&& value.parse::<u64>().map_or(true, |len| len > max_bytes)
+		})
+	});
+
+	if oversized || body.size_hint().lower() > max_bytes {
+		return Err(too_large());
+	}
+
+	Ok(())
+}
+
+async fn read(
+	budget: &Arc<BodyBudget>,
+	limits: BodyBudgetLimits,
+	headers: Option<&HeaderMap>,
+	body: Body,
+	policy: BodyPolicy,
+) -> Result<(Bytes, BodyBudgetGuard)> {
+	check_content_length(headers, &body, policy.max_bytes)?;
+
+	let mut guard = BodyBudgetGuard::new(budget, policy.class);
+	let read = collect(body, &mut guard, limits, policy.max_bytes);
+	let bytes = match policy.timeout {
+		| Some(deadline) => timeout(deadline, read).await.map_err(|_| timed_out())??,
+		| None => read.await?,
+	};
+
+	Ok((bytes, guard))
+}
+
+async fn collect(
+	mut body: Body,
+	guard: &mut BodyBudgetGuard,
+	limits: BodyBudgetLimits,
+	max_bytes: usize,
+) -> Result<Bytes> {
+	let mut total = 0_usize;
+	let mut first = None;
+	let mut buffer = BytesMut::new();
+
+	while let Some(frame) = body.frame().await {
+		let frame = frame.map_err(|error| frame_error(&error))?;
+		let Ok(data) = frame.into_data() else { continue };
+		if data.is_empty() {
+			continue;
+		}
+
+		total = total
+			.checked_add(data.len())
+			.filter(|&next| next <= max_bytes)
+			.ok_or_else(too_large)?;
+
+		if !guard.try_reserve(data.len(), limits) {
+			return Err(Error::Request(
+				ErrorKind::LimitExceeded(LimitExceededErrorData { retry_after: None }),
+				"Server busy: in-flight request body limit reached.".into(),
+				StatusCode::TOO_MANY_REQUESTS,
+			));
+		}
+
+		if total == data.len() {
+			first = Some(data);
+		} else {
+			if let Some(first) = first.take() {
+				buffer = BytesMut::with_capacity(total);
+				buffer.extend_from_slice(&first);
+			}
+
+			buffer.extend_from_slice(&data);
+		}
+	}
+
+	Ok(first.unwrap_or_else(|| buffer.freeze()))
+}
+
+fn frame_error(error: &axum::Error) -> Error {
+	let mut source: Option<&(dyn StdError + 'static)> = Some(error);
+	while let Some(cause) = source {
+		if cause.is::<LengthLimitError>() {
+			return too_large();
+		}
+
+		if cause.is::<TimeoutError>()
+			|| cause
+				.downcast_ref::<io::Error>()
+				.is_some_and(|error| error.kind() == io::ErrorKind::TimedOut)
+		{
+			return timed_out();
+		}
+
+		source = cause.source();
+	}
+
+	err!(Request(Unknown("Failed to read request body.")))
+}
+
+fn too_large() -> Error { err!(Request(TooLarge("Request body too large."))) }
+
+fn timed_out() -> Error {
+	Error::Request(
+		ErrorKind::Unknown,
+		"Timed out reading request body.".into(),
+		StatusCode::REQUEST_TIMEOUT,
+	)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{convert::Infallible, io, sync::Arc, time::Duration};
+
+	use axum::body::Body;
+	use bytes::Bytes;
+	use futures::{StreamExt, stream};
+	use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_LENGTH};
+	use http_body_util::{Limited, StreamBody};
+	use hyper::body::Frame;
+	use ruma::api::error::ErrorKind;
+	use tower_http::timeout::TimeoutBody;
+	use tuwunel_core::server::{BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits};
+
+	use super::{BodyPolicy, check_content_length, read};
+
+	const LIMITS: BodyBudgetLimits = BodyBudgetLimits { global: 16, anonymous: 8, federation: 8 };
+
+	fn policy(max_bytes: usize) -> BodyPolicy {
+		BodyPolicy { max_bytes, class: BodyBudgetClass::Anonymous, timeout: None }
+	}
+
+	fn framed<const N: usize>(frames: [Frame<Bytes>; N]) -> Body {
+		Body::new(StreamBody::new(stream::iter(frames.map(Ok::<_, Infallible>))))
+	}
+
+	#[test]
+	fn length_check_considers_all_values_and_the_size_hint() {
+		let mut headers = HeaderMap::new();
+		for length in ["", "garbage", "+9", "3, 4", "\t 4 \t"] {
+			headers.append(CONTENT_LENGTH, HeaderValue::from_static(length));
+		}
+
+		assert!(check_content_length(Some(&headers), &Body::empty(), 4).is_ok());
+
+		for length in ["  5 ", "18446744073709551616"] {
+			let mut headers = headers.clone();
+			headers.append(CONTENT_LENGTH, HeaderValue::from_static(length));
+			let error = check_content_length(Some(&headers), &Body::empty(), 4).unwrap_err();
+			assert_eq!(error.kind(), ErrorKind::TooLarge, "length {length:?}");
+		}
+
+		let body = Body::from("12345");
+		let error = check_content_length(None, &body, 4).unwrap_err();
+		assert_eq!(error.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+		assert!(check_content_length(None, &body, 5).is_ok());
+	}
+
+	#[tokio::test]
+	async fn single_frame_stays_zero_copy_and_ignores_empty_frames_and_trailers() {
+		let budget = Arc::new(BodyBudget::default());
+		let source = Bytes::from_static(b"data");
+		let body = framed([
+			Frame::data(Bytes::new()),
+			Frame::data(source.clone()),
+			Frame::trailers(HeaderMap::new()),
+		]);
+		let (bytes, guard) = read(&budget, LIMITS, None, body, policy(4)).await.unwrap();
+
+		assert_eq!(bytes, source);
+		assert_eq!(bytes.as_ptr(), source.as_ptr());
+		assert_eq!(budget.in_flight_anonymous(), 4);
+		assert_eq!(budget.in_flight_global(), 4);
+
+		drop(guard);
+		assert_eq!(budget.in_flight_global(), 0);
+		assert_eq!(budget.in_flight_anonymous(), 0);
+	}
+
+	#[tokio::test]
+	async fn multiple_frames_are_assembled_in_order() {
+		let budget = Arc::new(BodyBudget::default());
+		let frames = [b"ab", b"cd", b"ef"].map(|frame| Frame::data(Bytes::from_static(frame)));
+		let body = framed(frames);
+		let (bytes, guard) = read(&budget, LIMITS, None, body, policy(6)).await.unwrap();
+
+		assert_eq!(bytes.as_ref(), b"abcdef");
+		assert_eq!(budget.in_flight_global(), 6);
+		drop(guard);
+		assert_eq!(budget.in_flight_global(), 0);
+	}
+
+	#[tokio::test]
+	async fn streaming_limit_wins_over_budget_and_ignores_understated_length() {
+		let budget = Arc::new(BodyBudget::default());
+		let limits = BodyBudgetLimits { anonymous: 4, ..LIMITS };
+		let mut headers = HeaderMap::new();
+		headers.insert(CONTENT_LENGTH, HeaderValue::from_static("1"));
+		let frames = [b"1234", b"5678"].map(|frame| Frame::data(Bytes::from_static(frame)));
+		let error = read(&budget, limits, Some(&headers), framed(frames), policy(4))
+			.await
+			.unwrap_err();
+
+		assert_eq!(error.kind(), ErrorKind::TooLarge);
+		assert_eq!(budget.in_flight_global(), 0);
+		assert_eq!(budget.in_flight_anonymous(), 0);
+	}
+
+	#[tokio::test]
+	async fn budget_shedding_releases_partial_reads_but_not_other_requests() {
+		let budget = Arc::new(BodyBudget::default());
+		let mut filler = BodyBudgetGuard::new(&budget, BodyBudgetClass::Anonymous);
+		assert!(filler.try_reserve(5, LIMITS));
+		let body = framed([b"12", b"34"].map(|frame| Frame::data(Bytes::from_static(frame))));
+		let error = read(&budget, LIMITS, None, body, policy(8)).await.unwrap_err();
+
+		assert_eq!(error.status_code(), StatusCode::TOO_MANY_REQUESTS);
+		assert!(matches!(
+			error.kind(),
+			ErrorKind::LimitExceeded(data) if data.retry_after.is_none()
+		));
+		assert_eq!(budget.in_flight_global(), 5);
+		assert_eq!(budget.in_flight_anonymous(), 5);
+	}
+
+	#[tokio::test]
+	async fn frame_errors_keep_their_status_through_wrappers() {
+		let budget = Arc::new(BodyBudget::default());
+		let limited = Body::new(Limited::new(Body::from("too long"), 2));
+		let idle = Body::new(TimeoutBody::new(Duration::ZERO, stalled()));
+		for (body, status, kind) in [
+			(limited, StatusCode::PAYLOAD_TOO_LARGE, ErrorKind::TooLarge),
+			(idle, StatusCode::REQUEST_TIMEOUT, ErrorKind::Unknown),
+			(failing(io::ErrorKind::TimedOut), StatusCode::REQUEST_TIMEOUT, ErrorKind::Unknown),
+			(failing(io::ErrorKind::BrokenPipe), StatusCode::BAD_REQUEST, ErrorKind::Unknown),
+		] {
+			let error = read(&budget, LIMITS, None, body, policy(8)).await.unwrap_err();
+			assert_eq!(error.status_code(), status);
+			assert_eq!(error.kind(), kind);
+			assert_eq!(budget.in_flight_global(), 0);
+			assert_eq!(budget.in_flight_anonymous(), 0);
+		}
+	}
+
+	#[tokio::test]
+	async fn deadline_releases_bytes_from_a_stalled_read() {
+		let budget = Arc::new(BodyBudget::default());
+		let body = Body::from_stream(
+			stream::iter([Ok::<_, io::Error>(Bytes::from_static(b"data"))])
+				.chain(stream::pending()),
+		);
+		let policy = BodyPolicy { timeout: Some(Duration::ZERO), ..policy(8) };
+		let error = read(&budget, LIMITS, None, body, policy).await.unwrap_err();
+
+		assert_eq!(error.status_code(), StatusCode::REQUEST_TIMEOUT);
+		assert_eq!(error.kind(), ErrorKind::Unknown);
+		assert_eq!(budget.in_flight_global(), 0);
+		assert_eq!(budget.in_flight_anonymous(), 0);
+	}
+
+	fn stalled() -> Body { Body::from_stream(stream::pending::<Result<Bytes, io::Error>>()) }
+
+	fn failing(kind: io::ErrorKind) -> Body {
+		let frames = [
+			Ok(Frame::data(Bytes::from_static(b"data"))),
+			Err(axum::Error::new(io::Error::from(kind))),
+		];
+
+		Body::new(StreamBody::new(stream::iter(frames)))
+	}
+}

@@ -1,0 +1,379 @@
+#![cfg(test)]
+
+use std::{net::TcpListener, sync::Arc, time::Duration};
+
+use axum::{
+	Router,
+	body::{Bytes, to_bytes},
+	extract::{Request, State},
+	http::StatusCode,
+};
+use axum_server::from_tcp;
+use futures::TryFutureExt;
+use reqwest::Response;
+use serde_json::{Value, json};
+use tokio::{
+	io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+	net::TcpStream,
+	sync::{
+		Notify,
+		mpsc::{UnboundedSender, unbounded_channel},
+	},
+	task::JoinSet,
+	time::{Instant, sleep, timeout},
+};
+use tuwunel_core::{
+	Result, err,
+	ruma::api::appservice::{Registration, RegistrationInit},
+	server::{BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits},
+};
+use tuwunel_service::Services;
+
+use self::{
+	client::{field, poll_until, register},
+	fixture::boot,
+};
+
+#[expect(dead_code)] // Only registration, readiness and response helpers are used.
+mod client;
+mod fixture;
+
+const USER_TOKEN: &str = "preauth-body-limits-access-token";
+const AS_TOKEN: &str = "preauth-body-limits-as-token";
+const AS_SENDER: &str = "body_limit_bot";
+
+const UPLOAD: &str = "/_matrix/media/v3/upload";
+const LOGIN: &str = "/_matrix/client/v3/login";
+const FEDERATION_SEND: &str = "/_matrix/federation/v1/send/txn1";
+const CLIENT_PROXY: &str = "/_matrix/client/v1/rtc/livekit/body_limits";
+const FEDERATION_PROXY: &str = "/_matrix/federation/v1/rtc/livekit/body_limits";
+
+const LARGE_UPLOAD: usize = 128 * 1024;
+const LARGE_ANONYMOUS_BODY: usize = 70 * 1024;
+// Less than the five-second body idle timeout configured for this fixture.
+const REPLY_DEADLINE: Duration = Duration::from_secs(3);
+
+#[test]
+fn preauth_request_body_limits() -> Result {
+	boot(
+		"preauth-body-limits",
+		[
+			"http.receive_timeout=5",
+			"federation.enable=true",
+			"registration.grant_admin_to_first_user=false",
+			"media.upload_min_free_space=0",
+		],
+		exercise,
+	)
+}
+
+async fn exercise(services: &Services, base: &str) -> Result {
+	register(services, "body_limit_user", USER_TOKEN).await?;
+
+	refusals_before_reading(services, base).await?;
+	proxy_bodies(services, base).await?;
+	anonymous_bodies(services, base).await?;
+	appservice_login(services, base).await?;
+	slow_body(services, base).await?;
+	shed_anonymous_body(services, base).await
+}
+
+/// Send only the headers, with no body or write-side EOF to unblock a reader.
+async fn refusals_before_reading(services: &Services, base: &str) -> Result {
+	#[cfg(feature = "synapse_admin")]
+	let admin_auth = format!("Authorization: Bearer {USER_TOKEN}\r\n");
+
+	for (method, path, auth, status, errcode) in [
+		("POST", UPLOAD, "", 401, "M_MISSING_TOKEN"),
+		#[cfg(feature = "synapse_admin")]
+		(
+			"POST",
+			"/_synapse/admin/v1/send_server_notice",
+			admin_auth.as_str(),
+			403,
+			"M_FORBIDDEN",
+		),
+		("PUT", FEDERATION_SEND, "", 403, "M_FORBIDDEN"),
+		(
+			"PUT",
+			FEDERATION_SEND,
+			concat!(
+				r#"Authorization: X-Matrix origin="example.com",destination="elsewhere.example.com","#,
+				r#"key="ed25519:a",sig="AAAA""#,
+				"\r\n",
+			),
+			401,
+			"M_UNAUTHORIZED",
+		),
+	] {
+		let response = heads_only(base, method, path, auth).await?;
+		assert_eq!(response, (status, errcode.to_owned()), "{method} {path}");
+		assert_idle(services);
+	}
+
+	Ok(())
+}
+
+async fn proxy_bodies(services: &Services, base: &str) -> Result {
+	let listener = TcpListener::bind(("127.0.0.1", 0))?;
+	let url = format!("http://{}/", listener.local_addr()?);
+	listener.set_nonblocking(true)?;
+
+	let (seen, mut received) = unbounded_channel();
+	let release = Arc::new(Notify::new());
+	let app = Router::new()
+		.fallback(stand_in)
+		.with_state((seen, release.clone()));
+	let mut tasks = JoinSet::new();
+	tasks.spawn_on(
+		from_tcp(listener)?.serve(app.into_make_service()),
+		services.server.runtime(),
+	);
+
+	let registration: Registration = RegistrationInit {
+		id: "body_limits".to_owned(),
+		url: None,
+		as_token: AS_TOKEN.to_owned(),
+		hs_token: "preauth-body-limits-hs-token".to_owned(),
+		sender_localpart: AS_SENDER.to_owned(),
+		namespaces: Default::default(),
+		rate_limited: None,
+		protocols: None,
+	}
+	.into();
+	services
+		.appservice
+		.register_appservice(Registration {
+			proxy_prefix: Some("rtc/livekit".to_owned()),
+			proxy_url: Some(url),
+			..registration
+		})
+		.await?;
+
+	assert_eq!(
+		heads_only(base, "POST", CLIENT_PROXY, "").await?,
+		(401, "M_MISSING_TOKEN".into())
+	);
+	assert_eq!(
+		heads_only(base, "POST", FEDERATION_PROXY, "").await?,
+		(403, "M_FORBIDDEN".into())
+	);
+	assert_idle(services);
+	assert!(received.try_recv().is_err(), "an unauthenticated request reached the appservice");
+
+	let payload = Bytes::from(vec![b'x'; LARGE_UPLOAD]);
+	let send = services
+		.client
+		.clients
+		.default
+		.post(format!("{base}{CLIENT_PROXY}"))
+		.bearer_auth(USER_TOKEN)
+		.body(payload.clone())
+		.send();
+	let observe = async {
+		let forwarded = timeout(REPLY_DEADLINE, received.recv())
+			.await
+			.map_err(|_| err!("the proxy did not forward the request in time"))?
+			.ok_or_else(|| err!("the appservice closed before receiving the request"))?;
+		assert_eq!(forwarded, payload);
+		assert_eq!(services.server.body_budget.in_flight_global(), LARGE_UPLOAD);
+		release.notify_one();
+
+		Ok::<_, tuwunel_core::Error>(())
+	};
+
+	let (response, ()) = tokio::try_join!(send.err_into(), observe)?;
+	assert_eq!(response.status(), StatusCode::OK);
+	assert_idle(services);
+
+	Ok(())
+}
+
+async fn stand_in(
+	State((seen, release)): State<(UnboundedSender<Bytes>, Arc<Notify>)>,
+	request: Request,
+) -> StatusCode {
+	let body = to_bytes(request.into_body(), LARGE_UPLOAD).await.unwrap_or_default();
+	seen.send(body).ok();
+	release.notified().await;
+
+	StatusCode::OK
+}
+
+async fn anonymous_bodies(services: &Services, base: &str) -> Result {
+	let body = json!({"password": "x".repeat(LARGE_ANONYMOUS_BODY)}).to_string();
+	let http = &services.client.clients.default;
+	let response = http
+		.post(format!("{base}{LOGIN}"))
+		.header("Content-Type", "application/json")
+		.body(body.clone())
+		.send()
+		.await?;
+	assert_eq!(matrix_response(response).await?, (413, "M_TOO_LARGE".into()));
+
+	let mut stream = raw_request(base, "POST", LOGIN, "Transfer-Encoding: chunked\r\n").await?;
+	let chunk = format!("{:X}\r\n{body}\r\n0\r\n\r\n", body.len());
+	stream.write_all(chunk.as_bytes()).await?;
+	assert_eq!(raw_matrix_response(stream).await?, (413, "M_TOO_LARGE".into()));
+
+	let response = http
+		.post(format!("{base}/_tuwunel/3pid/email/validate"))
+		.form(&[("token", "x".repeat(LARGE_ANONYMOUS_BODY))])
+		.send()
+		.await?;
+	assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+	assert_idle(services);
+
+	Ok(())
+}
+
+/// Appservice login authenticates the registration without setting sender_user.
+async fn appservice_login(services: &Services, base: &str) -> Result {
+	let response = services
+		.client
+		.clients
+		.default
+		.post(format!("{base}{LOGIN}"))
+		.bearer_auth(AS_TOKEN)
+		.json(&json!({
+			"type": "m.login.application_service",
+			"identifier": {"type": "m.id.user", "user": AS_SENDER},
+			"padding": "x".repeat(LARGE_UPLOAD),
+		}))
+		.send()
+		.await?;
+	let body: Value = response.error_for_status()?.json().await?;
+	assert_eq!(field(&body, "user_id")?, format!("@{AS_SENDER}:{}", services.server.name));
+	assert_idle(services);
+
+	Ok(())
+}
+
+async fn slow_body(services: &Services, base: &str) -> Result {
+	let stream = raw_request(base, "POST", LOGIN, "Transfer-Encoding: chunked\r\n").await?;
+	let (reader, mut writer) = stream.into_split();
+	let started = Instant::now();
+	writer.write_all(b"1\r\n{\r\n").await?;
+
+	assert!(
+		poll_until(Duration::from_millis(750), async || {
+			services.server.body_budget.in_flight_anonymous() == 1
+		})
+		.await,
+		"the first chunk was never accounted for"
+	);
+
+	// Keep the receive-idle timer from expiring while waiting for the total deadline.
+	// Do not terminate the body or half-close the socket.
+	let trickle = async {
+		for _ in 0..12 {
+			sleep(Duration::from_millis(250)).await;
+			if writer.write_all(b"1\r\n \r\n").await.is_err() {
+				break;
+			}
+		}
+		std::future::pending::<()>().await;
+	};
+
+	let response = tokio::select! {
+		response = raw_matrix_response(reader) => response?,
+		() = trickle => unreachable!("the writer holds the connection open"),
+	};
+	assert_eq!(response, (408, "M_UNKNOWN".into()));
+	assert!(started.elapsed() >= Duration::from_millis(800), "the read expired too early");
+	assert_idle(services);
+
+	Ok(())
+}
+
+async fn shed_anonymous_body(services: &Services, base: &str) -> Result {
+	let budget = &services.server.body_budget;
+	let limits =
+		BodyBudgetLimits::from_max_request_size(services.server.config.http.max_request_size);
+	let filled = limits.anonymous.saturating_sub(2048);
+	let mut filler = BodyBudgetGuard::new(budget, BodyBudgetClass::Anonymous);
+	assert!(filler.try_reserve(filled, limits));
+
+	let http = &services.client.clients.default;
+	let response = http
+		.post(format!("{base}{LOGIN}"))
+		.json(&json!({"password": "x".repeat(10 * 1024)}))
+		.send()
+		.await?;
+	assert_eq!(matrix_response(response).await?, (429, "M_LIMIT_EXCEEDED".into()));
+	assert_eq!(budget.in_flight_anonymous(), filled);
+
+	let response = http
+		.post(format!("{base}{UPLOAD}"))
+		.bearer_auth(USER_TOKEN)
+		.header("Content-Type", "application/octet-stream")
+		.body(vec![b'x'; LARGE_UPLOAD])
+		.send()
+		.await?;
+	let uploaded: Value = response.error_for_status()?.json().await?;
+	assert!(field(&uploaded, "content_uri")?.starts_with("mxc://"));
+	assert_eq!(budget.in_flight_anonymous(), filled);
+	assert_eq!(budget.in_flight_global(), filled);
+
+	drop(filler);
+	assert_idle(services);
+
+	Ok(())
+}
+
+fn assert_idle(services: &Services) {
+	let budget = &services.server.body_budget;
+	assert_eq!(budget.in_flight_global(), 0);
+	assert_eq!(budget.in_flight_anonymous(), 0);
+	assert_eq!(budget.in_flight_federation(), 0);
+}
+
+async fn heads_only(base: &str, method: &str, path: &str, auth: &str) -> Result<(u16, String)> {
+	let headers = format!("Content-Length: 50000000\r\n{auth}");
+	let stream = raw_request(base, method, path, &headers).await?;
+
+	raw_matrix_response(stream).await
+}
+
+async fn raw_request(base: &str, method: &str, path: &str, headers: &str) -> Result<TcpStream> {
+	let addr = base
+		.strip_prefix("http://")
+		.ok_or_else(|| err!("expected plain HTTP"))?;
+	let head = format!(
+		"{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+		 Content-Type: application/json\r\n{headers}\r\n"
+	);
+	let mut stream = TcpStream::connect(addr).await?;
+	stream.write_all(head.as_bytes()).await?;
+
+	Ok(stream)
+}
+
+async fn raw_matrix_response<R>(mut reader: R) -> Result<(u16, String)>
+where
+	R: AsyncRead + Send + Unpin,
+{
+	let mut response = String::new();
+	timeout(REPLY_DEADLINE, reader.read_to_string(&mut response))
+		.await
+		.map_err(|_| err!("no complete HTTP response before the deadline"))??;
+
+	let (head, body) = response
+		.split_once("\r\n\r\n")
+		.ok_or_else(|| err!("no HTTP headers in {response:?}"))?;
+	let status = head
+		.split(' ')
+		.nth(1)
+		.and_then(|code| code.parse().ok())
+		.ok_or_else(|| err!("no status line in {head:?}"))?;
+	let body: Value = serde_json::from_str(body)?;
+
+	Ok((status, field(&body, "errcode")?.to_owned()))
+}
+
+async fn matrix_response(response: Response) -> Result<(u16, String)> {
+	let status = response.status().as_u16();
+	let body: Value = response.json().await?;
+
+	Ok((status, field(&body, "errcode")?.to_owned()))
+}

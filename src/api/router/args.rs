@@ -28,6 +28,7 @@ use tuwunel_service::{Services, appservice::RegistrationInfo};
 
 use super::{
 	auth::{Auth, AuthDispatch, Scheme, admin::require_admin, auth, origin_key},
+	body::{BodyPolicy, read_body_for_request},
 	client_ip::rate_limit_ip,
 	request::{Request, from as request_from},
 };
@@ -37,9 +38,9 @@ type PathArgs<'a> = SmallVec<[&'a str; 8]>;
 
 /// Extracts a typed Ruma request and its authentication context.
 ///
-/// Only a federation request's body, which its signature covers, is parsed
-/// before authentication. Other bodies are parsed once the caller is
-/// authenticated, and authorized on administrator-only routes.
+/// Only a federation request's body, which its signature covers, is read
+/// before authentication completes. For other requests, authentication and
+/// any administrator authorization happen before reading the body.
 #[derive(Debug)]
 pub struct Args<T, const ADMIN: bool = false> {
 	/// Request struct body
@@ -68,7 +69,7 @@ pub struct Args<T, const ADMIN: bool = false> {
 	pub rate_limit_ip: Result<IpAddr, &'static str>,
 }
 
-/// Requires administrator authorization before the request body is parsed.
+/// Requires administrator authorization, before the body is read on client routes.
 ///
 /// Routes opt in through this alias.
 pub type ArgsAdmin<T> = Args<T, true>;
@@ -148,58 +149,54 @@ where
 	) -> Result<Self, Self::Rejection> {
 		let route = TypeId::of::<T>();
 		let scheme = T::Authentication::SCHEME;
-		let mut request = request_from(services, request).await?;
-		let federation = scheme == Scheme::ServerSignatures;
+		let (mut request, raw_body) = request_from(request).await?;
 
-		// A federation request waits for its origin's key before its body is
-		// parsed, so a slow key fetch holds only the raw body. The signature
-		// check uses this key rather than looking it up again.
-		let json_body = if federation {
+		let (body, _body_guard, json_body, auth) = if scheme == Scheme::ServerSignatures {
+			// Validate the head and resolve the key without collecting the body.
 			let origin_key = origin_key(services, &mut request).await?;
 			request.parts.extensions.insert(origin_key);
-			parse_json(&request, route, scheme)?
+
+			let (body, guard) = read_body_for_request(
+				services,
+				&request.parts,
+				raw_body,
+				BodyPolicy::federation(services),
+			)
+			.await?;
+			let json_body = parse_json(&request.parts.method, &body, route, scheme)?;
+			let auth = authenticate::<T, ADMIN>(services, &mut request, json_body.as_ref(), route)
+				.await?;
+
+			(body, guard, json_body, auth)
 		} else {
-			None
+			let auth = authenticate::<T, ADMIN>(services, &mut request, None, route).await?;
+			let anonymous = auth.sender_user.is_none()
+				&& auth.appservice_info.is_none()
+				&& request
+					.parts
+					.extensions
+					.get::<MasAuthenticated>()
+					.is_none();
+			let policy = if anonymous {
+				BodyPolicy::anonymous(services)
+			} else {
+				BodyPolicy::authenticated(services)
+			};
+			let (body, guard) =
+				read_body_for_request(services, &request.parts, raw_body, policy).await?;
+
+			if anonymous && json_tokens(&body) > MAX_ANONYMOUS_JSON_TOKENS {
+				return Err!(Request(TooLarge(
+					"Request body has too many JSON values for an unauthenticated request."
+				)));
+			}
+
+			let json_body = parse_json(&request.parts.method, &body, route, scheme)?;
+
+			(body, guard, json_body, auth)
 		};
 
-		let (request, auth) =
-			authenticate::<T>(request, services, json_body.as_ref(), route).await?;
-
-		_ = request
-			.parts
-			.extensions
-			.get::<tracing::Span>()
-			.inspect(|span| record_auth_context(span, &auth));
-
-		if ADMIN {
-			let sender = auth.sender_user.as_deref().ok_or_else(|| {
-				err!(Request(Forbidden("Only server administrators can use this endpoint")))
-			})?;
-
-			require_admin(services, sender).await?;
-		}
-
-		let json_body = match federation {
-			| true => json_body,
-			| false => {
-				let anonymous = auth.sender_user.is_none()
-					&& request
-						.parts
-						.extensions
-						.get::<MasAuthenticated>()
-						.is_none();
-
-				if anonymous && json_tokens(&request.body) > MAX_ANONYMOUS_JSON_TOKENS {
-					return Err!(Request(TooLarge(
-						"Request body has too many JSON values for an unauthenticated request."
-					)));
-				}
-
-				parse_json(&request, route, scheme)?
-			},
-		};
-
-		make_args(services, request, json_body, auth, route)
+		make_args(services, request, body, json_body, auth, route)
 	}
 }
 
@@ -223,8 +220,7 @@ pub(super) fn record_auth_context(span: &tracing::Span, auth: &Auth) {
 	});
 }
 
-/// Most brackets, commas and colons in the body of a request without an
-/// authenticated user or MAS.
+/// Most brackets, commas and colons in the body of an anonymous request.
 ///
 /// Such requests (login, registration, token refresh, email and phone token
 /// requests, rendezvous) send flat objects of a few dozen values. A parsed tree
@@ -240,7 +236,8 @@ const MAX_ANONYMOUS_JSON_TOKENS: usize = 1024;
 /// A server-signed body must be canonical JSON because its signature covers only
 /// the canonical form; only a zero-byte body is authenticated without content.
 pub(super) fn parse_json(
-	request: &Request,
+	method: &Method,
+	body: &[u8],
 	route: TypeId,
 	scheme: Scheme,
 ) -> Result<Option<CanonicalJsonValue>> {
@@ -248,25 +245,22 @@ pub(super) fn parse_json(
 		return Ok(None);
 	}
 
-	let json_body = from_slice(&request.body).ok();
+	let json_body = from_slice(body).ok();
 	let signed = scheme == Scheme::ServerSignatures;
 	let json_endpoint = signed
-		|| matches!(
-			request.parts.method,
-			Method::POST | Method::PUT | Method::DELETE | Method::PATCH
-		);
+		|| matches!(*method, Method::POST | Method::PUT | Method::DELETE | Method::PATCH);
 
 	if json_body.is_some() || !json_endpoint {
 		return Ok(json_body);
 	}
 
 	let empty = match signed {
-		| true => request.body.is_empty(),
-		| false => request.body.iter().all(u8::is_ascii_whitespace),
+		| true => body.is_empty(),
+		| false => body.iter().all(u8::is_ascii_whitespace),
 	};
 
 	if !empty {
-		from_slice::<JsonValue>(&request.body)
+		from_slice::<JsonValue>(body)
 			.map_err(|_| err!(Request(NotJson("Request body is not valid JSON."))))?;
 
 		if signed {
@@ -274,7 +268,7 @@ pub(super) fn parse_json(
 		}
 	}
 
-	let empty_object = (empty && matches!(request.parts.method, Method::POST | Method::DELETE))
+	let empty_object = (empty && matches!(*method, Method::POST | Method::DELETE))
 		.then(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()));
 
 	Ok(empty_object)
@@ -308,22 +302,32 @@ fn json_tokens(body: &[u8]) -> usize {
 	tokens
 }
 
-/// Authenticates a request while retaining the headers consumed by extraction.
-///
-/// The parsed canonical body remains available to federation authentication.
-async fn authenticate<T>(
-	mut request: Request,
+/// Authenticates the caller and enforces administrator-only access when required.
+async fn authenticate<T, const ADMIN: bool>(
 	services: &State,
+	request: &mut Request,
 	json_body: Option<&CanonicalJsonValue>,
 	route: TypeId,
-) -> Result<(Request, Auth)>
+) -> Result<Auth>
 where
 	T: IncomingRequest + Debug + Send + Sync + 'static,
 	T::Authentication: AuthDispatch,
 {
-	let auth = auth::<T::Authentication>(services, &mut request, json_body, route).await?;
+	let auth = auth::<T::Authentication>(services, request, json_body, route).await?;
 
-	Ok((request, auth))
+	if let Some(span) = request.parts.extensions.get::<tracing::Span>() {
+		record_auth_context(span, &auth);
+	}
+
+	if ADMIN {
+		let sender = auth.sender_user.as_deref().ok_or_else(|| {
+			err!(Request(Forbidden("Only server administrators can use this endpoint")))
+		})?;
+
+		require_admin(services, sender).await?;
+	}
+
+	Ok(auth)
 }
 
 /// Builds typed arguments after authentication and any UIA body merge.
@@ -336,6 +340,7 @@ where
 fn make_args<T, const ADMIN: bool>(
 	services: &Services,
 	request: Request,
+	body: Bytes,
 	json_body: Option<CanonicalJsonValue>,
 	auth: Auth,
 	route: TypeId,
@@ -351,7 +356,7 @@ where
 	let body = json_body
 		.as_ref()
 		.filter(|json| json.is_object())
-		.map_or(request.body, serialize_body);
+		.map_or(body, serialize_body);
 
 	let rate_limit_ip = rate_limit_ip(&request.parts).map_err(|(_, message)| message);
 	let path: PathArgs<'_> = request.path.iter().map(AsRef::as_ref).collect();
@@ -462,22 +467,17 @@ fn is_missing_field(error: &FromHttpRequestError) -> bool {
 mod tests {
 	use std::any::TypeId;
 
-	use axum::extract::Path;
-	use axum_extra::extract::cookie::CookieJar;
-	use bytes::Bytes;
-	use http::{Method, Request as HttpRequest, StatusCode};
+	use http::{Method, StatusCode};
 	use ruma::{CanonicalJsonValue, api::error::ErrorKind};
 
-	use super::{Request, Scheme, parse_json};
-	use crate::router::request::{PathParams, QueryParams};
+	use super::{Scheme, parse_json};
 
 	#[test]
 	fn signed_body_must_be_canonical() {
+		let scheme = Scheme::ServerSignatures;
 		for method in [Method::GET, Method::PUT, Method::POST] {
-			for body in [r#"{"x":0.5}"#, r#"{"x":9007199254740992}"#] {
-				let request = request(method.clone(), body);
-				let error = parse_json(&request, TypeId::of::<()>(), Scheme::ServerSignatures)
-					.unwrap_err();
+			for body in [br#"{"x":0.5}"#.as_slice(), br#"{"x":9007199254740992}"#] {
+				let error = parse_json(&method, body, TypeId::of::<()>(), scheme).unwrap_err();
 
 				assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
 				assert_eq!(error.kind(), ErrorKind::BadJson);
@@ -489,17 +489,16 @@ mod tests {
 	fn client_body_stays_lenient() {
 		for method in [Method::PUT, Method::POST] {
 			for scheme in [Scheme::AccessToken, Scheme::None] {
-				let request = request(method.clone(), r#"{"x":0.5}"#);
-
-				assert_eq!(parse_json(&request, TypeId::of::<()>(), scheme).unwrap(), None);
+				assert_eq!(
+					parse_json(&method, br#"{"x":0.5}"#, TypeId::of::<()>(), scheme).unwrap(),
+					None
+				);
 			}
 		}
 
 		for scheme in [Scheme::AccessToken, Scheme::None] {
-			let request = request(Method::POST, " \t\r\n");
-
 			assert_eq!(
-				parse_json(&request, TypeId::of::<()>(), scheme).unwrap(),
+				parse_json(&Method::POST, b" \t\r\n", TypeId::of::<()>(), scheme).unwrap(),
 				Some(CanonicalJsonValue::Object(Default::default()))
 			);
 		}
@@ -507,51 +506,25 @@ mod tests {
 
 	#[test]
 	fn signed_empty_body_unchanged() {
-		let put = request(Method::PUT, "");
-		let post = request(Method::POST, "");
 		let scheme = Scheme::ServerSignatures;
 
-		assert_eq!(parse_json(&put, TypeId::of::<()>(), scheme).unwrap(), None);
+		assert_eq!(parse_json(&Method::PUT, b"", TypeId::of::<()>(), scheme).unwrap(), None);
 		assert_eq!(
-			parse_json(&post, TypeId::of::<()>(), scheme).unwrap(),
+			parse_json(&Method::POST, b"", TypeId::of::<()>(), scheme).unwrap(),
 			Some(CanonicalJsonValue::Object(Default::default()))
 		);
 	}
 
 	#[test]
 	fn signed_garbage_body_is_not_json() {
+		let scheme = Scheme::ServerSignatures;
 		for method in [Method::GET, Method::PUT, Method::POST] {
-			for body in ["{", " \t\r\n"] {
-				let request = request(method.clone(), body);
-				let error = parse_json(&request, TypeId::of::<()>(), Scheme::ServerSignatures)
-					.unwrap_err();
+			for body in [b"{".as_slice(), b" \t\r\n"] {
+				let error = parse_json(&method, body, TypeId::of::<()>(), scheme).unwrap_err();
 
 				assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
 				assert_eq!(error.kind(), ErrorKind::NotJson);
 			}
-		}
-	}
-
-	fn request(method: Method, body: &'static str) -> Request {
-		let (parts, ()) = HttpRequest::builder()
-			.method(method)
-			.uri("/")
-			.body(())
-			.unwrap()
-			.into_parts();
-
-		let query = QueryParams {
-			user_id: None,
-			device_id: None,
-			msc3202_device_id: None,
-		};
-
-		Request {
-			cookie: CookieJar::default(),
-			path: Path(PathParams::new()),
-			query,
-			body: Bytes::from_static(body.as_bytes()),
-			parts,
 		}
 	}
 }
