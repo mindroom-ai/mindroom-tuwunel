@@ -441,10 +441,11 @@ mod tests {
 		let budget = Arc::new(BodyBudget::default());
 		let limits = BodyBudgetLimits::from_max_request_size(24 * 1024 * 1024);
 
-		for addresses in [
-			["192.0.2.1", "192.0.2.1", "192.0.2.2"],
-			["2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:3::1"],
-		] {
+		for addresses in [["192.0.2.1", "192.0.2.1", "192.0.2.2"], [
+			"2001:db8:1:2::1",
+			"2001:db8:1:2::2",
+			"2001:db8:1:3::1",
+		]] {
 			let [first, same, other] = addresses.map(|address| address.parse().unwrap());
 			for (class, cap) in [
 				(Anonymous, limits.anonymous_per_source),

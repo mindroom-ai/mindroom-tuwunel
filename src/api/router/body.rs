@@ -90,11 +90,11 @@ impl Handler<(), State> for AnonymousBody {
 		async move {
 			let (parts, body) = request.into_parts();
 			let policy = BodyPolicy::anonymous(&state.server.config.http);
-			let (bytes, _guard) =
-				match read_body_for_request(&state, &parts, body, policy).await {
-					| Ok(collected) => collected,
-					| Err(error) => return error.into_response(),
-				};
+			let (bytes, _guard) = match read_body_for_request(&state, &parts, body, policy).await
+			{
+				| Ok(collected) => collected,
+				| Err(error) => return error.into_response(),
+			};
 			let request = Request::from_parts(parts, Body::from(bytes));
 
 			(self.0)(request, state).await
@@ -159,7 +159,12 @@ fn budget_limits(services: &Services) -> BodyBudgetLimits {
 }
 
 fn source_for_request(services: &Services, parts: &Parts) -> Option<IpAddr> {
-	let source = services.server.config.http.ip_source.unwrap_or_default();
+	let source = services
+		.server
+		.config
+		.http
+		.ip_source
+		.unwrap_or_default();
 
 	rate_limit_ip(parts)
 		.ok()

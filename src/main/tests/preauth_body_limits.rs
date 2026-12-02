@@ -204,7 +204,8 @@ async fn stand_in(State((seen, budget)): State<StandInState>, request: Request) 
 	let body = to_bytes(request.into_body(), LARGE_UPLOAD)
 		.await
 		.unwrap_or_default();
-	seen.send((body, budget.in_flight_authenticated())).ok();
+	seen.send((body, budget.in_flight_authenticated()))
+		.ok();
 
 	StatusCode::OK
 }
