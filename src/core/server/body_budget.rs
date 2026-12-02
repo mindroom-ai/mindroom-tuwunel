@@ -1,10 +1,9 @@
-//! Lock-free accounting for request bodies while they are collected and handled.
+//! Lock-free byte pools and request-scoped ownership of body reservations.
 
 use std::{
-	mem,
 	sync::{
-		Arc,
-		atomic::{AtomicBool, AtomicUsize, Ordering},
+		Arc, Mutex, PoisonError,
+		atomic::{AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
@@ -28,51 +27,58 @@ pub fn anonymous_body_timeout(receive_timeout_secs: u64) -> Duration {
 /// Upper bounds on bytes reserved in each pool, derived from current configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BodyBudgetLimits {
-	/// Total across all requests.
-	pub global: usize,
-	/// Subset reserved by anonymous requests.
+	/// Largest authenticated request eligible to use the small-request headroom.
+	pub small_request_bytes: usize,
+	/// Total for unauthenticated client requests.
 	pub anonymous: usize,
-	/// Subset reserved by federation requests.
+	/// Total for server-signed requests.
 	pub federation: usize,
+	/// Authenticated pool ceiling when admitting a request above the small threshold.
+	pub authenticated_large: usize,
+	/// Authenticated pool ceiling when admitting a request within the small threshold.
+	pub authenticated: usize,
 }
 
 impl BodyBudgetLimits {
 	/// Computes pool limits without scaling the anonymous ceiling with large uploads.
 	#[must_use]
 	pub fn from_max_request_size(max_request_size: usize) -> Self {
-		let global = max_request_size.saturating_mul(4);
+		let anonymous = (64 * MAX_ANONYMOUS_BODY_BYTES).min(max_request_size);
+		let authenticated_large = max_request_size.saturating_mul(4);
 
 		Self {
-			global,
-			anonymous: (64 * MAX_ANONYMOUS_BODY_BYTES).min(global / 4),
-			federation: global / 2,
+			small_request_bytes: MAX_ANONYMOUS_BODY_BYTES.min(max_request_size),
+			anonymous,
+			federation: max_request_size.saturating_mul(2),
+			authenticated_large,
+			authenticated: authenticated_large.saturating_add(anonymous),
 		}
 	}
 }
 
-/// Selects which pools a request must reserve in.
+/// Selects the pool a request must reserve in.
 #[derive(Clone, Copy, Debug)]
 pub enum BodyBudgetClass {
-	/// Authenticated local, appservice or MAS request; uses only the global pool.
+	/// Authenticated local, appservice or MAS request.
 	Authenticated,
-	/// Unauthenticated client request; uses both the anonymous and global pools.
+	/// Unauthenticated client request.
 	Anonymous,
-	/// Server-signed request; uses both the federation and global pools.
+	/// Server-signed request.
 	Federation,
 }
 
-/// Server-wide in-flight body byte counts.
+/// Server-wide in-flight body byte counts in disjoint pools.
 #[derive(Debug, Default)]
 pub struct BodyBudget {
-	global: AtomicUsize,
+	authenticated: AtomicUsize,
 	anonymous: AtomicUsize,
 	federation: AtomicUsize,
 }
 
 impl BodyBudget {
-	/// Reports bytes reserved in the global pool.
+	/// Reports bytes reserved in the authenticated pool.
 	#[must_use]
-	pub fn in_flight_global(&self) -> usize { self.global.load(Ordering::Acquire) }
+	pub fn in_flight_authenticated(&self) -> usize { self.authenticated.load(Ordering::Acquire) }
 
 	/// Reports bytes reserved in the anonymous pool.
 	#[must_use]
@@ -82,11 +88,19 @@ impl BodyBudget {
 	#[must_use]
 	pub fn in_flight_federation(&self) -> usize { self.federation.load(Ordering::Acquire) }
 
-	fn class_pool(&self, class: BodyBudgetClass) -> Option<&AtomicUsize> {
+	/// Reports the sum of independently sampled pool counts, saturating on overflow.
+	#[must_use]
+	pub fn in_flight_total(&self) -> usize {
+		self.in_flight_authenticated()
+			.saturating_add(self.in_flight_anonymous())
+			.saturating_add(self.in_flight_federation())
+	}
+
+	fn pool(&self, class: BodyBudgetClass) -> &AtomicUsize {
 		match class {
-			| BodyBudgetClass::Authenticated => None,
-			| BodyBudgetClass::Anonymous => Some(&self.anonymous),
-			| BodyBudgetClass::Federation => Some(&self.federation),
+			| BodyBudgetClass::Authenticated => &self.authenticated,
+			| BodyBudgetClass::Anonymous => &self.anonymous,
+			| BodyBudgetClass::Federation => &self.federation,
 		}
 	}
 }
@@ -109,72 +123,60 @@ impl BodyBudgetGuard {
 
 	/// Attempts to add bytes to the reservation without waiting for capacity.
 	///
-	/// A failed addition rolls back the new bytes and leaves previous ones held.
+	/// A failed addition leaves previous reservations held. An authenticated
+	/// body that grows beyond the small threshold must fit under the large ceiling.
 	#[must_use]
 	pub fn try_reserve(&mut self, bytes: usize, limits: BodyBudgetLimits) -> bool {
 		if bytes == 0 {
 			return true;
 		}
 
-		let pool = self.budget.class_pool(self.class);
+		let Some(next_reserved) = self.reserved.checked_add(bytes) else { return false };
 		let limit = match self.class {
-			| BodyBudgetClass::Authenticated => limits.global,
+			| BodyBudgetClass::Authenticated if next_reserved > limits.small_request_bytes =>
+				limits.authenticated_large,
+			| BodyBudgetClass::Authenticated => limits.authenticated,
 			| BodyBudgetClass::Anonymous => limits.anonymous,
 			| BodyBudgetClass::Federation => limits.federation,
 		};
 
-		if pool.is_some_and(|pool| !try_add(pool, bytes, limit)) {
+		if self
+			.budget
+			.pool(self.class)
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+				current.checked_add(bytes).filter(|&next| next <= limit)
+			})
+			.is_err()
+		{
 			return false;
 		}
 
-		if !try_add(&self.budget.global, bytes, limits.global) {
-			if let Some(pool) = pool {
-				pool.fetch_sub(bytes, Ordering::AcqRel);
-			}
-
-			return false;
-		}
-
-		// The global counter already holds all of these bytes without overflow.
-		self.reserved = self.reserved.saturating_add(bytes);
+		self.reserved = next_reserved;
 		true
 	}
 
-	/// Hands the current reservation to the request, leaving the budget unchanged.
-	///
-	/// If the request has already ended, the reservation is released instead.
-	///
-	/// # Panics
-	///
-	/// The lease must belong to the same server budget as this reservation.
-	pub fn transfer_to(&mut self, lease: &RequestBodyLease) {
+	/// Hands the reservation to the request, or releases it if the request ended.
+	pub fn transfer_to(self, lease: &RequestBodyLease) {
 		if self.reserved == 0 {
 			return;
 		}
 
-		let slot = &lease.0;
-		assert!(Arc::ptr_eq(&self.budget, &slot.budget), "mismatched request body budgets");
-
-		let bytes = mem::take(&mut self.reserved);
-		slot.held.global.fetch_add(bytes, Ordering::SeqCst);
-		if let Some(pool) = slot.held.class_pool(self.class) {
-			pool.fetch_add(bytes, Ordering::SeqCst);
-		}
-
-		// In the SeqCst order, if this load sees an open slot, the adds
-		// precede the closer's swaps. Otherwise, drain the slot here;
-		// each swap takes its bytes exactly once.
-		if slot.closed.load(Ordering::SeqCst) {
-			slot.release_all();
+		let mut slot = lease.0.lock().unwrap_or_else(PoisonError::into_inner);
+		if let Some(guards) = slot.as_mut() {
+			guards.push(self);
+		} else {
+			drop(slot);
+			drop(self);
 		}
 	}
 }
 
 impl Drop for BodyBudgetGuard {
 	fn drop(&mut self) {
-		release(&self.budget.global, self.reserved);
-		if let Some(pool) = self.budget.class_pool(self.class) {
-			release(pool, self.reserved);
+		if self.reserved != 0 {
+			self.budget
+				.pool(self.class)
+				.fetch_sub(self.reserved, Ordering::AcqRel);
 		}
 	}
 }
@@ -187,61 +189,38 @@ pub struct RequestBodyGuard(Arc<RequestBodySlot>);
 #[derive(Clone, Debug)]
 pub struct RequestBodyLease(Arc<RequestBodySlot>);
 
-#[derive(Debug)]
-struct RequestBodySlot {
-	held: BodyBudget,
-	budget: Arc<BodyBudget>,
-	closed: AtomicBool,
-}
+// Some while the request is open. The lock only coordinates ownership handoff;
+// collecting or releasing bytes never holds it.
+type RequestBodySlot = Mutex<Option<Vec<BodyBudgetGuard>>>;
 
 impl RequestBodyGuard {
-	/// Starts request-scoped accounting with no bytes reserved yet.
+	/// Starts request-scoped accounting with no reservations yet.
 	#[must_use]
-	pub fn new(budget: &Arc<BodyBudget>) -> Self {
-		Self(Arc::new(RequestBodySlot {
-			held: BodyBudget::default(),
-			budget: budget.clone(),
-			closed: AtomicBool::new(false),
-		}))
-	}
+	pub fn new() -> Self { Self(Arc::new(Mutex::new(Some(Vec::new())))) }
 
 	/// Creates a lease to insert into HTTP request extensions.
 	#[must_use]
 	pub fn lease(&self) -> RequestBodyLease { RequestBodyLease(self.0.clone()) }
 }
 
+impl Default for RequestBodyGuard {
+	fn default() -> Self { Self::new() }
+}
+
 impl Drop for RequestBodyGuard {
 	fn drop(&mut self) {
-		self.0.closed.store(true, Ordering::SeqCst);
-		self.0.release_all();
-	}
-}
-
-impl RequestBodySlot {
-	fn release_all(&self) {
-		release(&self.budget.global, self.held.global.swap(0, Ordering::SeqCst));
-		release(&self.budget.anonymous, self.held.anonymous.swap(0, Ordering::SeqCst));
-		release(&self.budget.federation, self.held.federation.swap(0, Ordering::SeqCst));
-	}
-}
-
-fn try_add(counter: &AtomicUsize, bytes: usize, limit: usize) -> bool {
-	counter
-		.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-			current.checked_add(bytes).filter(|&next| next <= limit)
-		})
-		.is_ok()
-}
-
-fn release(counter: &AtomicUsize, bytes: usize) {
-	if bytes != 0 {
-		counter.fetch_sub(bytes, Ordering::AcqRel);
+		let guards = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+		drop(guards);
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	use std::{sync::Arc, thread, time::Duration};
+	use std::{
+		sync::{Arc, Barrier},
+		thread,
+		time::Duration,
+	};
 
 	use super::{
 		BodyBudget,
@@ -249,11 +228,17 @@ mod tests {
 		BodyBudgetGuard, BodyBudgetLimits, RequestBodyGuard, anonymous_body_timeout,
 	};
 
-	const LIMITS: BodyBudgetLimits = BodyBudgetLimits { global: 16, anonymous: 4, federation: 8 };
+	const LIMITS: BodyBudgetLimits = BodyBudgetLimits {
+		small_request_bytes: 2,
+		anonymous: 4,
+		federation: 8,
+		authenticated_large: 16,
+		authenticated: 20,
+	};
 
 	fn counts(budget: &BodyBudget) -> (usize, usize, usize) {
 		(
-			budget.in_flight_global(),
+			budget.in_flight_authenticated(),
 			budget.in_flight_anonymous(),
 			budget.in_flight_federation(),
 		)
@@ -266,16 +251,29 @@ mod tests {
 
 		assert_eq!(
 			limits,
-			BodyBudgetLimits { global: 96 * MIB, anonymous: 4 * MIB, federation: 48 * MIB }
+			BodyBudgetLimits {
+				small_request_bytes: 64 * 1024,
+				anonymous: 4 * MIB,
+				federation: 48 * MIB,
+				authenticated_large: 96 * MIB,
+				authenticated: 100 * MIB,
+			}
 		);
 		assert_eq!(
 			BodyBudgetLimits::from_max_request_size(3),
-			BodyBudgetLimits { global: 12, anonymous: 3, federation: 6 }
+			BodyBudgetLimits {
+				small_request_bytes: 3,
+				anonymous: 3,
+				federation: 6,
+				authenticated_large: 12,
+				authenticated: 15,
+			}
 		);
 
 		let saturated = BodyBudgetLimits::from_max_request_size(usize::MAX);
-		assert_eq!(saturated.global, usize::MAX);
-		assert_eq!(saturated.federation, usize::MAX / 2);
+		assert_eq!(saturated.authenticated_large, usize::MAX);
+		assert_eq!(saturated.authenticated, usize::MAX);
+		assert_eq!(saturated.federation, usize::MAX);
 		assert_eq!(saturated.anonymous, limits.anonymous);
 	}
 
@@ -288,28 +286,50 @@ mod tests {
 	}
 
 	#[test]
-	fn classes_are_isolated_and_global_failure_rolls_back() {
+	fn filling_one_pool_does_not_reduce_the_others() {
 		let budget = Arc::new(BodyBudget::default());
 		let mut anonymous = BodyBudgetGuard::new(&budget, Anonymous);
 		let mut federation = BodyBudgetGuard::new(&budget, Federation);
 		let mut local = BodyBudgetGuard::new(&budget, Authenticated);
 
-		assert!(anonymous.try_reserve(3, LIMITS));
-		assert!(federation.try_reserve(7, LIMITS));
-		assert!(!anonymous.try_reserve(2, LIMITS), "the anonymous pool is capped");
-		assert!(!federation.try_reserve(2, LIMITS), "the federation pool is capped");
-		assert!(local.try_reserve(6, LIMITS), "local traffic can use the remaining bytes");
+		assert!(anonymous.try_reserve(LIMITS.anonymous, LIMITS));
 		assert!(!anonymous.try_reserve(1, LIMITS));
+		assert!(federation.try_reserve(LIMITS.federation, LIMITS));
 		assert!(!federation.try_reserve(1, LIMITS));
-		assert_eq!(counts(&budget), (16, 3, 7), "failed reservations do not leak");
+		assert!(local.try_reserve(LIMITS.authenticated_large, LIMITS));
+		assert!(!local.try_reserve(1, LIMITS));
+		assert_eq!(counts(&budget), (16, 4, 8));
+		assert_eq!(budget.in_flight_total(), 28);
 
-		drop(local);
-		assert!(anonymous.try_reserve(1, LIMITS));
-		assert!(federation.try_reserve(1, LIMITS));
-		assert_eq!(counts(&budget), (12, 4, 8));
-
-		drop((anonymous, federation));
+		drop((local, anonymous, federation));
 		assert_eq!(counts(&budget), (0, 0, 0));
+	}
+
+	#[test]
+	fn small_requests_can_use_headroom_but_cannot_grow_past_the_threshold() {
+		let budget = Arc::new(BodyBudget::default());
+		let uploads = [(); 4].map(|()| {
+			let mut guard = BodyBudgetGuard::new(&budget, Authenticated);
+			assert!(guard.try_reserve(4, LIMITS));
+			guard
+		});
+		assert_eq!(budget.in_flight_authenticated(), LIMITS.authenticated_large);
+
+		let mut next = BodyBudgetGuard::new(&budget, Authenticated);
+		assert!(!next.try_reserve(3, LIMITS), "a large frame cannot use the headroom");
+		assert!(next.try_reserve(2, LIMITS), "a small request may use the headroom");
+		assert!(!next.try_reserve(1, LIMITS), "a growing request must fit the large ceiling");
+
+		let mut small = BodyBudgetGuard::new(&budget, Authenticated);
+		assert!(small.try_reserve(2, LIMITS));
+		assert_eq!(budget.in_flight_authenticated(), LIMITS.authenticated);
+		assert!(!BodyBudgetGuard::new(&budget, Authenticated).try_reserve(1, LIMITS));
+
+		drop(uploads);
+		assert!(next.try_reserve(1, LIMITS), "the large ceiling has room again");
+		assert_eq!(budget.in_flight_authenticated(), 5);
+		drop((next, small));
+		assert_eq!(budget.in_flight_total(), 0);
 	}
 
 	#[test]
@@ -320,29 +340,34 @@ mod tests {
 
 		assert!(guard.try_reserve(usize::MAX, limits));
 		assert!(!guard.try_reserve(1, limits));
+		assert!(!BodyBudgetGuard::new(&budget, Authenticated).try_reserve(1, limits));
 		assert!(guard.try_reserve(0, LIMITS), "zero bytes pass even after a limit shrinks");
 		assert_eq!(counts(&budget), (usize::MAX, 0, 0));
 
-		drop(guard);
+		let mut anonymous = BodyBudgetGuard::new(&budget, Anonymous);
+		assert!(anonymous.try_reserve(1, limits));
+		assert_eq!(budget.in_flight_total(), usize::MAX);
+
+		drop((guard, anonymous));
 		assert_eq!(counts(&budget), (0, 0, 0));
 	}
 
 	#[test]
 	fn lease_holds_all_classes_until_request_ends() {
 		let budget = Arc::new(BodyBudget::default());
-		let request = RequestBodyGuard::new(&budget);
+		let request = RequestBodyGuard::new();
 		let lease = request.lease();
 		let clone = lease.clone();
 
+		BodyBudgetGuard::new(&budget, Anonymous).transfer_to(&lease);
 		for (class, bytes) in [(Anonymous, 4), (Federation, 8), (Authenticated, 4)] {
 			let mut guard = BodyBudgetGuard::new(&budget, class);
 			assert!(guard.try_reserve(bytes, LIMITS));
 			guard.transfer_to(&lease);
-			guard.transfer_to(&lease);
 		}
 
 		drop(lease);
-		assert_eq!(counts(&budget), (16, 4, 8));
+		assert_eq!(counts(&budget), (4, 4, 8));
 		drop(request);
 		assert_eq!(counts(&budget), (0, 0, 0));
 
@@ -350,7 +375,7 @@ mod tests {
 		assert!(late.try_reserve(1, LIMITS));
 		late.transfer_to(&clone);
 		assert_eq!(counts(&budget), (0, 0, 0), "a late transfer releases immediately");
-		drop((late, clone));
+		drop(clone);
 		assert_eq!(counts(&budget), (0, 0, 0));
 	}
 
@@ -368,7 +393,7 @@ mod tests {
 		let winners = contenders.map(|thread| thread.join().unwrap());
 
 		assert_eq!(winners.iter().flatten().count(), 1);
-		assert_eq!(counts(&budget), (4, 4, 0));
+		assert_eq!(counts(&budget), (0, 4, 0));
 		drop(winners);
 		assert_eq!(counts(&budget), (0, 0, 0));
 	}
@@ -377,13 +402,19 @@ mod tests {
 	fn transfers_racing_with_request_drop_do_not_leak() {
 		let budget = Arc::new(BodyBudget::default());
 		for _ in 0..32 {
-			let request = RequestBodyGuard::new(&budget);
+			let request = RequestBodyGuard::new();
 			let lease = request.lease();
 			let mut guard = BodyBudgetGuard::new(&budget, Anonymous);
 			assert!(guard.try_reserve(1, LIMITS));
 
+			let start = Barrier::new(2);
 			thread::scope(|scope| {
-				scope.spawn(move || guard.transfer_to(&lease));
+				let start_transfer = &start;
+				scope.spawn(move || {
+					_ = start_transfer.wait();
+					guard.transfer_to(&lease);
+				});
+				_ = start.wait();
 				drop(request);
 			});
 

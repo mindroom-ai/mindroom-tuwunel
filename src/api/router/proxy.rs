@@ -107,7 +107,7 @@ pub async fn proxy(services: &Services, request: HttpRequest<Body>) -> Result<Re
 				services,
 				&request.parts,
 				raw_body,
-				BodyPolicy::authenticated(services),
+				BodyPolicy::authenticated(&services.server.config.http),
 			)
 			.await?;
 
@@ -120,7 +120,7 @@ pub async fn proxy(services: &Services, request: HttpRequest<Body>) -> Result<Re
 				services,
 				&request.parts,
 				raw_body,
-				BodyPolicy::federation(services),
+				BodyPolicy::federation(&services.server.config.http),
 			)
 			.await?;
 			let signed =

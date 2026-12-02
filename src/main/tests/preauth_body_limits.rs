@@ -4,9 +4,9 @@ use std::{net::TcpListener, str, sync::Arc, time::Duration};
 
 use axum::{
 	Router,
-	body::{Bytes, to_bytes},
+	body::{Body, Bytes, to_bytes},
 	extract::{Request, State},
-	http::StatusCode,
+	http::{HeaderValue, Request as HttpRequest, StatusCode, header::AUTHORIZATION},
 };
 use axum_server::from_tcp;
 use futures::TryFutureExt;
@@ -22,19 +22,27 @@ use tokio::{
 	task::JoinSet,
 	time::{Instant, sleep, timeout},
 };
+use tuwunel_api::router::{read_authenticated_body, read_body};
 use tuwunel_core::{
 	Result, err,
-	ruma::api::appservice::{Registration, RegistrationInit},
+	ruma::{
+		MilliSecondsSinceUnixEpoch,
+		api::{
+			appservice::{Registration, RegistrationInit},
+			error::ErrorKind,
+			federation::authentication::{XMatrix, XMatrixSigningInput},
+		},
+	},
 	server::{BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits},
 };
 use tuwunel_service::Services;
 
 use self::{
-	client::{field, poll_until, register},
+	client::{Client, field, poll_until, register},
 	fixture::boot,
 };
 
-#[expect(dead_code)] // Only registration, readiness and response helpers are used.
+#[expect(dead_code)] // Only part of the client harness is used.
 mod client;
 mod fixture;
 
@@ -74,8 +82,11 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	proxy_bodies(services, base).await?;
 	anonymous_bodies(services, base).await?;
 	appservice_login(services, base).await?;
+	standalone_readers(services).await?;
 	slow_body(services, base).await?;
-	shed_anonymous_body(services, base).await
+	shed_anonymous_body(services, base).await?;
+	authenticated_headroom(services, base).await?;
+	federation_pool_isolation(services, base).await
 }
 
 /// Send only the headers, with no body or write-side EOF to unblock a reader.
@@ -179,7 +190,7 @@ async fn proxy_bodies(services: &Services, base: &str) -> Result {
 			.map_err(|_| err!("the proxy did not forward the request in time"))?
 			.ok_or_else(|| err!("the appservice closed before receiving the request"))?;
 		assert_eq!(forwarded, payload);
-		assert_eq!(services.server.body_budget.in_flight_global(), LARGE_UPLOAD);
+		assert_eq!(services.server.body_budget.in_flight_authenticated(), LARGE_UPLOAD);
 		release.notify_one();
 
 		Ok::<_, tuwunel_core::Error>(())
@@ -252,6 +263,19 @@ async fn appservice_login(services: &Services, base: &str) -> Result {
 	Ok(())
 }
 
+async fn standalone_readers(services: &Services) -> Result {
+	let payload = Bytes::from(vec![b'x'; LARGE_ANONYMOUS_BODY]);
+	let error = read_body(services, Body::from(payload.clone()))
+		.await
+		.unwrap_err();
+	assert_eq!(error.kind(), ErrorKind::TooLarge);
+	let read = read_authenticated_body(services, Body::from(payload.clone())).await?;
+	assert_eq!(read, payload);
+	assert_idle(services);
+
+	Ok(())
+}
+
 async fn slow_body(services: &Services, base: &str) -> Result {
 	let stream = raw_request(base, "POST", LOGIN, "Transfer-Encoding: chunked\r\n").await?;
 	let (reader, mut writer) = stream.into_split();
@@ -291,8 +315,7 @@ async fn slow_body(services: &Services, base: &str) -> Result {
 
 async fn shed_anonymous_body(services: &Services, base: &str) -> Result {
 	let budget = &services.server.body_budget;
-	let limits =
-		BodyBudgetLimits::from_max_request_size(services.server.config.http.max_request_size);
+	let limits = budget_limits(services);
 	let filled = limits.anonymous.saturating_sub(2048);
 	let mut filler = BodyBudgetGuard::new(budget, BodyBudgetClass::Anonymous);
 	assert!(filler.try_reserve(filled, limits));
@@ -306,17 +329,11 @@ async fn shed_anonymous_body(services: &Services, base: &str) -> Result {
 	assert_eq!(matrix_response(response).await?, (429, "M_LIMIT_EXCEEDED".into()));
 	assert_eq!(budget.in_flight_anonymous(), filled);
 
-	let response = http
-		.post(format!("{base}{UPLOAD}"))
-		.bearer_auth(USER_TOKEN)
-		.header("Content-Type", "application/octet-stream")
-		.body(vec![b'x'; LARGE_UPLOAD])
-		.send()
-		.await?;
+	let response = upload(services, base).await?;
 	let uploaded: Value = response.error_for_status()?.json().await?;
 	assert!(field(&uploaded, "content_uri")?.starts_with("mxc://"));
 	assert_eq!(budget.in_flight_anonymous(), filled);
-	assert_eq!(budget.in_flight_global(), filled);
+	assert_eq!(budget.in_flight_total(), filled);
 
 	drop(filler);
 	assert_idle(services);
@@ -324,11 +341,122 @@ async fn shed_anonymous_body(services: &Services, base: &str) -> Result {
 	Ok(())
 }
 
-fn assert_idle(services: &Services) {
+async fn authenticated_headroom(services: &Services, base: &str) -> Result {
 	let budget = &services.server.body_budget;
-	assert_eq!(budget.in_flight_global(), 0);
+	let limits = budget_limits(services);
+	let mut uploads = BodyBudgetGuard::new(budget, BodyBudgetClass::Authenticated);
+	assert!(uploads.try_reserve(limits.authenticated_large, limits));
+
+	let response = upload(services, base).await?;
+	assert_eq!(matrix_response(response).await?, (429, "M_LIMIT_EXCEEDED".into()));
+	small_client_requests(services, base).await?;
+	let response = federation_transaction(services, base, "authenticated-headroom").await?;
+	let status = response.status();
+	let body: Value = response.json().await?;
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert_eq!(budget.in_flight_authenticated(), limits.authenticated_large);
 	assert_eq!(budget.in_flight_anonymous(), 0);
 	assert_eq!(budget.in_flight_federation(), 0);
+
+	drop(uploads);
+	assert_idle(services);
+
+	Ok(())
+}
+
+async fn federation_pool_isolation(services: &Services, base: &str) -> Result {
+	let budget = &services.server.body_budget;
+	let limits = budget_limits(services);
+	let mut federation = BodyBudgetGuard::new(budget, BodyBudgetClass::Federation);
+	assert!(federation.try_reserve(limits.federation, limits));
+
+	let response = federation_transaction(services, base, "federation-full").await?;
+	assert_eq!(matrix_response(response).await?, (429, "M_LIMIT_EXCEEDED".into()));
+	small_client_requests(services, base).await?;
+	assert_eq!(budget.in_flight_total(), limits.federation);
+
+	drop(federation);
+	assert_idle(services);
+
+	Ok(())
+}
+
+async fn small_client_requests(services: &Services, base: &str) -> Result {
+	let client = Client { services, base, token: USER_TOKEN };
+	client.post("keys/query", &json!({"device_keys": {}})).await?;
+
+	// Give the anonymous login-flows request a small body to reserve.
+	let response = services
+		.client
+		.clients
+		.default
+		.get(format!("{base}{LOGIN}"))
+		.json(&json!({}))
+		.send()
+		.await?;
+	let status = response.status();
+	let body: Value = response.json().await?;
+	assert_eq!(status, StatusCode::OK, "{body}");
+
+	Ok(())
+}
+
+async fn upload(services: &Services, base: &str) -> Result<Response> {
+	let response = services
+		.client
+		.clients
+		.default
+		.post(format!("{base}{UPLOAD}"))
+		.bearer_auth(USER_TOKEN)
+		.header("Content-Type", "application/octet-stream")
+		.body(vec![b'x'; LARGE_UPLOAD])
+		.send()
+		.await?;
+
+	Ok(response)
+}
+
+async fn federation_transaction(services: &Services, base: &str, txn: &str) -> Result<Response> {
+	let ours = services.globals.server_name();
+	let uri = format!("{base}/_matrix/federation/v1/send/{txn}");
+	let body = json!({
+		"origin": ours,
+		"origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+		"pdus": [],
+	})
+	.to_string();
+	let request = HttpRequest::builder()
+		.method("PUT")
+		.uri(&uri)
+		.body(body.as_str())?;
+	let input = XMatrixSigningInput::new(
+		ours.to_owned(),
+		ours.to_owned(),
+		services.server_keys.keypair(),
+	);
+	let signature = XMatrix::sign_http_request(&request, input)
+		.map_err(|e| err!("signing the request failed: {e}"))?;
+
+	let response = services
+		.client
+		.clients
+		.default
+		.put(uri)
+		.header(AUTHORIZATION, HeaderValue::from(&signature))
+		.header("Content-Type", "application/json")
+		.body(body)
+		.send()
+		.await?;
+
+	Ok(response)
+}
+
+fn budget_limits(services: &Services) -> BodyBudgetLimits {
+	BodyBudgetLimits::from_max_request_size(services.server.config.http.max_request_size)
+}
+
+fn assert_idle(services: &Services) {
+	assert_eq!(services.server.body_budget.in_flight_total(), 0);
 }
 
 async fn heads_only(base: &str, method: &str, path: &str, auth: &str) -> Result<(u16, String)> {

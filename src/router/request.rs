@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::{
 	convert::Infallible,
 	fmt::Debug,
@@ -6,14 +9,12 @@ use std::{
 };
 
 use axum::{
+	body::HttpBody as _,
 	extract::{MatchedPath, Request},
 	response::{IntoResponse, Response},
 };
 use futures::FutureExt;
-use http::{
-	Method, StatusCode, Uri,
-	header::{CONTENT_LENGTH, TRANSFER_ENCODING},
-};
+use http::{Method, StatusCode, Uri};
 use ruma::api::error::ErrorKind;
 use tokio::{sync::Notify, task, time::sleep};
 use tower::{Service, ServiceExt};
@@ -138,12 +139,13 @@ where
 		task = %task::id(),
 	)
 )]
+#[cfg_attr(not(debug_assertions), expect(unused_variables))]
 async fn execute<S>(
 	// we made a safety contract that Services will not go out of scope
 	// during the request; this ensures a reference is accounted for at
 	// the base frame of the task regardless of its detachment.
 	services: &Arc<Services>,
-	mut req: Request,
+	req: Request,
 	inner: S,
 	parent: &Span,
 ) -> Response
@@ -170,8 +172,17 @@ where
 			.fetch_sub(1, Ordering::Relaxed);
 	}};
 
-	let body_guard = may_have_body(&req).then(|| {
-		let guard = RequestBodyGuard::new(&services.server.body_budget);
+	dispatch(req, inner).await
+}
+
+async fn dispatch<S>(mut req: Request, inner: S) -> Response
+where
+	S: Service<Request, Error = Infallible>,
+	S::Response: IntoResponse,
+{
+	// HTTP/2 can carry DATA without Content-Length or Transfer-Encoding.
+	let body_guard = (!req.body().is_end_stream()).then(|| {
+		let guard = RequestBodyGuard::new();
 		req.extensions_mut().insert(guard.lease());
 		guard
 	});
@@ -180,12 +191,6 @@ where
 	drop(body_guard);
 
 	response
-}
-
-fn may_have_body(req: &Request) -> bool {
-	matches!(*req.method(), Method::POST | Method::PUT | Method::DELETE | Method::PATCH)
-		|| req.headers().contains_key(CONTENT_LENGTH)
-		|| req.headers().contains_key(TRANSFER_ENCODING)
 }
 
 fn handle_result(

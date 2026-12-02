@@ -11,7 +11,7 @@ use ruma::api::error::{ErrorKind, LimitExceededErrorData};
 use tokio::time::timeout;
 use tower_http::timeout::TimeoutError;
 use tuwunel_core::{
-	Error, Result, err,
+	Error, Result, config::Http, err,
 	server::{
 		BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits, MAX_ANONYMOUS_BODY_BYTES,
 		RequestBodyLease, anonymous_body_timeout,
@@ -27,17 +27,15 @@ pub(super) struct BodyPolicy {
 }
 
 impl BodyPolicy {
-	pub(super) fn authenticated(services: &Services) -> Self {
+	pub(super) fn authenticated(http: &Http) -> Self {
 		Self {
-			max_bytes: services.server.config.http.max_request_size,
+			max_bytes: http.max_request_size,
 			class: BodyBudgetClass::Authenticated,
 			timeout: None,
 		}
 	}
 
-	pub(super) fn anonymous(services: &Services) -> Self {
-		let http = &services.server.config.http;
-
+	pub(super) fn anonymous(http: &Http) -> Self {
 		Self {
 			max_bytes: MAX_ANONYMOUS_BODY_BYTES.min(http.max_request_size),
 			class: BodyBudgetClass::Anonymous,
@@ -45,8 +43,12 @@ impl BodyPolicy {
 		}
 	}
 
-	pub(super) fn federation(services: &Services) -> Self {
-		Self { class: BodyBudgetClass::Federation, ..Self::authenticated(services) }
+	pub(super) fn federation(http: &Http) -> Self {
+		Self {
+			max_bytes: http.max_request_size,
+			class: BodyBudgetClass::Federation,
+			timeout: Some(Duration::from_secs(http.receive_timeout)),
+		}
 	}
 }
 
@@ -57,7 +59,7 @@ pub(super) async fn read_body_for_request(
 	policy: BodyPolicy,
 ) -> Result<(Bytes, Option<BodyBudgetGuard>)> {
 	let limits = budget_limits(services);
-	let (bytes, mut guard) =
+	let (bytes, guard) =
 		read(&services.server.body_budget, limits, Some(&parts.headers), body, policy).await?;
 
 	if let Some(lease) = parts.extensions.get::<RequestBodyLease>() {
@@ -68,16 +70,13 @@ pub(super) async fn read_body_for_request(
 	}
 }
 
-pub(super) async fn read_body_unattached(services: &Services, body: Body) -> Result<Bytes> {
+pub(super) async fn read_body_unattached(
+	services: &Services,
+	body: Body,
+	policy: BodyPolicy,
+) -> Result<Bytes> {
 	let limits = budget_limits(services);
-	let (bytes, _guard) = read(
-		&services.server.body_budget,
-		limits,
-		None,
-		body,
-		BodyPolicy::authenticated(services),
-	)
-	.await?;
+	let (bytes, _guard) = read(&services.server.body_budget, limits, None, body, policy).await?;
 
 	Ok(bytes)
 }
@@ -211,11 +210,23 @@ mod tests {
 	use hyper::body::Frame;
 	use ruma::api::error::ErrorKind;
 	use tower_http::timeout::TimeoutBody;
-	use tuwunel_core::server::{BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits};
+	use tuwunel_core::{
+		config::Http,
+		server::{
+			BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits,
+			MAX_ANONYMOUS_BODY_BYTES,
+		},
+	};
 
 	use super::{BodyPolicy, check_content_length, read};
 
-	const LIMITS: BodyBudgetLimits = BodyBudgetLimits { global: 16, anonymous: 8, federation: 8 };
+	const LIMITS: BodyBudgetLimits = BodyBudgetLimits {
+		small_request_bytes: 4,
+		anonymous: 8,
+		federation: 16,
+		authenticated_large: 32,
+		authenticated: 40,
+	};
 
 	fn policy(max_bytes: usize) -> BodyPolicy {
 		BodyPolicy { max_bytes, class: BodyBudgetClass::Anonymous, timeout: None }
@@ -261,10 +272,10 @@ mod tests {
 		assert_eq!(bytes, source);
 		assert_eq!(bytes.as_ptr(), source.as_ptr());
 		assert_eq!(budget.in_flight_anonymous(), 4);
-		assert_eq!(budget.in_flight_global(), 4);
+		assert_eq!(budget.in_flight_total(), 4);
 
 		drop(guard);
-		assert_eq!(budget.in_flight_global(), 0);
+		assert_eq!(budget.in_flight_total(), 0);
 		assert_eq!(budget.in_flight_anonymous(), 0);
 	}
 
@@ -276,9 +287,9 @@ mod tests {
 		let (bytes, guard) = read(&budget, LIMITS, None, body, policy(6)).await.unwrap();
 
 		assert_eq!(bytes.as_ref(), b"abcdef");
-		assert_eq!(budget.in_flight_global(), 6);
+		assert_eq!(budget.in_flight_total(), 6);
 		drop(guard);
-		assert_eq!(budget.in_flight_global(), 0);
+		assert_eq!(budget.in_flight_total(), 0);
 	}
 
 	#[tokio::test]
@@ -293,7 +304,7 @@ mod tests {
 			.unwrap_err();
 
 		assert_eq!(error.kind(), ErrorKind::TooLarge);
-		assert_eq!(budget.in_flight_global(), 0);
+		assert_eq!(budget.in_flight_total(), 0);
 		assert_eq!(budget.in_flight_anonymous(), 0);
 	}
 
@@ -310,7 +321,7 @@ mod tests {
 			error.kind(),
 			ErrorKind::LimitExceeded(data) if data.retry_after.is_none()
 		));
-		assert_eq!(budget.in_flight_global(), 5);
+		assert_eq!(budget.in_flight_total(), 5);
 		assert_eq!(budget.in_flight_anonymous(), 5);
 	}
 
@@ -328,25 +339,68 @@ mod tests {
 			let error = read(&budget, LIMITS, None, body, policy(8)).await.unwrap_err();
 			assert_eq!(error.status_code(), status);
 			assert_eq!(error.kind(), kind);
-			assert_eq!(budget.in_flight_global(), 0);
+			assert_eq!(budget.in_flight_total(), 0);
 			assert_eq!(budget.in_flight_anonymous(), 0);
 		}
 	}
 
 	#[tokio::test]
-	async fn deadline_releases_bytes_from_a_stalled_read() {
+	async fn federation_deadline_releases_bytes_from_a_stalled_read() {
 		let budget = Arc::new(BodyBudget::default());
+		let http = Http {
+			max_request_size: 8,
+			receive_timeout: 5,
+			..Http::default()
+		};
+		let policy = BodyPolicy::federation(&http);
+		assert_eq!(policy.timeout, Some(Duration::from_secs(5)));
+		assert_eq!(policy.max_bytes, 8);
+		assert!(matches!(policy.class, BodyBudgetClass::Federation));
+
+		let http = Http { receive_timeout: 0, ..http };
 		let body = Body::from_stream(
 			stream::iter([Ok::<_, io::Error>(Bytes::from_static(b"data"))])
 				.chain(stream::pending()),
 		);
-		let policy = BodyPolicy { timeout: Some(Duration::ZERO), ..policy(8) };
-		let error = read(&budget, LIMITS, None, body, policy).await.unwrap_err();
+		let error = read(&budget, LIMITS, None, body, BodyPolicy::federation(&http))
+			.await
+			.unwrap_err();
 
 		assert_eq!(error.status_code(), StatusCode::REQUEST_TIMEOUT);
 		assert_eq!(error.kind(), ErrorKind::Unknown);
-		assert_eq!(budget.in_flight_global(), 0);
+		assert_eq!(budget.in_flight_total(), 0);
+	}
+
+	#[tokio::test]
+	async fn standalone_policies_distinguish_anonymous_and_authenticated_bodies() {
+		let budget = Arc::new(BodyBudget::default());
+		let http = Http::default();
+		let limits = BodyBudgetLimits::from_max_request_size(http.max_request_size);
+		let payload = Bytes::from(vec![b'x'; MAX_ANONYMOUS_BODY_BYTES + 1]);
+
+		let policy = BodyPolicy::anonymous(&http);
+		assert_eq!(policy.timeout, Some(Duration::from_secs(15)));
+		let error = read(&budget, limits, None, Body::from(payload.clone()), policy)
+			.await
+			.unwrap_err();
+		assert_eq!(error.kind(), ErrorKind::TooLarge);
+		assert_eq!(budget.in_flight_total(), 0);
+		let (bytes, guard) = read(&budget, limits, None, Body::from("data"), policy)
+			.await
+			.unwrap();
+		assert_eq!(budget.in_flight_anonymous(), bytes.len());
+		drop(guard);
+
+		let policy = BodyPolicy::authenticated(&http);
+		assert_eq!(policy.timeout, None);
+		let (bytes, guard) = read(&budget, limits, None, Body::from(payload.clone()), policy)
+			.await
+			.unwrap();
+		assert_eq!(bytes, payload);
+		assert_eq!(budget.in_flight_authenticated(), payload.len());
 		assert_eq!(budget.in_flight_anonymous(), 0);
+		drop(guard);
+		assert_eq!(budget.in_flight_total(), 0);
 	}
 
 	fn stalled() -> Body { Body::from_stream(stream::pending::<Result<Bytes, io::Error>>()) }

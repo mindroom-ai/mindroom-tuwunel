@@ -160,7 +160,7 @@ where
 				services,
 				&request.parts,
 				raw_body,
-				BodyPolicy::federation(services),
+				BodyPolicy::federation(&services.server.config.http),
 			)
 			.await?;
 			let json_body = parse_json(&request.parts.method, &body, route, scheme)?;
@@ -178,9 +178,9 @@ where
 					.get::<MasAuthenticated>()
 					.is_none();
 			let policy = if anonymous {
-				BodyPolicy::anonymous(services)
+				BodyPolicy::anonymous(&services.server.config.http)
 			} else {
-				BodyPolicy::authenticated(services)
+				BodyPolicy::authenticated(&services.server.config.http)
 			};
 			let (body, guard) =
 				read_body_for_request(services, &request.parts, raw_body, policy).await?;

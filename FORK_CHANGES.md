@@ -632,22 +632,32 @@ the same bug. Files: `src/api/router/args.rs`, `src/api/router.rs`,
 
 ### Request bodies have admission limits before collection
 
-Client routes authenticate access tokens and check admin permissions before
-reading the body. Federation routes check the X-Matrix header and resolve
-its signing key before reading, then verify the signature over the body.
-These rules also apply to appservice proxy requests. The Matrix body
-extractor caps anonymous bodies at 64 KiB and answers 408 if reading takes
-longer than one fifth of `http.receive_timeout` (15 seconds by default),
+The Matrix body extractor authenticates client requests before reading and
+checks admin permissions first on `ArgsAdmin` routes. A valid appservice
+token counts as authenticated even on a route that does not require a token.
+Federation checks the X-Matrix header and resolves the signing key before
+reading, then verifies the signature over the body. The appservice proxy
+uses the same authentication order.
+
+Anonymous bodies are capped at 64 KiB and must finish reading within one
+fifth of `http.receive_timeout` (15 seconds by default). Federation bodies
+must finish reading within the full receive timeout (75 seconds by default),
 even if data keeps arriving. Standard form and JSON extractors also default
-to 64 KiB, while authenticated Matrix and federation requests can still read
-up to `http.max_request_size`. Bytes collected by the Matrix extractor and
-proxy count towards an in-flight budget until the handler returns: 96 MiB
-total, including up to 48 MiB for federation and 4 MiB for anonymous
-requests by default. A full pool answers 429 `M_LIMIT_EXCEEDED` without
-waiting for another request to finish. This counts body bytes, not the
-memory used by parsed bodies or handler state.
+to 64 KiB. The standalone `read_body` helper uses the anonymous policy;
+callers that authenticate first, such as the LiveKit webhook, can opt into
+`read_authenticated_body`. Authenticated and federation requests still
+have a per-request limit of `http.max_request_size`.
+
+Bytes collected by the Matrix extractor or proxy count until the handler
+returns. The anonymous, federation and authenticated pools are independent:
+by default they allow 4 MiB, 48 MiB and 100 MiB respectively. Only
+authenticated bodies of at most 64 KiB can use the last 4 MiB of the
+authenticated pool, so large uploads cannot use up that headroom. A full
+pool answers 429 `M_LIMIT_EXCEEDED` without waiting. The budget counts body
+bytes, not the memory used by parsed bodies or handler state.
 Files: `src/core/server/body_budget.rs`, `src/api/router/{body,args,proxy,request}.rs`,
-`src/router/{layers,request}.rs`; test in `src/main/tests/preauth_body_limits.rs`.
+`src/api/client/rtc/livekit_webhook.rs`, `src/router/{layers,request}.rs`;
+test in `src/main/tests/preauth_body_limits.rs`.
 
 ### Missing-event and state id answers are read up to a limit
 

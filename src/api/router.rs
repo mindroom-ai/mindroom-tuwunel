@@ -20,7 +20,7 @@ pub use self::{
 	handler::{RouterExt, RumaHandler},
 	html::ACCOUNT_HEAD,
 	proxy::proxy,
-	request::read_body,
+	request::{read_authenticated_body, read_body},
 	response::RumaResponse,
 	state::State,
 };

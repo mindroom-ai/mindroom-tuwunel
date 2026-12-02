@@ -8,6 +8,8 @@ use serde::Deserialize;
 use tuwunel_core::{Result, err, smallstr::SmallString, smallvec::SmallVec};
 use tuwunel_service::Services;
 
+use super::body::{BodyPolicy, read_body_unattached};
+
 #[derive(Debug, Deserialize)]
 pub(super) struct QueryParams {
 	pub(super) user_id: Option<UserId>,
@@ -66,11 +68,21 @@ pub(super) fn from_parts(parts: Parts, path: Path<PathParams>) -> Result<Request
 	Ok(Request { cookie, path, query, parts })
 }
 
-/// Reads a request body up to the configured request size.
+/// Reads a body using the anonymous size limit and total read deadline.
 ///
-/// A longer body is refused as too large. Without a request lease, the byte
-/// reservation is held only while collecting the body.
+/// This standalone helper reserves bytes only while collecting.
 #[tracing::instrument(level = "trace", skip_all, err(level = "debug"))]
 pub async fn read_body(services: &Services, body: Body) -> Result<Bytes> {
-	super::body::read_body_unattached(services, body).await
+	let policy = BodyPolicy::anonymous(&services.server.config.http);
+	read_body_unattached(services, body, policy).await
+}
+
+/// Reads a body up to the configured request size after independent authentication.
+///
+/// Callers must authenticate before polling this future. This standalone helper
+/// reserves bytes only while collecting.
+#[tracing::instrument(level = "trace", skip_all, err(level = "debug"))]
+pub async fn read_authenticated_body(services: &Services, body: Body) -> Result<Bytes> {
+	let policy = BodyPolicy::authenticated(&services.server.config.http);
+	read_body_unattached(services, body, policy).await
 }
