@@ -198,10 +198,9 @@ async fn proxy_bodies(services: &Services, base: &str) -> Result {
 	Ok(())
 }
 
-async fn stand_in(
-	State((seen, budget)): State<(UnboundedSender<(Bytes, usize)>, Arc<BodyBudget>)>,
-	request: Request,
-) -> StatusCode {
+type StandInState = (UnboundedSender<(Bytes, usize)>, Arc<BodyBudget>);
+
+async fn stand_in(State((seen, budget)): State<StandInState>, request: Request) -> StatusCode {
 	let body = to_bytes(request.into_body(), LARGE_UPLOAD)
 		.await
 		.unwrap_or_default();
