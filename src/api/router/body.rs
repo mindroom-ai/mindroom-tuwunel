@@ -61,22 +61,33 @@ impl BodyPolicy {
 	}
 }
 
-/// Applies anonymous body admission before a public form or JSON extractor.
-#[derive(Clone, Copy)]
-pub struct AnonymousBody<H>(pub H);
+/// A handler that applies anonymous body admission before extraction.
+#[derive(Clone)]
+pub struct AnonymousBody(Arc<BodyHandler>);
 
-impl<H, T> Handler<T, State> for AnonymousBody<H>
+type BodyHandler = dyn Fn(Request<Body>, State) -> BoxFuture<'static, Response> + Send + Sync;
+
+/// Wraps a handler without exposing its extractor tuple to route registration.
+#[must_use]
+pub fn anonymous_body<H, T>(handler: H) -> AnonymousBody
 where
 	H: Handler<T, State>,
+	T: 'static,
 {
+	let call = move |request, state| handler.clone().call(request, state).boxed();
+
+	AnonymousBody(Arc::new(call))
+}
+
+impl Handler<(), State> for AnonymousBody {
 	type Future = BoxFuture<'static, Response>;
 
 	fn call(self, request: Request<Body>, state: State) -> Self::Future {
-		async move {
-			if request.body().is_end_stream() {
-				return self.0.call(request, state).await;
-			}
+		if request.body().is_end_stream() {
+			return (self.0)(request, state);
+		}
 
+		async move {
 			let (parts, body) = request.into_parts();
 			let policy = BodyPolicy::anonymous(&state.server.config.http);
 			let (bytes, _guard) =
@@ -86,7 +97,7 @@ where
 				};
 			let request = Request::from_parts(parts, Body::from(bytes));
 
-			self.0.call(request, state).await
+			(self.0)(request, state).await
 		}
 		.boxed()
 	}

@@ -16,7 +16,7 @@ pub use self::auth::jwt::validate_user;
 pub use self::{
 	args::{Args as Ruma, ArgsAdmin as RumaAdmin, MasAuthenticated},
 	auth::{admin::require_admin, auth_uiaa},
-	body::{AnonymousBody, read_anonymous_body},
+	body::{AnonymousBody, anonymous_body, read_anonymous_body},
 	client_ip::{ClientIp, RateLimitIp},
 	handler::{RouterExt, RumaHandler},
 	html::ACCOUNT_HEAD,

@@ -11,7 +11,7 @@ use ruma::api::{
 	path_builder::PathBuilder,
 };
 use tower_http::set_header::SetResponseHeaderLayer;
-use tuwunel_api::router::{AnonymousBody, RouterExt};
+use tuwunel_api::router::{RouterExt, anonymous_body};
 use tuwunel_core::{
 	Server,
 	config::{LEGACY_SSO_CALLBACK_PATH, SSO_CALLBACK_PATH},
@@ -87,7 +87,7 @@ fn register_client_auth_routes(router: Router<State>) -> Router<State> {
 		.ruma_route(&client::login_token_route)
 		.route(
 			"/_matrix/client/unstable/org.mindroom.login/apple",
-			post(AnonymousBody(client::native_apple_login_route)),
+			post(anonymous_body(client::native_apple_login_route)),
 		)
 		.ruma_route(&client::refresh_token_route)
 		.ruma_route(&client::sso_login_route)
@@ -348,7 +348,7 @@ fn register_client_misc_routes(router: Router<State>) -> Router<State> {
 		.route(
 			"/_tuwunel/3pid/email/validate",
 			get(client::get_email_validate_route)
-				.post(AnonymousBody(client::post_email_validate_route)),
+				.post(anonymous_body(client::post_email_validate_route)),
 		)
 }
 
