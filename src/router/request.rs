@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::{
 	convert::Infallible,
 	fmt::Debug,
@@ -6,6 +9,7 @@ use std::{
 };
 
 use axum::{
+	body::HttpBody as _,
 	extract::{MatchedPath, Request},
 	response::{IntoResponse, Response},
 };
@@ -16,7 +20,8 @@ use tokio::{sync::Notify, task, time::sleep};
 use tower::{Service, ServiceExt};
 use tracing::{Span, field::Empty};
 use tuwunel_core::{
-	Error, Result, debug, debug_error, debug_warn, defer, error, trace, utils::SanitizedUri,
+	Error, Result, debug, debug_error, debug_warn, defer, error, server::RequestBodyGuard, trace,
+	utils::SanitizedUri,
 };
 use tuwunel_service::Services;
 
@@ -167,10 +172,28 @@ where
 			.fetch_sub(1, Ordering::Relaxed);
 	}};
 
-	inner
+	dispatch(req, inner).await
+}
+
+async fn dispatch<S>(mut req: Request, inner: S) -> Response
+where
+	S: Service<Request, Error = Infallible>,
+	S::Response: IntoResponse,
+{
+	// HTTP/2 can carry DATA without Content-Length or Transfer-Encoding.
+	let body_guard = (!req.body().is_end_stream()).then(|| {
+		let guard = RequestBodyGuard::new();
+		req.extensions_mut().insert(guard.lease());
+		guard
+	});
+
+	let response = inner
 		.oneshot(req)
 		.map(IntoResponse::into_response)
-		.await
+		.await;
+	drop(body_guard);
+
+	response
 }
 
 fn handle_result(

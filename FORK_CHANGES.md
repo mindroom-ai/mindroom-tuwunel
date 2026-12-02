@@ -643,11 +643,50 @@ the same bug.
 `put_msc4388_route` also checks the token limit before parsing. Its raw PUT
 body limit is six times the allowed payload size (up to 4,096 bytes) to
 account for JSON escaping, plus 4,096 bytes for the envelope, without
-exceeding `max_request_size`. A recorded transaction still replays without
-reading its body. Files: `src/api/router/args.rs`, `src/api/router.rs`,
+exceeding `max_request_size`. The PUT uses anonymous body admission, but a
+recorded transaction still replays without reading its body or reserving bytes.
+Files: `src/api/router/args.rs`, `src/api/router.rs`,
 `src/api/mas/mod.rs`, `src/api/client/rendezvous/msc4388/{mod.rs,put.rs}`;
 tests in `src/api/client/rendezvous/msc4388/tests.rs` and
 `src/main/tests/{client_body_after_auth.rs,rendezvous_msc4388.rs}`.
+
+### Request bodies have admission limits before collection
+
+The Matrix body extractor authenticates client requests before reading and
+checks admin permissions first on `ArgsAdmin` routes. A valid appservice
+token counts as authenticated even on a route that does not require a token.
+Federation checks the X-Matrix header and origin first, then rejects a body
+whose declared or minimum known length exceeds the limit without fetching the
+signing key. Otherwise it resolves the key before reading and verifies the
+signature over the body. The appservice proxy uses the same order.
+
+Anonymous bodies are capped at 64 KiB and must finish reading within one
+fifth of `http.receive_timeout` (15 seconds by default). Federation bodies
+must finish reading within the full receive timeout (75 seconds by default),
+even if data keeps arriving. Email validation, native Apple login, OIDC
+form and JSON submissions, and legacy rendezvous also use anonymous body
+admission, as do unrecorded MSC4388 PUTs. Endpoint-specific lower size
+limits still apply. The LiveKit webhook uses authenticated admission after
+its token verifies. Authenticated and federation bodies still have a
+per-request limit of `http.max_request_size`.
+
+There are three independent pools: anonymous, federation, and authenticated.
+The anonymous pool allows 4 MiB plus 1 MiB of headroom for bodies up to
+4 KiB. The federation and authenticated pools each allow four times
+`http.max_request_size` (96 MiB by default) plus 4 MiB of headroom for
+bodies up to 64 KiB. Bodies known to exceed the small-request threshold
+cannot use the headroom even for their first frame. Streaming bodies stop
+qualifying once they grow past the threshold.
+
+An exhausted pool answers 429 (`M_LIMIT_EXCEEDED` with a one-second retry
+delay for Matrix, `slow_down` for OAuth/OIDC API responses). OAuth/OIDC API
+body size, timeout, and stream read errors use `invalid_request`. Request
+leases keep the raw bytes counted until the handler returns; the budget does
+not count parsed bodies or handler state.
+Files: `src/core/server/body_budget.rs`, `src/api/router/{body,args,proxy,request}.rs`,
+`src/api/client/{routes.rs,rtc/livekit_webhook.rs,rendezvous/}`,
+`src/api/oidc/{routes,userinfo}.rs`, `src/router/{layers,request}.rs`;
+test in `src/main/tests/preauth_body_limits.rs`.
 
 ### Missing-event and state id answers are read up to a limit
 

@@ -1,5 +1,6 @@
 mod args;
 pub(crate) mod auth;
+mod body;
 mod client_ip;
 mod handler;
 mod html;
@@ -15,11 +16,14 @@ pub use self::auth::jwt::validate_user;
 pub use self::{
 	args::{Args as Ruma, ArgsAdmin as RumaAdmin, MasAuthenticated, check_anonymous_json_tokens},
 	auth::{admin::require_admin, auth_uiaa},
+	body::{
+		AnonymousBody, anonymous_body, anonymous_body_with_error, read_anonymous_body,
+		read_authenticated_body,
+	},
 	client_ip::{ClientIp, RateLimitIp},
 	handler::{RouterExt, RumaHandler},
 	html::ACCOUNT_HEAD,
 	proxy::proxy,
-	request::read_body,
 	response::RumaResponse,
 	state::State,
 };

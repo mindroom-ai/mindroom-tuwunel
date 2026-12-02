@@ -3,7 +3,7 @@ use futures::TryFutureExt;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName};
 use tuwunel_core::Result;
 
-use crate::router::read_body;
+use crate::router::read_authenticated_body;
 
 type Answer = ([(HeaderName, &'static str); 1], &'static str);
 
@@ -25,7 +25,10 @@ pub(crate) async fn livekit_webhook_route(
 
 	services
 		.livekit
-		.webhook(parts.headers.get(AUTHORIZATION), read_body(&services, body))
+		.webhook(
+			parts.headers.get(AUTHORIZATION),
+			read_authenticated_body(&services, &parts, body),
+		)
 		.map_ok(|()| ANSWER)
 		.await
 }

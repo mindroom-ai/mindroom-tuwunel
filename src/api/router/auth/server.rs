@@ -85,17 +85,22 @@ pub(super) fn auth_server(
 	})
 }
 
-/// Resolves the signing key named by the request's X-Matrix header.
-///
-/// Extraction awaits this before parsing the body, so a slow key fetch holds
-/// only the raw body, and keeps the result for [`auth_server`].
-pub(in crate::router) async fn origin_key(
+/// Checks the X-Matrix header and origin without fetching a key.
+pub(in crate::router) async fn check_origin_header(
 	services: &Services,
 	request: &mut Request,
-) -> Result<(XMatrix, VerifyKey)> {
+) -> Result<XMatrix> {
 	let x_matrix = parse_x_matrix(request).await?;
 	auth_server_checks(services, &x_matrix)?;
 
+	Ok(x_matrix)
+}
+
+/// Resolves the signing key for [`auth_server`] before reading the body.
+pub(in crate::router) async fn fetch_origin_key(
+	services: &Services,
+	x_matrix: XMatrix,
+) -> Result<(XMatrix, VerifyKey)> {
 	let key = services
 		.server_keys
 		.get_verify_key(&x_matrix.origin, &x_matrix.key)

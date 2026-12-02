@@ -1,5 +1,5 @@
 use axum::{
-	Json, RequestPartsExt, body,
+	Json, RequestPartsExt,
 	body::Body,
 	extract::{Request, State},
 	http::Method,
@@ -13,6 +13,7 @@ use futures::future::join;
 use http::{HeaderValue, Response, StatusCode, header};
 use serde::Deserialize;
 use serde_json::json;
+use tuwunel_api::router::read_anonymous_body;
 use tuwunel_core::{Err, Result, err, utils::TryFutureExtExt};
 use tuwunel_service::Services;
 
@@ -31,8 +32,18 @@ pub(crate) async fn userinfo_route(
 		.await
 		.unwrap_or_else(|e| {
 			let status = e.status_code();
-			let msg = e.sanitized_message();
-			let mut resp = oauth_error(status, "invalid_token", &msg);
+			let code = match status {
+				| StatusCode::TOO_MANY_REQUESTS => "slow_down",
+				| StatusCode::BAD_REQUEST
+				| StatusCode::PAYLOAD_TOO_LARGE
+				| StatusCode::REQUEST_TIMEOUT => "invalid_request",
+				| _ => "invalid_token",
+			};
+			let mut resp = oauth_error(status, code, &e.sanitized_message());
+			if code != "invalid_token" {
+				resp.headers_mut()
+					.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+			}
 
 			// RFC 6750 §3: include WWW-Authenticate on 401 responses.
 			if status == StatusCode::UNAUTHORIZED {
@@ -57,16 +68,12 @@ async fn userinfo_inner(services: &Services, request: Request) -> Result<Respons
 		b.token().to_owned()
 	} else if parts.method == Method::POST {
 		// RFC 6750 §2.2: POST body may carry access_token as form parameter.
-		let bytes = body::to_bytes(body, 8192)
-			.await
-			.map_err(|_| err!(Request(BadJson("Failed to read request body"))))?;
+		let bytes = read_anonymous_body(services, &parts, body, 8192).await?;
 
 		serde_html_form::from_bytes::<AccessTokenForm>(&bytes)
 			.ok()
 			.and_then(|f| f.access_token)
-			.ok_or_else(|| {
-				tuwunel_core::err!(Request(MissingToken("No access token provided")))
-			})?
+			.ok_or_else(|| err!(Request(MissingToken("No access token provided"))))?
 	} else {
 		return Err!(Request(MissingToken("No access token provided")));
 	};

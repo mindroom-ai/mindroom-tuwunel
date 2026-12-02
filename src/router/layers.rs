@@ -42,7 +42,8 @@ use tower_http::{
 use tracing::Level;
 use tuwunel_api::router::{ConfiguredIpSource, TrustedPeerSubnets, state::Guard};
 use tuwunel_core::{
-	Result, Server, config::IpSource, debug, error, utils::content_disposition::content_type_is,
+	Result, Server, config::IpSource, debug, error, server::anonymous_body_limit,
+	utils::content_disposition::content_type_is,
 };
 use tuwunel_service::Services;
 
@@ -128,7 +129,7 @@ pub(crate) fn build(services: &Arc<Services>) -> Result<(Router, Guard)> {
 		))
 		.layer(html_layer())
 		.layer(cors_layer(server))
-		.layer(body_limit_layer(server))
+		.layer(body_limit_layer(server.config.http.max_request_size))
 		.layer(CatchPanicLayer::custom(move |panic| catch_panic(panic, services_.clone())));
 
 	let (router, guard) = router::build(services);
@@ -260,8 +261,8 @@ fn cors_layer(server: &Server) -> CorsLayer {
 		.allow_origin(allow_origin)
 }
 
-fn body_limit_layer(server: &Server) -> DefaultBodyLimit {
-	DefaultBodyLimit::max(server.config.http.max_request_size)
+fn body_limit_layer(max_request_size: usize) -> DefaultBodyLimit {
+	DefaultBodyLimit::max(anonymous_body_limit(max_request_size))
 }
 
 fn trusted_peer_subnets_layer(

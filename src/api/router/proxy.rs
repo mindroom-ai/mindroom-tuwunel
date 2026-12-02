@@ -7,7 +7,6 @@
 use std::any::TypeId;
 
 use axum::{
-	RequestExt,
 	body::Body,
 	extract::Path,
 	response::{IntoResponse, Response},
@@ -40,8 +39,9 @@ use tuwunel_service::{
 use url::form_urlencoded::parse as parse_query;
 
 use super::{
-	args::{parse_json, record_auth_context, serialize_body},
-	auth::{Auth, AuthDispatch, Scheme, auth, origin_key},
+	args::{authenticate, read_signed, serialize_body},
+	auth::Auth,
+	body::{BodyPolicy, read_body_for_request},
 	request::{PathParams, Request, from_parts},
 };
 
@@ -96,15 +96,40 @@ pub async fn proxy(services: &Services, request: HttpRequest<Body>) -> Result<Re
 		return Err!(Request(InvalidParam("Proxied path is not a plain path.")));
 	}
 
-	let (parts, body) = request.with_limited_body().into_parts();
-	let request = from_parts(services, parts, body, Path(PathParams::new())).await?;
-	let (request, auth, signed) = authenticate(services, request, root).await?;
+	let (parts, raw_body) = request.into_parts();
+	let mut request = from_parts(parts, Path(PathParams::new()))?;
+	let route = TypeId::of::<Proxied>();
 
-	if let Some(span) = request.parts.extensions.get::<tracing::Span>() {
-		record_auth_context(span, &auth);
-	}
+	let (body, _body_guard, auth, signed) = match root {
+		| Root::Client => {
+			let auth =
+				authenticate::<AccessToken, false>(services, &mut request, None, route).await?;
+			let (body, guard) = read_body_for_request(
+				services,
+				&request.parts,
+				raw_body,
+				BodyPolicy::authenticated(&services.server.config.http),
+			)
+			.await?;
 
-	let upstream = upstream_request(request, root, &auth, signed.as_ref())?;
+			(body, guard, auth, None)
+		},
+		| Root::Federation => {
+			let (body, guard, signed) =
+				read_signed(services, &mut request, raw_body, route).await?;
+			let auth = authenticate::<ServerSignatures, false>(
+				services,
+				&mut request,
+				signed.as_ref(),
+				route,
+			)
+			.await?;
+
+			(body, guard, auth, signed)
+		},
+	};
+
+	let upstream = upstream_request(&request, body, root, &auth, signed.as_ref())?;
 	let response = services
 		.appservice
 		.send_proxied(&appservice, upstream)
@@ -152,50 +177,6 @@ fn not_found() -> Error {
 	Error::Request(ErrorKind::Unrecognized, "Not Found".into(), StatusCode::NOT_FOUND)
 }
 
-/// Authenticates a proxied request as the claimed API's native routes do.
-///
-/// A client path takes an access token, an appservice's masquerade included;
-/// a federation path takes a server signature over the canonical body, which
-/// comes back as the content the signature covered.
-#[tracing::instrument(level = "debug", skip_all)]
-async fn authenticate(
-	services: &Services,
-	mut request: Request,
-	root: Root,
-) -> Result<(Request, Auth, Option<CanonicalJsonValue>)> {
-	let route = TypeId::of::<Proxied>();
-
-	match root {
-		| Root::Client => {
-			let (request, auth) =
-				authenticated::<AccessToken>(services, request, None, route).await?;
-
-			Ok((request, auth, None))
-		},
-		| Root::Federation => {
-			let origin_key = origin_key(services, &mut request).await?;
-			request.parts.extensions.insert(origin_key);
-			let signed = parse_json(&request, route, Scheme::ServerSignatures)?;
-			let (request, auth) =
-				authenticated::<ServerSignatures>(services, request, signed.as_ref(), route)
-					.await?;
-
-			Ok((request, auth, signed))
-		},
-	}
-}
-
-async fn authenticated<A: AuthDispatch>(
-	services: &Services,
-	mut request: Request,
-	json_body: Option<&CanonicalJsonValue>,
-	route: TypeId,
-) -> Result<(Request, Auth)> {
-	let auth = auth::<A>(services, &mut request, json_body, route).await?;
-
-	Ok((request, auth))
-}
-
 /// The request sent on to the appservice, before its credentials are added.
 ///
 /// The path is the original raw one. A client request's body goes as
@@ -205,7 +186,8 @@ async fn authenticated<A: AuthDispatch>(
 /// names stay here; the identity it authenticated as rides in an MSC4512
 /// header.
 fn upstream_request(
-	request: Request,
+	request: &Request,
+	body: Bytes,
 	root: Root,
 	auth: &Auth,
 	signed: Option<&CanonicalJsonValue>,
@@ -225,7 +207,7 @@ fn upstream_request(
 		identity.ok_or_else(|| err!(Request(Forbidden("Proxied request has no identity."))))?;
 
 	let body = match root {
-		| Root::Client => request.body,
+		| Root::Client => body,
 		| Root::Federation => signed.map(serialize_body).unwrap_or_default(),
 	};
 

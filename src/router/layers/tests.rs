@@ -1,16 +1,20 @@
 #![cfg(test)]
 
-use axum::Extension;
+use axum::{
+	Extension, Router,
+	body::{Body, Bytes},
+	routing::post,
+};
 use http::{
-	HeaderMap, Request, Response,
+	HeaderMap, Request, Response, StatusCode,
 	header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_FRAME_OPTIONS},
 };
 use ipnet::IpNet;
-use tower::util::Either;
+use tower::{ServiceExt, util::Either};
 use tuwunel_api::router::{ConfiguredIpSource, TrustedPeerSubnets};
-use tuwunel_core::config::IpSource;
+use tuwunel_core::{config::IpSource, server::MAX_ANONYMOUS_BODY_BYTES};
 
-use super::{ip_source_layer, set_html_headers, trusted_peer_subnets_layer};
+use super::{body_limit_layer, ip_source_layer, set_html_headers, trusted_peer_subnets_layer};
 
 #[test]
 fn ip_source_layer_none_returns_identity_branch() {
@@ -92,4 +96,26 @@ fn html_headers_for(content_type: &str) -> HeaderMap {
 		.expect("the response builds");
 
 	set_html_headers(response).headers().clone()
+}
+
+#[tokio::test]
+async fn default_extractors_use_the_lower_of_the_anonymous_and_configured_limits() {
+	for (configured, cap) in [(24 * 1024 * 1024, MAX_ANONYMOUS_BODY_BYTES), (16, 16)] {
+		let router = Router::new()
+			.route("/", post(async |_body: Bytes| StatusCode::OK))
+			.layer(body_limit_layer(configured));
+
+		for (length, expected) in
+			[(cap, StatusCode::OK), (cap.saturating_add(1), StatusCode::PAYLOAD_TOO_LARGE)]
+		{
+			let request = Request::builder()
+				.method("POST")
+				.uri("/")
+				.body(Body::from(vec![b'x'; length]))
+				.unwrap();
+			let response = router.clone().oneshot(request).await.unwrap();
+
+			assert_eq!(response.status(), expected, "limit {configured}, length {length}");
+		}
+	}
 }
