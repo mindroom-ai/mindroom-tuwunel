@@ -232,7 +232,7 @@ mod tests {
 			headers.append(CONTENT_LENGTH, HeaderValue::from_static(length));
 		}
 
-		assert!(check_content_length(Some(&headers), &Body::empty(), 4).is_ok());
+		check_content_length(Some(&headers), &Body::empty(), 4).unwrap();
 
 		for length in ["  5 ", "18446744073709551616"] {
 			let mut headers = headers.clone();
@@ -244,7 +244,7 @@ mod tests {
 		let body = Body::from("12345");
 		let error = check_content_length(None, &body, 4).unwrap_err();
 		assert_eq!(error.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
-		assert!(check_content_length(None, &body, 5).is_ok());
+		check_content_length(None, &body, 5).unwrap();
 	}
 
 	#[tokio::test]

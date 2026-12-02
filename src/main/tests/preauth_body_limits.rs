@@ -17,7 +17,7 @@ use tokio::{
 	net::TcpStream,
 	sync::{
 		Notify,
-		mpsc::{UnboundedSender, unbounded_channel},
+		mpsc::{UnboundedSender, error::TryRecvError, unbounded_channel},
 	},
 	task::JoinSet,
 	time::{Instant, sleep, timeout},
@@ -159,7 +159,10 @@ async fn proxy_bodies(services: &Services, base: &str) -> Result {
 		(403, "M_FORBIDDEN".into())
 	);
 	assert_idle(services);
-	assert!(received.try_recv().is_err(), "an unauthenticated request reached the appservice");
+	let error = received
+		.try_recv()
+		.expect_err("an unauthenticated request reached the appservice");
+	assert_eq!(error, TryRecvError::Empty);
 
 	let payload = Bytes::from(vec![b'x'; LARGE_UPLOAD]);
 	let send = services

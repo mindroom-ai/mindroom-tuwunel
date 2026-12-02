@@ -156,14 +156,15 @@ impl BodyBudgetGuard {
 		assert!(Arc::ptr_eq(&self.budget, &slot.budget), "mismatched request body budgets");
 
 		let bytes = mem::take(&mut self.reserved);
-		slot.held.global.fetch_add(bytes, Ordering::AcqRel);
+		slot.held.global.fetch_add(bytes, Ordering::SeqCst);
 		if let Some(pool) = slot.held.class_pool(self.class) {
-			pool.fetch_add(bytes, Ordering::AcqRel);
+			pool.fetch_add(bytes, Ordering::SeqCst);
 		}
 
-		// This RMW pairs with the closing swap. Either the closer observes this
-		// transfer or this transfer observes the close and drains the slot.
-		if slot.closed.fetch_or(false, Ordering::AcqRel) {
+		// In the SeqCst order, if this load sees an open slot, the adds
+		// precede the closer's swaps. Otherwise, drain the slot here;
+		// each swap takes its bytes exactly once.
+		if slot.closed.load(Ordering::SeqCst) {
 			slot.release_all();
 		}
 	}
@@ -211,16 +212,16 @@ impl RequestBodyGuard {
 
 impl Drop for RequestBodyGuard {
 	fn drop(&mut self) {
-		self.0.closed.swap(true, Ordering::AcqRel);
+		self.0.closed.store(true, Ordering::SeqCst);
 		self.0.release_all();
 	}
 }
 
 impl RequestBodySlot {
 	fn release_all(&self) {
-		release(&self.budget.global, self.held.global.swap(0, Ordering::AcqRel));
-		release(&self.budget.anonymous, self.held.anonymous.swap(0, Ordering::AcqRel));
-		release(&self.budget.federation, self.held.federation.swap(0, Ordering::AcqRel));
+		release(&self.budget.global, self.held.global.swap(0, Ordering::SeqCst));
+		release(&self.budget.anonymous, self.held.anonymous.swap(0, Ordering::SeqCst));
+		release(&self.budget.federation, self.held.federation.swap(0, Ordering::SeqCst));
 	}
 }
 
