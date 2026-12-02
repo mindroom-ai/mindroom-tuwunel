@@ -615,9 +615,9 @@ again when its room's turn comes. Upstream has the same bug. Files:
 
 ### Federated invite and knock summaries use the client stripped-state shape
 
-Legacy entries without a nonempty string event type, a string state key, a
-valid Matrix event sender ID, or object content are omitted. Only those four
-fields are sent to clients, with the original event type spelling preserved.
+Legacy entries without a string event type, a string state key, a valid Matrix
+event sender ID, or object content are omitted. Only those four fields are sent
+to clients, preserving the legacy entry's original event type spelling.
 Historical senders allowed inside events are accepted in both formats. For
 both legacy entries and full PDUs, stripped membership content drops
 `displayname` and `avatar_url` values that are neither strings nor null. The

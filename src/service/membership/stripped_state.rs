@@ -48,7 +48,7 @@ impl ClientStrippedEvent {
 	fn into_raw(mut self) -> Option<Raw<AnyStrippedStateEvent>> {
 		// OwnedUserId accepts historical senders allowed in events. Enforce the
 		// PDU field size limit even when Ruma allows longer identifiers.
-		if self.sender.as_str().len() > ID_MAX_BYTES || self.kind.is_empty() {
+		if self.sender.as_str().len() > ID_MAX_BYTES {
 			return None;
 		}
 
@@ -482,7 +482,6 @@ mod tests {
 			("content", json!(42)),
 			("content", JsonValue::Null),
 			("type", json!(42)),
-			("type", json!("")),
 			("state_key", JsonValue::Null),
 		] {
 			let mut entry = valid.clone();
@@ -517,13 +516,15 @@ mod tests {
 	}
 
 	#[test]
-	fn legacy_entries_preserve_aliased_type_strings() {
-		let entry = json!({
-			"content": {"disable": true}, "sender": "@alice:example.org",
-			"state_key": "", "type": "m.room.preview_urls",
-		});
+	fn legacy_entries_preserve_type_strings() {
+		for kind in ["", "m.room.preview_urls"] {
+			let entry = json!({
+				"content": {"disable": true}, "sender": "@alice:example.org",
+				"state_key": "", "type": kind,
+			});
 
-		assert_eq!(client_json(legacy(&entry)), Some(entry));
+			assert_eq!(client_json(legacy(&entry)), Some(entry), "{kind:?}");
+		}
 	}
 
 	#[test]
