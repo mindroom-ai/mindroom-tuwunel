@@ -613,6 +613,17 @@ again when its room's turn comes. Upstream has the same bug. Files:
 `src/main/tests/federation_inbound_parse.rs` and
 `src/main/tests/federation_origin_key_fetch.rs`.
 
+### Federated invite and knock summaries use the client stripped-state shape
+
+Legacy entries without a string event type, a string state key, a valid Matrix
+event sender ID, or object content are omitted. Only those four fields are sent
+to clients, preserving the legacy entry's original event type spelling.
+Historical senders allowed inside events are accepted in both formats. For
+both legacy entries and full PDUs, stripped membership content drops
+`displayname` and `avatar_url` values that are neither strings nor null. The
+signed events and federation verification rules are unchanged. Files:
+`src/service/membership/{stripped_state.rs,knock.rs}`.
+
 ### Client bodies are parsed after authentication
 
 A client request's body was also parsed into a JSON tree before the request
@@ -627,8 +638,16 @@ the authentication error rather than `M_NOT_JSON`. A request without an
 authenticated user or MAS, as for login, registration and token requests, is
 refused with `M_TOO_LARGE` when its body holds more than 1,024 brackets, commas
 and colons outside strings; those bodies hold a few dozen values. Upstream has
-the same bug. Files: `src/api/router/args.rs`, `src/api/router.rs`,
-`src/api/mas/mod.rs`; test in `src/main/tests/client_body_after_auth.rs`.
+the same bug.
+
+`put_msc4388_route` also checks the token limit before parsing. Its raw PUT
+body limit is six times the allowed payload size (up to 4,096 bytes) to
+account for JSON escaping, plus 4,096 bytes for the envelope, without
+exceeding `max_request_size`. A recorded transaction still replays without
+reading its body. Files: `src/api/router/args.rs`, `src/api/router.rs`,
+`src/api/mas/mod.rs`, `src/api/client/rendezvous/msc4388/{mod.rs,put.rs}`;
+tests in `src/api/client/rendezvous/msc4388/tests.rs` and
+`src/main/tests/{client_body_after_auth.rs,rendezvous_msc4388.rs}`.
 
 ### Request bodies have admission limits before collection
 

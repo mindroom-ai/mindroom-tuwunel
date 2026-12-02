@@ -4,13 +4,14 @@ use std::{
 };
 
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, OwnedRoomId, RoomId, RoomVersionId, UserId,
+	CanonicalJsonObject, CanonicalJsonValue, ID_MAX_BYTES, OwnedRoomId, OwnedUserId, RoomId,
+	RoomVersionId, UserId,
 	api::federation::membership::RawStrippedState,
 	events::{AnyStrippedStateEvent, StateEventType, StateKey},
 	room_version_rules::RoomIdFormatVersion,
 	serde::{JsonObject, Raw},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tuwunel_core::{Result, implement};
 use tuwunel_matrix::{Event, PduEvent, event::gen_event_id, pdu::MAX_SERVED_PDU_BYTES};
 
@@ -30,6 +31,41 @@ struct Cell<'a> {
 
 	#[serde(borrow)]
 	state_key: Cow<'a, str>,
+}
+
+/// The only fields of a stripped state event sent to clients.
+#[derive(Deserialize, Serialize)]
+struct ClientStrippedEvent {
+	content: JsonObject,
+	sender: OwnedUserId,
+	state_key: String,
+	// Keep the wire spelling; StateEventType normalizes aliases.
+	#[serde(rename = "type")]
+	kind: String,
+}
+
+impl ClientStrippedEvent {
+	fn into_raw(mut self) -> Option<Raw<AnyStrippedStateEvent>> {
+		// OwnedUserId accepts historical senders allowed in events. Enforce the
+		// PDU field size limit even when Ruma allows longer identifiers.
+		if self.sender.as_str().len() > ID_MAX_BYTES {
+			return None;
+		}
+
+		if self.kind == "m.room.member" {
+			for field in ["displayname", "avatar_url"] {
+				if self
+					.content
+					.get(field)
+					.is_some_and(|value| !value.is_string() && !value.is_null())
+				{
+					self.content.remove(field);
+				}
+			}
+		}
+
+		Raw::new(&self).ok().map(Raw::cast_unchecked)
+	}
 }
 
 /// MSC4311 verdict for the create event carried in federated stripped state.
@@ -172,8 +208,7 @@ fn entry_json(state: &RawStrippedState) -> &str {
 )]
 fn is_legacy(state: &RawStrippedState) -> bool { matches!(state, RawStrippedState::Stripped(_)) }
 
-/// Down-convert a federation stripped-state entry to the 4-field client shape,
-/// reducing a full PDU to content, sender, optional state_key, and type.
+/// Validate a federation stripped-state entry and reduce it to the client shape.
 #[expect(
 	deprecated,
 	reason = "Matrix 1.16 still permits receiving the legacy stripped variant for backwards \
@@ -185,12 +220,12 @@ pub fn into_client_stripped(
 	state: RawStrippedState,
 ) -> Option<Raw<AnyStrippedStateEvent>> {
 	match state {
-		| RawStrippedState::Stripped(raw) => Some(raw),
+		| RawStrippedState::Stripped(raw) => legacy_to_client_stripped(&raw),
 		| RawStrippedState::Pdu(raw) => {
 			let mut event: JsonObject = serde_json::from_str(raw.get()).ok()?;
 
 			// PduEvent requires event_id and room_id; a v12 create PDU federates
-			// with neither, and to_format() drops both from the stripped shape.
+			// with neither, and neither is needed in the stripped shape.
 			event.insert("event_id".into(), "$placeholder".into());
 			event
 				.entry("room_id")
@@ -198,9 +233,34 @@ pub fn into_client_stripped(
 
 			let pdu: PduEvent = serde_json::from_value(event.into()).ok()?;
 
-			Some(pdu.to_format())
+			pdu_to_client_stripped(&pdu)
 		},
 	}
+}
+
+pub(super) fn legacy_to_client_stripped(
+	raw: &Raw<AnyStrippedStateEvent>,
+) -> Option<Raw<AnyStrippedStateEvent>> {
+	let json = raw.json().get();
+	// Serde structs also accept positional arrays; a stripped event is an object.
+	if !json.trim_start().starts_with('{') {
+		return None;
+	}
+
+	serde_json::from_str::<ClientStrippedEvent>(json)
+		.ok()?
+		.into_raw()
+}
+
+pub(super) fn pdu_to_client_stripped(pdu: &PduEvent) -> Option<Raw<AnyStrippedStateEvent>> {
+	// Normalize the client projection, not the signed PDU.
+	ClientStrippedEvent {
+		state_key: pdu.state_key()?.to_owned(),
+		kind: pdu.kind.to_string(),
+		sender: pdu.sender.clone(),
+		content: pdu.get_content().ok()?,
+	}
+	.into_raw()
 }
 
 /// Validate the `m.room.create` event in a federated invite's or knock's
@@ -288,16 +348,17 @@ fn is_create(json: &CanonicalJsonObject) -> bool {
 )]
 mod tests {
 	use ruma::{
-		api::federation::membership::RawStrippedState, events::StateEventType, serde::Raw,
-		user_id,
+		ID_MAX_BYTES, api::federation::membership::RawStrippedState, event_id,
+		events::StateEventType, room_id, serde::Raw, user_id,
 	};
 	use serde_json::{Value as JsonValue, json, value::RawValue as RawJsonValue};
 
 	use super::{
 		StrippedCreateVerdict::{Missing, NotPdu, WrongRoom},
-		dedup_stripped_state, enforce_stripped_create, entry_json, is_legacy, occupies_cell,
-		state_cell, without_member,
+		dedup_stripped_state, enforce_stripped_create, entry_json, into_client_stripped,
+		is_legacy, occupies_cell, state_cell, without_member,
 	};
+	use crate::test_utils::{pdu_json, with_state_key};
 
 	#[test]
 	fn a_missing_create_rejects_in_v12_rooms_without_enforcement() {
@@ -405,6 +466,152 @@ mod tests {
 				.next()
 				.is_none()
 		);
+	}
+
+	#[test]
+	fn legacy_entries_require_valid_client_fields() {
+		let valid = create("@alice:example.org");
+		for (field, invalid) in [
+			("sender", json!(42)),
+			("sender", json!(true)),
+			("sender", json!(["@alice:example.org"])),
+			("sender", json!({"user": "@alice:example.org"})),
+			("sender", json!("not-a-user-id")),
+			("content", json!("not an object")),
+			("content", json!([])),
+			("content", json!(42)),
+			("content", JsonValue::Null),
+			("type", json!(42)),
+			("state_key", JsonValue::Null),
+		] {
+			let mut entry = valid.clone();
+			entry[field] = invalid;
+			assert_eq!(client_json(legacy(&entry)), None, "{entry}");
+		}
+
+		for field in ["type", "state_key", "sender", "content"] {
+			let mut entry = valid.clone();
+			entry
+				.as_object_mut()
+				.expect("an object")
+				.remove(field);
+			assert_eq!(client_json(legacy(&entry)), None, "missing {field}");
+		}
+
+		let positional = json!([{}, "@alice:example.org", "", "m.room.create"]);
+		assert_eq!(client_json(legacy(&positional)), None, "not an event object");
+	}
+
+	#[test]
+	fn legacy_entries_keep_only_the_four_client_fields() {
+		let expected = json!({
+			"content": {"arbitrary": [1]}, "sender": "@Alice:example.org",
+			"state_key": "", "type": "org.example.custom",
+		});
+		let mut entry = expected.clone();
+		entry["unsigned"] = json!({"age": 1});
+		entry["extra"] = json!(true);
+
+		assert_eq!(client_json(legacy(&entry)), Some(expected));
+	}
+
+	#[test]
+	fn legacy_entries_preserve_type_strings() {
+		for kind in ["", "m.room.preview_urls"] {
+			let entry = json!({
+				"content": {"disable": true}, "sender": "@alice:example.org",
+				"state_key": "", "type": kind,
+			});
+
+			assert_eq!(client_json(legacy(&entry)), Some(entry), "{kind:?}");
+		}
+	}
+
+	#[test]
+	fn stripped_creates_use_event_sender_rules() {
+		let overlong = format!("@{}:example.org", "é".repeat(ID_MAX_BYTES / 2));
+		let mut full = with_state_key(
+			pdu_json(
+				event_id!("$create"),
+				room_id!("!room:example.org"),
+				user_id!("@alice:example.org"),
+				"m.room.create",
+				&json!({}),
+			),
+			"",
+		);
+
+		for (sender, accepted) in [
+			("@josé:example.org", true),
+			("@space user:example.org", true),
+			("", false),
+			(overlong.as_str(), false),
+		] {
+			let stripped = create(sender);
+			full["sender"] = json!(sender);
+			for entry in [legacy(&stripped), pdu(&full)] {
+				assert_eq!(
+					client_json(entry).as_ref(),
+					accepted.then_some(&stripped),
+					"{sender:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn stripped_members_keep_only_string_or_null_profile_fields() {
+		let valid = json!({
+			"membership": "join", "displayname": "Alice", "avatar_url": "mxc://example.org/a",
+			"is_direct": true, "org.example.custom": [1],
+		});
+
+		for field in ["displayname", "avatar_url"] {
+			let mut expected = valid.clone();
+			expected
+				.as_object_mut()
+				.expect("an object")
+				.remove(field);
+
+			for invalid in [json!(42), json!(true), json!([1]), json!({"name": "Alice"})] {
+				let mut content = valid.clone();
+				content[field] = invalid;
+				assert_member_content(&content, &expected);
+			}
+		}
+
+		assert_member_content(&valid, &valid);
+		let mut nulls = valid;
+		nulls["displayname"] = JsonValue::Null;
+		nulls["avatar_url"] = JsonValue::Null;
+		assert_member_content(&nulls, &nulls);
+	}
+
+	fn assert_member_content(content: &JsonValue, expected: &JsonValue) {
+		let sender = user_id!("@alice:example.org");
+		let mut stripped = member(sender.as_str(), sender.as_str());
+		stripped["content"] = content.clone();
+		let full = with_state_key(
+			pdu_json(
+				event_id!("$member"),
+				room_id!("!room:example.org"),
+				sender,
+				"m.room.member",
+				content,
+			),
+			sender.as_str(),
+		);
+		let entries = [legacy(&stripped), pdu(&full)];
+		stripped["content"] = expected.clone();
+
+		for entry in entries {
+			assert_eq!(client_json(entry).as_ref(), Some(&stripped), "{content}");
+		}
+	}
+
+	fn client_json(entry: RawStrippedState) -> Option<JsonValue> {
+		into_client_stripped(room_id!("!room:example.org"), entry)
+			.map(|raw| raw.deserialize_as().expect("a JSON event"))
 	}
 
 	fn legacy(event: &JsonValue) -> RawStrippedState {

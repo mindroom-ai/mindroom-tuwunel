@@ -37,7 +37,8 @@ use tuwunel_matrix::{
 
 use super::{
 	Service, StrippedCreateVerdict, dedup_stripped_state, enforce_stripped_create,
-	stripped_state::occupies_cell, template_event, v12_room_ids, without_member,
+	stripped_state::{legacy_to_client_stripped, occupies_cell, pdu_to_client_stripped},
+	template_event, v12_room_ids, without_member,
 };
 use crate::{
 	membership::join::get_servers_for_room,
@@ -440,9 +441,9 @@ async fn make_knock_request(
 /// Builds the room summary a knock records for the knocking user.
 ///
 /// A full PDU is shown only once its signatures and content hash verify and it
-/// belongs to the room; one that fails is omitted. Legacy entries pass as hints,
-/// a create the MSC4311 policy drops is omitted in either form, and the user's
-/// own membership entry is always the knock this server signed.
+/// belongs to the room; one that fails is omitted. Well-formed legacy entries
+/// pass as hints. A create the MSC4311 policy drops is omitted in either form,
+/// and the user's own membership entry is always the knock this server signed.
 #[implement(Service)]
 #[expect(
 	deprecated,
@@ -512,7 +513,7 @@ async fn knock_summary_entry(
 	state: RawStrippedState,
 ) -> Option<Raw<AnyStrippedStateEvent>> {
 	let pdu = match state {
-		| RawStrippedState::Stripped(raw) => return Some(raw),
+		| RawStrippedState::Stripped(raw) => return legacy_to_client_stripped(&raw),
 		| RawStrippedState::Pdu(pdu) => pdu,
 	};
 
@@ -529,7 +530,7 @@ async fn knock_summary_entry(
 		return None;
 	}
 
-	Some(pdu.to_format())
+	pdu_to_client_stripped(&pdu)
 }
 
 #[implement(Service)]
