@@ -4,8 +4,8 @@ use std::{
 };
 
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId,
-	UserId,
+	CanonicalJsonObject, CanonicalJsonValue, ID_MAX_BYTES, OwnedRoomId, OwnedUserId, RoomId,
+	RoomVersionId, UserId,
 	api::federation::membership::RawStrippedState,
 	events::{AnyStrippedStateEvent, StateEventType, StateKey},
 	room_version_rules::RoomIdFormatVersion,
@@ -39,15 +39,20 @@ struct ClientStrippedEvent {
 	content: JsonObject,
 	sender: OwnedUserId,
 	state_key: String,
+	// Keep the wire spelling; StateEventType normalizes aliases.
 	#[serde(rename = "type")]
-	kind: StateEventType,
+	kind: String,
 }
 
 impl ClientStrippedEvent {
 	fn into_raw(mut self) -> Option<Raw<AnyStrippedStateEvent>> {
-		self.sender.validate_historical().ok()?;
+		// OwnedUserId accepts historical senders allowed in events. Enforce the
+		// PDU field size limit even when Ruma allows longer identifiers.
+		if self.sender.as_str().len() > ID_MAX_BYTES || self.kind.is_empty() {
+			return None;
+		}
 
-		if self.kind == StateEventType::RoomMember {
+		if self.kind == "m.room.member" {
 			for field in ["displayname", "avatar_url"] {
 				if self
 					.content
@@ -251,7 +256,7 @@ pub(super) fn pdu_to_client_stripped(pdu: &PduEvent) -> Option<Raw<AnyStrippedSt
 	// Normalize the client projection, not the signed PDU.
 	ClientStrippedEvent {
 		state_key: pdu.state_key()?.to_owned(),
-		kind: pdu.kind.to_string().into(),
+		kind: pdu.kind.to_string(),
 		sender: pdu.sender.clone(),
 		content: pdu.get_content().ok()?,
 	}
@@ -343,8 +348,8 @@ fn is_create(json: &CanonicalJsonObject) -> bool {
 )]
 mod tests {
 	use ruma::{
-		api::federation::membership::RawStrippedState, event_id, events::StateEventType, room_id,
-		serde::Raw, user_id,
+		ID_MAX_BYTES, api::federation::membership::RawStrippedState, event_id,
+		events::StateEventType, room_id, serde::Raw, user_id,
 	};
 	use serde_json::{Value as JsonValue, json, value::RawValue as RawJsonValue};
 
@@ -472,12 +477,12 @@ mod tests {
 			("sender", json!(["@alice:example.org"])),
 			("sender", json!({"user": "@alice:example.org"})),
 			("sender", json!("not-a-user-id")),
-			("sender", json!("@space user:example.org")),
 			("content", json!("not an object")),
 			("content", json!([])),
 			("content", json!(42)),
 			("content", JsonValue::Null),
 			("type", json!(42)),
+			("type", json!("")),
 			("state_key", JsonValue::Null),
 		] {
 			let mut entry = valid.clone();
@@ -509,6 +514,48 @@ mod tests {
 		entry["extra"] = json!(true);
 
 		assert_eq!(client_json(legacy(&entry)), Some(expected));
+	}
+
+	#[test]
+	fn legacy_entries_preserve_aliased_type_strings() {
+		let entry = json!({
+			"content": {"disable": true}, "sender": "@alice:example.org",
+			"state_key": "", "type": "m.room.preview_urls",
+		});
+
+		assert_eq!(client_json(legacy(&entry)), Some(entry));
+	}
+
+	#[test]
+	fn stripped_creates_use_event_sender_rules() {
+		let overlong = format!("@{}:example.org", "é".repeat(ID_MAX_BYTES / 2));
+		let mut full = with_state_key(
+			pdu_json(
+				event_id!("$create"),
+				room_id!("!room:example.org"),
+				user_id!("@alice:example.org"),
+				"m.room.create",
+				&json!({}),
+			),
+			"",
+		);
+
+		for (sender, accepted) in [
+			("@josé:example.org", true),
+			("@space user:example.org", true),
+			("", false),
+			(overlong.as_str(), false),
+		] {
+			let stripped = create(sender);
+			full["sender"] = json!(sender);
+			for entry in [legacy(&stripped), pdu(&full)] {
+				assert_eq!(
+					client_json(entry).as_ref(),
+					accepted.then_some(&stripped),
+					"{sender:?}"
+				);
+			}
+		}
 	}
 
 	#[test]
