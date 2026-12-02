@@ -35,8 +35,13 @@ async fn a_remote_knock_records_only_its_verified_summary() -> Result {
 	let (name_id, name) = event("m.room.name", "", json!({"name": "Knock"}))?;
 	let (topic_id, topic) = event("m.room.topic", "", json!({"topic": "genuine"}))?;
 	let (avatar_id, avatar) = event("m.room.avatar", "", json!({"url": "mxc://localhost/a"}))?;
-	let (member_id, member) =
-		event("m.room.member", carol.as_str(), json!({"membership": "join"}))?;
+	let (member_id, member) = event(
+		"m.room.member",
+		carol.as_str(),
+		json!({
+			"membership": "join", "displayname": ["Carol"], "avatar_url": "mxc://localhost/a",
+		}),
+	)?;
 
 	let (foreign_id, foreign) = signed_state(
 		services,
@@ -66,6 +71,7 @@ async fn a_remote_knock_records_only_its_verified_summary() -> Result {
 		wire(&foreign)?,
 		wire(&member)?,
 		wire(&unsigned)?,
+		wire(&json!({"type": "m.room.topic", "state_key": "", "sender": true, "content": {}}))?,
 		legacy("m.room.join_rules", "", &json!({"join_rule": "knock"}))?,
 		legacy("m.room.member", alice.as_str(), &json!({"membership": "join"}))?,
 	];
@@ -90,6 +96,10 @@ async fn a_remote_knock_records_only_its_verified_summary() -> Result {
 		("m.room.member", alice.as_str()),
 	]);
 
+	assert_eq!(
+		shown[2]["content"],
+		json!({"membership": "join", "avatar_url": "mxc://localhost/a"})
+	);
 	assert_eq!(shown[4]["content"]["membership"], "knock", "the user's own entry is the knock");
 
 	for event_id in [&name_id, &topic_id, &avatar_id, &member_id, &foreign_id] {
