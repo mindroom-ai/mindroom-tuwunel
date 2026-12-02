@@ -21,14 +21,14 @@ use tuwunel_service::Services;
 pub(crate) fn build(services: &Arc<Services>) -> (Router, Guard) {
 	let router = Router::<state::State>::new();
 	let (state, guard) = state::create(services.clone());
-	let router = router.merge(client_routes(&services.server));
+	let router = router.merge(client_routes(&services.server, state));
 
 	#[cfg(feature = "synapse_admin")]
 	let router = router.merge(admin_routes(&services.server));
 	#[cfg(feature = "mas")]
 	let router = router.merge(mas_routes());
 	#[cfg(feature = "oidc")]
-	let router = router.merge(oidc_routes());
+	let router = router.merge(oidc_routes(state));
 
 	let router = router
 		.merge(server_routes(&services.server))

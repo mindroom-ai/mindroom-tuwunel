@@ -30,7 +30,7 @@ pub(crate) async fn put_rendezvous_route(
 
 	let max_bytes = services.config.rendezvous.session_max_bytes;
 	let (parts, body) = request.into_parts();
-	let data = read_plain_body(&parts.headers, body, max_bytes).await?;
+	let data = read_plain_body(&services, &parts, body, max_bytes).await?;
 	let if_match = parts
 		.headers
 		.get(IF_MATCH)

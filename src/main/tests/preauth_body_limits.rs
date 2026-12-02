@@ -1,11 +1,16 @@
 #![cfg(test)]
 
-use std::{net::TcpListener, str, sync::Arc, time::Duration};
+use std::{
+	net::{SocketAddr, TcpListener},
+	str,
+	sync::Arc,
+	time::Duration,
+};
 
 use axum::{
 	Router,
 	body::{Body, Bytes, to_bytes},
-	extract::{Request, State},
+	extract::{ConnectInfo, Request, State},
 	http::{HeaderValue, Request as HttpRequest, StatusCode, header::AUTHORIZATION},
 };
 use axum_server::from_tcp;
@@ -22,7 +27,7 @@ use tokio::{
 	task::JoinSet,
 	time::{Instant, sleep, timeout},
 };
-use tuwunel_api::router::{read_authenticated_body, read_body};
+use tuwunel_api::router::{read_anonymous_body, read_authenticated_body, read_body};
 use tuwunel_core::{
 	Result, err,
 	ruma::{
@@ -52,6 +57,7 @@ const AS_SENDER: &str = "body_limit_bot";
 
 const UPLOAD: &str = "/_matrix/media/v3/upload";
 const LOGIN: &str = "/_matrix/client/v3/login";
+const EMAIL_VALIDATE: &str = "/_tuwunel/3pid/email/validate";
 const FEDERATION_SEND: &str = "/_matrix/federation/v1/send/txn1";
 const CLIENT_PROXY: &str = "/_matrix/client/v1/rtc/livekit/body_limits";
 const FEDERATION_PROXY: &str = "/_matrix/federation/v1/rtc/livekit/body_limits";
@@ -83,7 +89,9 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	anonymous_bodies(services, base).await?;
 	appservice_login(services, base).await?;
 	standalone_readers(services).await?;
-	slow_body(services, base).await?;
+	source_cap(services).await?;
+	slow_body(services, base, LOGIN, "application/json").await?;
+	slow_body(services, base, EMAIL_VALIDATE, "application/x-www-form-urlencoded").await?;
 	shed_anonymous_body(services, base).await?;
 	authenticated_headroom(services, base).await?;
 	federation_pool_isolation(services, base).await
@@ -230,13 +238,19 @@ async fn anonymous_bodies(services: &Services, base: &str) -> Result {
 		.await?;
 	assert_eq!(matrix_response(response).await?, (413, "M_TOO_LARGE".into()));
 
-	let mut stream = raw_request(base, "POST", LOGIN, "Transfer-Encoding: chunked\r\n").await?;
+	let mut stream = raw_request(
+		base,
+		"POST",
+		LOGIN,
+		"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n",
+	)
+	.await?;
 	let chunk = format!("{:X}\r\n{body}\r\n0\r\n\r\n", body.len());
 	stream.write_all(chunk.as_bytes()).await?;
 	assert_eq!(raw_matrix_response(stream).await?, (413, "M_TOO_LARGE".into()));
 
 	let response = http
-		.post(format!("{base}/_tuwunel/3pid/email/validate"))
+		.post(format!("{base}{EMAIL_VALIDATE}"))
 		.form(&[("token", "x".repeat(LARGE_ANONYMOUS_BODY))])
 		.send()
 		.await?;
@@ -281,8 +295,39 @@ async fn standalone_readers(services: &Services) -> Result {
 	Ok(())
 }
 
-async fn slow_body(services: &Services, base: &str) -> Result {
-	let stream = raw_request(base, "POST", LOGIN, "Transfer-Encoding: chunked\r\n").await?;
+async fn source_cap(services: &Services) -> Result {
+	let ip = "192.0.2.1".parse().unwrap();
+	let budget = &services.server.body_budget;
+	let limits = budget_limits(services);
+	let mut source =
+		BodyBudgetGuard::new_with_source(budget, BodyBudgetClass::Anonymous, Some(ip), false);
+	assert!(source.try_reserve(limits.anonymous_per_source, limits));
+
+	// Forwarding headers cannot change the source key when it is the TCP peer.
+	let (mut parts, ()) = HttpRequest::builder()
+		.extension(ConnectInfo(SocketAddr::new(ip, 1234)))
+		.header("X-Forwarded-For", "192.0.2.2")
+		.body(())?
+		.into_parts();
+	let error = read_anonymous_body(services, &parts, Body::from("data"), 8192)
+		.await
+		.unwrap_err();
+	assert_eq!(error.status_code(), StatusCode::TOO_MANY_REQUESTS);
+
+	let peer: SocketAddr = "192.0.2.2:1234".parse().unwrap();
+	parts.extensions.insert(ConnectInfo(peer));
+	let body = read_anonymous_body(services, &parts, Body::from("data"), 8192).await?;
+	assert_eq!(body.as_ref(), b"data");
+
+	drop(source);
+	assert_idle(services);
+
+	Ok(())
+}
+
+async fn slow_body(services: &Services, base: &str, path: &str, content_type: &str) -> Result {
+	let headers = format!("Content-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n");
+	let stream = raw_request(base, "POST", path, &headers).await?;
 	let (reader, mut writer) = stream.into_split();
 	let started = Instant::now();
 	writer.write_all(b"1\r\n{\r\n").await?;
@@ -292,7 +337,7 @@ async fn slow_body(services: &Services, base: &str) -> Result {
 			services.server.body_budget.in_flight_anonymous() == 1
 		})
 		.await,
-		"the first chunk was never accounted for"
+		"the first chunk for {path} was never accounted for"
 	);
 
 	// Keep the receive-idle timer from expiring while waiting for the total deadline.
@@ -311,8 +356,8 @@ async fn slow_body(services: &Services, base: &str) -> Result {
 		response = raw_matrix_response(reader) => response?,
 		() = trickle => unreachable!("the writer holds the connection open"),
 	};
-	assert_eq!(response, (408, "M_UNKNOWN".into()));
-	assert!(started.elapsed() >= Duration::from_millis(800), "the read expired too early");
+	assert_eq!(response, (408, "M_UNKNOWN".into()), "{path}");
+	assert!(started.elapsed() >= Duration::from_millis(800), "{path} expired too early");
 	assert_idle(services);
 
 	Ok(())
@@ -321,7 +366,7 @@ async fn slow_body(services: &Services, base: &str) -> Result {
 async fn shed_anonymous_body(services: &Services, base: &str) -> Result {
 	let budget = &services.server.body_budget;
 	let limits = budget_limits(services);
-	let filled = limits.anonymous.saturating_sub(2048);
+	let filled = limits.anonymous;
 	let mut filler = BodyBudgetGuard::new(budget, BodyBudgetClass::Anonymous);
 	assert!(filler.try_reserve(filled, limits));
 
@@ -329,6 +374,12 @@ async fn shed_anonymous_body(services: &Services, base: &str) -> Result {
 	let response = http
 		.post(format!("{base}{LOGIN}"))
 		.json(&json!({"password": "x".repeat(10 * 1024)}))
+		.send()
+		.await?;
+	assert_eq!(matrix_response(response).await?, (429, "M_LIMIT_EXCEEDED".into()));
+	let response = http
+		.post(format!("{base}{EMAIL_VALIDATE}"))
+		.form(&[("token", "small")])
 		.send()
 		.await?;
 	assert_eq!(matrix_response(response).await?, (429, "M_LIMIT_EXCEEDED".into()));
@@ -341,6 +392,12 @@ async fn shed_anonymous_body(services: &Services, base: &str) -> Result {
 	assert_eq!(budget.in_flight_total(), filled);
 
 	drop(filler);
+	let response = http
+		.post(format!("{base}{EMAIL_VALIDATE}"))
+		.form(&[("token", "small")])
+		.send()
+		.await?;
+	assert_eq!(response.status(), StatusCode::OK);
 	assert_idle(services);
 
 	Ok(())
@@ -352,9 +409,21 @@ async fn authenticated_headroom(services: &Services, base: &str) -> Result {
 	let mut uploads = BodyBudgetGuard::new(budget, BodyBudgetClass::Authenticated);
 	assert!(uploads.try_reserve(limits.authenticated_large, limits));
 
-	let response = upload(services, base).await?;
-	assert_eq!(matrix_response(response).await?, (429, "M_LIMIT_EXCEEDED".into()));
-	small_client_requests(services, base).await?;
+	let headers = format!(
+		"Authorization: Bearer {USER_TOKEN}\r\nContent-Type: application/octet-stream\r\n\
+		 Content-Length: {LARGE_UPLOAD}\r\n"
+	);
+	let mut stream = raw_request(base, "POST", UPLOAD, &headers).await?;
+	let first_frame = Bytes::from(vec![b'x'; 16 * 1024]);
+	stream.write_all(&first_frame).await?;
+
+	// Keep the upload incomplete and the socket open. An implementation that
+	// takes these bytes from the small-request headroom waits for another frame.
+	let (response, ()) = tokio::try_join!(
+		raw_matrix_response(stream),
+		small_client_requests(services, base),
+	)?;
+	assert_eq!(response, (429, "M_LIMIT_EXCEEDED".into()));
 	let response = federation_transaction(services, base, "authenticated-headroom").await?;
 	let status = response.status();
 	let body: Value = response.json().await?;
@@ -478,8 +547,7 @@ async fn raw_request(base: &str, method: &str, path: &str, headers: &str) -> Res
 		.strip_prefix("http://")
 		.ok_or_else(|| err!("expected plain HTTP"))?;
 	let head = format!(
-		"{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: \
-		 application/json\r\n{headers}\r\n"
+		"{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{headers}\r\n"
 	);
 	let mut stream = TcpStream::connect(addr).await?;
 	stream.write_all(head.as_bytes()).await?;

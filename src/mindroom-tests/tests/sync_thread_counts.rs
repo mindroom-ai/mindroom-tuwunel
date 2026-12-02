@@ -63,7 +63,7 @@ fn sync_lists_every_thread_count() -> Result {
 			.await?;
 
 		let (state, _guard) = tuwunel_api::router::state::create(services.clone());
-		let router = api_router(&services.server).with_state(state);
+		let router = api_router(&services.server, state).with_state(state);
 
 		let room = create_room(&router, READER_TOKEN).await;
 		let path = format!("/rooms/{room}/join");

@@ -39,8 +39,8 @@ type PathArgs<'a> = SmallVec<[&'a str; 8]>;
 /// Extracts a typed Ruma request and its authentication context.
 ///
 /// Only a federation request's body, which its signature covers, is read
-/// before authentication completes. For other requests, authentication and
-/// any administrator authorization happen before reading the body.
+/// before authentication completes. Client authentication and the admin
+/// check on [`ArgsAdmin`] routes happen before reading the body.
 #[derive(Debug)]
 pub struct Args<T, const ADMIN: bool = false> {
 	/// Request struct body

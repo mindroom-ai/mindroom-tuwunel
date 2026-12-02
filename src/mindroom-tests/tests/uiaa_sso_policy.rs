@@ -45,7 +45,7 @@ mod tests {
 
 		harness.with_services(async |services| {
 			let (state, _guard) = tuwunel_api::router::state::create(services.clone());
-			let router = api_router(&services.server).with_state(state);
+			let router = api_router(&services.server, state).with_state(state);
 
 			let password = json!([{"stages": ["m.login.password"]}]);
 			let sso = json!([{"stages": ["m.login.sso"]}]);

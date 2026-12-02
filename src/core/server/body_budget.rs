@@ -1,12 +1,19 @@
-//! Lock-free byte pools and request-scoped ownership of body reservations.
+//! Byte pools, per-source limits and request-scoped ownership of reservations.
+//!
+//! Pool counters use lock-free admission; a request with a source cap also
+//! takes a short lock to account for its source.
 
 use std::{
+	collections::{HashMap, hash_map::Entry},
+	net::IpAddr,
 	sync::{
 		Arc, Mutex, PoisonError,
 		atomic::{AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
+
+use crate::config::ip_source::address_key;
 
 /// Maximum body size for a request without authentication: one 64 KiB Matrix JSON object.
 pub const MAX_ANONYMOUS_BODY_BYTES: usize = 64 * 1024;
@@ -31,8 +38,12 @@ pub struct BodyBudgetLimits {
 	pub small_request_bytes: usize,
 	/// Total for unauthenticated client requests.
 	pub anonymous: usize,
+	/// Anonymous pool ceiling per IPv4 address or IPv6 /64.
+	pub anonymous_per_source: usize,
 	/// Total for server-signed requests.
 	pub federation: usize,
+	/// Federation pool ceiling per IPv4 address or IPv6 /64.
+	pub federation_per_source: usize,
 	/// Authenticated pool ceiling when admitting a request above the small threshold.
 	pub authenticated_large: usize,
 	/// Authenticated pool ceiling when admitting a request within the small threshold.
@@ -43,13 +54,17 @@ impl BodyBudgetLimits {
 	/// Computes pool limits without scaling the anonymous ceiling with large uploads.
 	#[must_use]
 	pub fn from_max_request_size(max_request_size: usize) -> Self {
+		let small_request_bytes = MAX_ANONYMOUS_BODY_BYTES.min(max_request_size);
 		let anonymous = (64 * MAX_ANONYMOUS_BODY_BYTES).min(max_request_size);
+		let federation = max_request_size.saturating_mul(4);
 		let authenticated_large = max_request_size.saturating_mul(4);
 
 		Self {
-			small_request_bytes: MAX_ANONYMOUS_BODY_BYTES.min(max_request_size),
+			small_request_bytes,
 			anonymous,
-			federation: max_request_size.saturating_mul(2),
+			anonymous_per_source: (anonymous / 8).max(small_request_bytes).min(anonymous),
+			federation,
+			federation_per_source: max_request_size.min(federation),
 			authenticated_large,
 			authenticated: authenticated_large.saturating_add(anonymous),
 		}
@@ -57,7 +72,7 @@ impl BodyBudgetLimits {
 }
 
 /// Selects the pool a request must reserve in.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BodyBudgetClass {
 	/// Authenticated local, appservice or MAS request.
 	Authenticated,
@@ -73,7 +88,10 @@ pub struct BodyBudget {
 	authenticated: AtomicUsize,
 	anonymous: AtomicUsize,
 	federation: AtomicUsize,
+	sources: Mutex<HashMap<SourceKey, usize>>,
 }
+
+type SourceKey = (BodyBudgetClass, IpAddr);
 
 impl BodyBudget {
 	/// Reports bytes reserved in the authenticated pool.
@@ -103,6 +121,35 @@ impl BodyBudget {
 			| BodyBudgetClass::Federation => &self.federation,
 		}
 	}
+
+	fn try_add_source(&self, key: SourceKey, bytes: usize, limit: usize) -> bool {
+		let mut sources = self
+			.sources
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		let current = sources.get(&key).copied().unwrap_or_default();
+		let Some(next) = current.checked_add(bytes).filter(|&next| next <= limit) else {
+			return false;
+		};
+		sources.insert(key, next);
+
+		true
+	}
+
+	fn release_source(&self, key: SourceKey, bytes: usize) {
+		let mut sources = self
+			.sources
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		if let Entry::Occupied(mut entry) = sources.entry(key) {
+			let remaining = entry.get().saturating_sub(bytes);
+			if remaining == 0 {
+				entry.remove();
+			} else {
+				*entry.get_mut() = remaining;
+			}
+		}
+	}
 }
 
 /// Holds reservations during collection and returns them unless handed to the request.
@@ -111,24 +158,44 @@ impl BodyBudget {
 pub struct BodyBudgetGuard {
 	budget: Arc<BodyBudget>,
 	class: BodyBudgetClass,
+	source: Option<IpAddr>,
+	known_large: bool,
 	reserved: usize,
 }
 
 impl BodyBudgetGuard {
-	/// Starts an empty reservation for one caller class.
+	/// Starts an empty reservation without a known size or client address.
 	#[must_use]
 	pub fn new(budget: &Arc<BodyBudget>, class: BodyBudgetClass) -> Self {
+		Self::new_with_source(budget, class, None, false)
+	}
+
+	/// Starts a reservation with an optional per-source cap for anonymous or
+	/// federation traffic. A known-large authenticated body cannot use the
+	/// small-request headroom, even for its first frame.
+	#[must_use]
+	pub fn new_with_source(
+		budget: &Arc<BodyBudget>,
+		class: BodyBudgetClass,
+		source: Option<IpAddr>,
+		known_large: bool,
+	) -> Self {
 		Self {
 			budget: budget.clone(),
 			class,
+			source: source
+				.filter(|_| class != BodyBudgetClass::Authenticated)
+				.map(address_key),
+			known_large,
 			reserved: 0,
 		}
 	}
 
 	/// Attempts to add bytes to the reservation without waiting for capacity.
 	///
-	/// A failed addition leaves previous reservations held. An authenticated
-	/// body that grows beyond the small threshold must fit under the large ceiling.
+	/// A failed addition leaves previous reservations held. A known-large
+	/// authenticated body must fit under the large ceiling from the first frame;
+	/// other authenticated bodies do so once they grow beyond the small threshold.
 	#[must_use]
 	pub fn try_reserve(&mut self, bytes: usize, limits: BodyBudgetLimits) -> bool {
 		if bytes == 0 {
@@ -138,24 +205,27 @@ impl BodyBudgetGuard {
 		let Some(next_reserved) = self.reserved.checked_add(bytes) else {
 			return false;
 		};
-		let limit = match self.class {
-			| BodyBudgetClass::Authenticated if next_reserved > limits.small_request_bytes =>
-				limits.authenticated_large,
-			| BodyBudgetClass::Authenticated => limits.authenticated,
-			| BodyBudgetClass::Anonymous => limits.anonymous,
-			| BodyBudgetClass::Federation => limits.federation,
+		let (limit, source_limit) = match self.class {
+			| BodyBudgetClass::Authenticated => {
+				let large = self.known_large || next_reserved > limits.small_request_bytes;
+				let limit = if large { limits.authenticated_large } else { limits.authenticated };
+
+				(limit, 0)
+			},
+			| BodyBudgetClass::Anonymous => (limits.anonymous, limits.anonymous_per_source),
+			| BodyBudgetClass::Federation => (limits.federation, limits.federation_per_source),
 		};
 
-		if self
-			.budget
-			.pool(self.class)
-			.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-				current
-					.checked_add(bytes)
-					.filter(|&next| next <= limit)
-			})
-			.is_err()
-		{
+		let source = self.source.map(|ip| (self.class, ip));
+		if source.is_some_and(|key| !self.budget.try_add_source(key, bytes, source_limit)) {
+			return false;
+		}
+
+		if !try_add(self.budget.pool(self.class), bytes, limit) {
+			if let Some(key) = source {
+				self.budget.release_source(key, bytes);
+			}
+
 			return false;
 		}
 
@@ -188,8 +258,18 @@ impl Drop for BodyBudgetGuard {
 			self.budget
 				.pool(self.class)
 				.fetch_sub(self.reserved, Ordering::AcqRel);
+			if let Some(ip) = self.source {
+				self.budget.release_source((self.class, ip), self.reserved);
+			}
 		}
 	}
+}
+
+fn try_add(pool: &AtomicUsize, bytes: usize, limit: usize) -> bool {
+	pool.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+		current.checked_add(bytes).filter(|&next| next <= limit)
+	})
+	.is_ok()
 }
 
 /// Owns a request's reservations after collection, independent of lease clones.
@@ -246,7 +326,9 @@ mod tests {
 	const LIMITS: BodyBudgetLimits = BodyBudgetLimits {
 		small_request_bytes: 2,
 		anonymous: 4,
+		anonymous_per_source: 2,
 		federation: 8,
+		federation_per_source: 2,
 		authenticated_large: 16,
 		authenticated: 20,
 	};
@@ -267,14 +349,18 @@ mod tests {
 		assert_eq!(limits, BodyBudgetLimits {
 			small_request_bytes: 64 * 1024,
 			anonymous: 4 * MIB,
-			federation: 48 * MIB,
+			anonymous_per_source: 512 * 1024,
+			federation: 96 * MIB,
+			federation_per_source: 24 * MIB,
 			authenticated_large: 96 * MIB,
 			authenticated: 100 * MIB,
 		});
 		assert_eq!(BodyBudgetLimits::from_max_request_size(3), BodyBudgetLimits {
 			small_request_bytes: 3,
 			anonymous: 3,
-			federation: 6,
+			anonymous_per_source: 3,
+			federation: 12,
+			federation_per_source: 3,
 			authenticated_large: 12,
 			authenticated: 15,
 		});
@@ -339,6 +425,87 @@ mod tests {
 		assert_eq!(budget.in_flight_authenticated(), 5);
 		drop((next, small));
 		assert_eq!(budget.in_flight_total(), 0);
+	}
+
+	#[test]
+	fn known_large_cannot_use_headroom_even_before_crossing_the_threshold() {
+		let budget = Arc::new(BodyBudget::default());
+		let mut uploads = BodyBudgetGuard::new(&budget, Authenticated);
+		assert!(uploads.try_reserve(LIMITS.authenticated_large, LIMITS));
+
+		let mut declared_large =
+			BodyBudgetGuard::new_with_source(&budget, Authenticated, None, true);
+		assert!(!declared_large.try_reserve(1, LIMITS));
+		assert_eq!(budget.in_flight_authenticated(), LIMITS.authenticated_large);
+		let mut small = BodyBudgetGuard::new(&budget, Authenticated);
+		assert!(small.try_reserve(LIMITS.small_request_bytes, LIMITS));
+	}
+
+	#[test]
+	fn each_class_caps_one_source_without_blocking_others() {
+		let budget = Arc::new(BodyBudget::default());
+		let limits = BodyBudgetLimits::from_max_request_size(24 * 1024 * 1024);
+		let ip = "192.0.2.1".parse().unwrap();
+		let other = "192.0.2.2".parse().unwrap();
+
+		for (class, cap) in [
+			(Anonymous, limits.anonymous_per_source),
+			(Federation, limits.federation_per_source),
+		] {
+			let mut full = BodyBudgetGuard::new_with_source(&budget, class, Some(ip), false);
+			let mut same = BodyBudgetGuard::new_with_source(&budget, class, Some(ip), false);
+			let mut other = BodyBudgetGuard::new_with_source(&budget, class, Some(other), false);
+			assert!(full.try_reserve(cap, limits));
+			assert!(!same.try_reserve(1, limits));
+			assert!(other.try_reserve(cap, limits));
+		}
+
+		assert_eq!(budget.in_flight_total(), 0);
+		assert!(budget.sources.lock().unwrap().is_empty());
+	}
+
+	#[test]
+	fn ipv6_addresses_share_a_cap_only_within_the_same_prefix() {
+		let budget = Arc::new(BodyBudget::default());
+		let first = "2001:db8:1:2::1".parse().unwrap();
+		let same = "2001:db8:1:2::2".parse().unwrap();
+		let other = "2001:db8:1:3::1".parse().unwrap();
+		let mut first = BodyBudgetGuard::new_with_source(&budget, Anonymous, Some(first), false);
+		let mut same = BodyBudgetGuard::new_with_source(&budget, Anonymous, Some(same), false);
+		let mut other = BodyBudgetGuard::new_with_source(&budget, Anonymous, Some(other), false);
+
+		assert!(first.try_reserve(LIMITS.anonymous_per_source, LIMITS));
+		assert!(!same.try_reserve(1, LIMITS));
+		assert!(other.try_reserve(1, LIMITS));
+		assert_eq!(budget.sources.lock().unwrap().len(), 2);
+
+		drop(first);
+		assert!(same.try_reserve(LIMITS.anonymous_per_source, LIMITS));
+		drop((same, other));
+		assert!(budget.sources.lock().unwrap().is_empty());
+	}
+
+	#[test]
+	fn full_class_pool_rolls_back_new_source_reservations() {
+		let budget = Arc::new(BodyBudget::default());
+		let ip = "192.0.2.1".parse().unwrap();
+
+		for (class, cap) in [(Anonymous, LIMITS.anonymous), (Federation, LIMITS.federation)] {
+			let mut fill = BodyBudgetGuard::new(&budget, class);
+			assert!(fill.try_reserve(cap, LIMITS));
+
+			let mut source = BodyBudgetGuard::new_with_source(&budget, class, Some(ip), false);
+			assert!(!source.try_reserve(1, LIMITS));
+			assert!(budget.sources.lock().unwrap().is_empty());
+
+			drop(fill);
+			assert!(source.try_reserve(1, LIMITS));
+			let request = RequestBodyGuard::new();
+			source.transfer_to(&request.lease());
+			assert_eq!(budget.sources.lock().unwrap().len(), 1);
+			drop(request);
+			assert!(budget.sources.lock().unwrap().is_empty());
+		}
 	}
 
 	#[test]

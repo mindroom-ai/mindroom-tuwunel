@@ -56,7 +56,7 @@ mod tests {
 			let (state, _guard) = tuwunel_api::router::state::create(services.clone());
 			// The request layer gives every request the notifier sliding sync
 			// waits on; this router is driven without that layer.
-			let router = api_router(&services.server)
+			let router = api_router(&services.server, state)
 				.with_state(state)
 				.layer(Extension(Arc::new(Notify::new())));
 

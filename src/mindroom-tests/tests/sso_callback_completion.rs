@@ -85,7 +85,7 @@ mod tests {
 
 		let result = harness.with_services(async |services| {
 			let (state, _guard) = tuwunel_api::router::state::create(services.clone());
-			let router = api_router(&services.server).with_state(state);
+			let router = api_router(&services.server, state).with_state(state);
 
 			// --- Scenario A: identity reuse + previous-session deletion --------
 			let reuse_user = user_id!("@reuseone:localhost");

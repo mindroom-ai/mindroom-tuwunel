@@ -10,7 +10,7 @@
 use std::{
 	borrow::Borrow,
 	collections::BTreeMap,
-	net::{IpAddr, Ipv6Addr},
+	net::IpAddr,
 	ops::Bound::{Excluded, Included, Unbounded},
 	sync::{Arc, Mutex},
 	time::{Duration, Instant},
@@ -22,7 +22,8 @@ use ruma::{
 	api::error::{ErrorKind, LimitExceededErrorData, RetryAfter},
 };
 use tuwunel_core::{
-	Error, Result, Server, implement, smallstr::SmallString, smallvec::SmallVec, warn,
+	Error, Result, Server, config::ip_source::address_key, implement, smallstr::SmallString,
+	smallvec::SmallVec, warn,
 };
 
 /// Password login and reauthentication throttles.
@@ -308,17 +309,6 @@ fn reserve_at(
 	let hold = debit_at(&attempts.failed, &key, failed, Axis::Failed, now, RATELIMIT_MAP_CAP)?;
 
 	Ok(Reservation { key, hold, scope })
-}
-
-fn address_key(address: IpAddr) -> IpAddr {
-	match address.to_canonical() {
-		| IpAddr::V4(address) => address.into(),
-		| IpAddr::V6(address) => {
-			let [a, b, c, d, ..] = address.segments();
-
-			Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0).into()
-		},
-	}
 }
 
 fn account_key(user_id: &UserId) -> AccountKey {

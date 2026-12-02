@@ -66,7 +66,7 @@ mod tests {
 			let user_id = user_id!("@fallback:localhost");
 
 			let (state, _guard) = tuwunel_api::router::state::create(services.clone());
-			let router = api_router(&services.server).with_state(state);
+			let router = api_router(&services.server, state).with_state(state);
 
 			// Step 1: redirect grants a session and the grant cookie.
 			let response = router

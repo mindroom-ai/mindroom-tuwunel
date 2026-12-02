@@ -49,7 +49,7 @@ mod tests {
 				.await?;
 		}
 		let (state, _guard) = tuwunel_api::router::state::create(services.clone());
-		let router = api_router(&services.server)
+		let router = api_router(&services.server, state)
 			.with_state(state)
 			.layer(Extension(Arc::new(tokio::sync::Notify::new())));
 		let room = request(

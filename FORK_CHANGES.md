@@ -642,21 +642,35 @@ uses the same authentication order.
 Anonymous bodies are capped at 64 KiB and must finish reading within one
 fifth of `http.receive_timeout` (15 seconds by default). Federation bodies
 must finish reading within the full receive timeout (75 seconds by default),
-even if data keeps arriving. Standard form and JSON extractors also default
-to 64 KiB. The standalone `read_body` helper uses the anonymous policy;
-callers that authenticate first, such as the LiveKit webhook, can opt into
-`read_authenticated_body`. Authenticated and federation requests still
-have a per-request limit of `http.max_request_size`.
+even if data keeps arriving. Email validation, native Apple login, OIDC
+form and JSON submissions, and legacy rendezvous also use anonymous body
+admission. The OIDC userinfo form and legacy rendezvous keep their lower
+endpoint limits. The standalone `read_body` helper uses the anonymous pool
+and deadline but has no request address; callers that authenticate first,
+such as the LiveKit webhook, can opt into `read_authenticated_body`.
+Authenticated and federation bodies still have a per-request limit of
+`http.max_request_size`.
 
-Bytes collected by the Matrix extractor or proxy count until the handler
-returns. The anonymous, federation and authenticated pools are independent:
-by default they allow 4 MiB, 48 MiB and 100 MiB respectively. Only
-authenticated bodies of at most 64 KiB can use the last 4 MiB of the
-authenticated pool, so large uploads cannot use up that headroom. A full
-pool answers 429 `M_LIMIT_EXCEEDED` without waiting. The budget counts body
-bytes, not the memory used by parsed bodies or handler state.
+The anonymous, federation and authenticated pools are independent. By
+default they allow 4 MiB, 96 MiB and 100 MiB respectively. Federation gets
+four times `http.max_request_size`. Where a client address is known, a
+single IPv4 address or IPv6 /64 can hold up to 512 KiB of anonymous bodies
+or 24 MiB of federation bodies by default. The per-source caps use the
+configured client IP source, exempting a loopback socket peer that may
+represent a local reverse proxy. Source entries are removed as soon as
+there are no bytes reserved for them.
+
+The authenticated pool has an extra 4 MiB of headroom at defaults. Bodies
+already known to exceed 64 KiB cannot use it, even for the first frame.
+Bodies of unknown length stop qualifying once they grow past 64 KiB.
+An exhausted pool or source cap answers 429 (`M_LIMIT_EXCEEDED` for Matrix
+errors). Request leases keep the bytes counted until the handler returns;
+Standalone helpers without request parts count them only while reading.
+The budget counts body bytes, not the memory used by parsed bodies or
+handler state.
 Files: `src/core/server/body_budget.rs`, `src/api/router/{body,args,proxy,request}.rs`,
-`src/api/client/rtc/livekit_webhook.rs`, `src/router/{layers,request}.rs`;
+`src/api/client/{routes.rs,rtc/livekit_webhook.rs,rendezvous/}`,
+`src/api/oidc/{routes,userinfo}.rs`, `src/router/{layers,request}.rs`;
 test in `src/main/tests/preauth_body_limits.rs`.
 
 ### Missing-event and state id answers are read up to a limit

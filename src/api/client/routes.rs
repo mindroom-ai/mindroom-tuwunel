@@ -1,5 +1,6 @@
 use axum::{
 	Router,
+	middleware::from_fn_with_state,
 	response::IntoResponse,
 	routing::{MethodRouter, any, get, post, put},
 };
@@ -11,7 +12,7 @@ use ruma::api::{
 	path_builder::PathBuilder,
 };
 use tower_http::set_header::SetResponseHeaderLayer;
-use tuwunel_api::router::RouterExt;
+use tuwunel_api::router::{RouterExt, anonymous_body_middleware};
 use tuwunel_core::{
 	Server,
 	config::{LEGACY_SSO_CALLBACK_PATH, SSO_CALLBACK_PATH},
@@ -28,11 +29,11 @@ use crate::{delegate_delayed_leave_route, get_livekit_token_route, livekit_webho
 /// Builds the client endpoint routes.
 ///
 /// Federation, media and identity provider settings select the configured
-/// route variants.
-pub fn build(server: &Server) -> Router<State> {
+/// route variants. `state` supplies the body admission middleware.
+pub fn build(server: &Server, state: State) -> Router<State> {
 	let config = &server.config;
 	let router = Router::new();
-	let router = register_client_auth_routes(router);
+	let router = register_client_auth_routes(router, state);
 	let router = if config.mounts_legacy_sso_callback() {
 		router.route(concat!("/", LEGACY_SSO_CALLBACK_PATH, "/{idp_id}"), get(sso_callback_route))
 	} else {
@@ -50,7 +51,7 @@ pub fn build(server: &Server) -> Router<State> {
 	);
 
 	let router = register_delayed_event_routes(router);
-	let router = register_client_misc_routes(router);
+	let router = register_client_misc_routes(router, state);
 
 	#[cfg(feature = "livekit")]
 	let router = if config.livekit.is_enabled() {
@@ -77,7 +78,7 @@ pub fn build(server: &Server) -> Router<State> {
 	)
 }
 
-fn register_client_auth_routes(router: Router<State>) -> Router<State> {
+fn register_client_auth_routes(router: Router<State>, state: State) -> Router<State> {
 	router
 		.ruma_route(&client::get_supported_versions_route)
 		.ruma_route(&client::get_register_available_route)
@@ -87,7 +88,8 @@ fn register_client_auth_routes(router: Router<State>) -> Router<State> {
 		.ruma_route(&client::login_token_route)
 		.route(
 			"/_matrix/client/unstable/org.mindroom.login/apple",
-			post(client::native_apple_login_route),
+			post(client::native_apple_login_route)
+				.route_layer(from_fn_with_state(state, anonymous_body_middleware)),
 		)
 		.ruma_route(&client::refresh_token_route)
 		.ruma_route(&client::sso_login_route)
@@ -336,7 +338,7 @@ fn register_delayed_event_routes(router: Router<State>) -> Router<State> {
 		.ruma_route(&client::get_delayed_events_route)
 }
 
-fn register_client_misc_routes(router: Router<State>) -> Router<State> {
+fn register_client_misc_routes(router: Router<State>, state: State) -> Router<State> {
 	router
 		.ruma_route(&client::turn_server_route)
 		.ruma_route(&client::get_transports_route)
@@ -347,7 +349,10 @@ fn register_client_misc_routes(router: Router<State>) -> Router<State> {
 		.route("/_tuwunel/server_version", get(client::tuwunel_server_version))
 		.route(
 			"/_tuwunel/3pid/email/validate",
-			get(client::get_email_validate_route).post(client::post_email_validate_route),
+			get(client::get_email_validate_route).merge(
+				post(client::post_email_validate_route)
+					.route_layer(from_fn_with_state(state, anonymous_body_middleware)),
+			),
 		)
 }
 

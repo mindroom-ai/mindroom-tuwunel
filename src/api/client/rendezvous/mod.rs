@@ -4,17 +4,15 @@ mod get;
 mod msc4388;
 mod put;
 
-use axum::{
-	body::{Body, to_bytes},
-	response::Response,
-};
+use axum::{body::Body, response::Response};
 use bytes::Bytes;
 use http::{
 	HeaderMap, HeaderValue, StatusCode,
-	header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, EXPIRES, LAST_MODIFIED, PRAGMA},
+	header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, EXPIRES, LAST_MODIFIED, PRAGMA},
+	request::Parts,
 };
 use ruma::http_headers::system_time_to_http_date;
-use tuwunel_core::{Err, Result, err, utils::content_disposition::content_type_is};
+use tuwunel_core::{Result, err, utils::content_disposition::content_type_is};
 use tuwunel_service::{Services, rendezvous::Meta};
 
 pub(crate) use self::{
@@ -27,6 +25,8 @@ pub(crate) use self::{
 	},
 	put::put_rendezvous_route,
 };
+
+use crate::router::read_anonymous_body;
 
 pub(super) const TEXT_PLAIN: &str = "text/plain";
 
@@ -41,25 +41,14 @@ pub(super) fn ensure_enabled(services: &Services) -> Result {
 
 #[tracing::instrument(level = "debug", skip_all)]
 pub(super) async fn read_plain_body(
-	headers: &HeaderMap,
+	services: &Services,
+	parts: &Parts,
 	body: Body,
 	max_bytes: usize,
 ) -> Result<Bytes> {
-	validate_content_type(headers)?;
+	validate_content_type(&parts.headers)?;
 
-	let oversized = headers
-		.get(CONTENT_LENGTH)
-		.and_then(|value| value.to_str().ok())
-		.and_then(|value| value.parse::<usize>().ok())
-		.is_some_and(|length| length > max_bytes);
-
-	if oversized {
-		return Err!(Request(TooLarge("Rendezvous payload is too large")));
-	}
-
-	to_bytes(body, max_bytes)
-		.await
-		.map_err(|e| err!(Request(TooLarge("Rendezvous payload is too large: {e}"))))
+	read_anonymous_body(services, parts, body, max_bytes).await
 }
 
 fn validate_content_type(headers: &HeaderMap) -> Result {
