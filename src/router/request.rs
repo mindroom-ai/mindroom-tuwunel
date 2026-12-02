@@ -20,8 +20,8 @@ use tokio::{sync::Notify, task, time::sleep};
 use tower::{Service, ServiceExt};
 use tracing::{Span, field::Empty};
 use tuwunel_core::{
-	Error, Result, debug, debug_error, debug_warn, defer, error, server::RequestBodyGuard,
-	trace, utils::SanitizedUri,
+	Error, Result, debug, debug_error, debug_warn, defer, error, server::RequestBodyGuard, trace,
+	utils::SanitizedUri,
 };
 use tuwunel_service::Services;
 
@@ -187,7 +187,10 @@ where
 		guard
 	});
 
-	let response = inner.oneshot(req).map(IntoResponse::into_response).await;
+	let response = inner
+		.oneshot(req)
+		.map(IntoResponse::into_response)
+		.await;
 	drop(body_guard);
 
 	response

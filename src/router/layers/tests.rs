@@ -105,10 +105,9 @@ async fn default_extractors_use_the_lower_of_the_anonymous_and_configured_limits
 			.route("/", post(async |_body: Bytes| StatusCode::OK))
 			.layer(body_limit_layer(configured));
 
-		for (length, expected) in [
-			(cap, StatusCode::OK),
-			(cap.saturating_add(1), StatusCode::PAYLOAD_TOO_LARGE),
-		] {
+		for (length, expected) in
+			[(cap, StatusCode::OK), (cap.saturating_add(1), StatusCode::PAYLOAD_TOO_LARGE)]
+		{
 			let request = Request::builder()
 				.method("POST")
 				.uri("/")

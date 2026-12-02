@@ -11,7 +11,9 @@ use ruma::api::error::{ErrorKind, LimitExceededErrorData};
 use tokio::time::timeout;
 use tower_http::timeout::TimeoutError;
 use tuwunel_core::{
-	Error, Result, config::Http, err,
+	Error, Result,
+	config::Http,
+	err,
 	server::{
 		BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits, MAX_ANONYMOUS_BODY_BYTES,
 		RequestBodyLease, anonymous_body_timeout,
@@ -88,12 +90,17 @@ fn budget_limits(services: &Services) -> BodyBudgetLimits {
 fn check_content_length(headers: Option<&HeaderMap>, body: &Body, max_bytes: usize) -> Result {
 	let max_bytes = u64::try_from(max_bytes).unwrap_or(u64::MAX);
 	let oversized = headers.is_some_and(|headers| {
-		headers.get_all(CONTENT_LENGTH).iter().any(|value| {
-			let value = value.to_str().unwrap_or_default().trim_ascii();
-			!value.is_empty()
-				&& value.as_bytes().iter().all(u8::is_ascii_digit)
-				&& value.parse::<u64>().map_or(true, |len| len > max_bytes)
-		})
+		headers
+			.get_all(CONTENT_LENGTH)
+			.iter()
+			.any(|value| {
+				let value = value.to_str().unwrap_or_default().trim_ascii();
+				!value.is_empty()
+					&& value.as_bytes().iter().all(u8::is_ascii_digit)
+					&& value
+						.parse::<u64>()
+						.map_or(true, |len| len > max_bytes)
+			})
 	});
 
 	if oversized || body.size_hint().lower() > max_bytes {
@@ -115,7 +122,9 @@ async fn read(
 	let mut guard = BodyBudgetGuard::new(budget, policy.class);
 	let read = collect(body, &mut guard, limits, policy.max_bytes);
 	let bytes = match policy.timeout {
-		| Some(deadline) => timeout(deadline, read).await.map_err(|_| timed_out())??,
+		| Some(deadline) => timeout(deadline, read)
+			.await
+			.map_err(|_| timed_out())??,
 		| None => read.await?,
 	};
 
@@ -229,7 +238,11 @@ mod tests {
 	};
 
 	fn policy(max_bytes: usize) -> BodyPolicy {
-		BodyPolicy { max_bytes, class: BodyBudgetClass::Anonymous, timeout: None }
+		BodyPolicy {
+			max_bytes,
+			class: BodyBudgetClass::Anonymous,
+			timeout: None,
+		}
 	}
 
 	fn framed<const N: usize>(frames: [Frame<Bytes>; N]) -> Body {
@@ -267,7 +280,9 @@ mod tests {
 			Frame::data(source.clone()),
 			Frame::trailers(HeaderMap::new()),
 		]);
-		let (bytes, guard) = read(&budget, LIMITS, None, body, policy(4)).await.unwrap();
+		let (bytes, guard) = read(&budget, LIMITS, None, body, policy(4))
+			.await
+			.unwrap();
 
 		assert_eq!(bytes, source);
 		assert_eq!(bytes.as_ptr(), source.as_ptr());
@@ -284,7 +299,9 @@ mod tests {
 		let budget = Arc::new(BodyBudget::default());
 		let frames = [b"ab", b"cd", b"ef"].map(|frame| Frame::data(Bytes::from_static(frame)));
 		let body = framed(frames);
-		let (bytes, guard) = read(&budget, LIMITS, None, body, policy(6)).await.unwrap();
+		let (bytes, guard) = read(&budget, LIMITS, None, body, policy(6))
+			.await
+			.unwrap();
 
 		assert_eq!(bytes.as_ref(), b"abcdef");
 		assert_eq!(budget.in_flight_total(), 6);
@@ -314,7 +331,9 @@ mod tests {
 		let mut filler = BodyBudgetGuard::new(&budget, BodyBudgetClass::Anonymous);
 		assert!(filler.try_reserve(5, LIMITS));
 		let body = framed([b"12", b"34"].map(|frame| Frame::data(Bytes::from_static(frame))));
-		let error = read(&budget, LIMITS, None, body, policy(8)).await.unwrap_err();
+		let error = read(&budget, LIMITS, None, body, policy(8))
+			.await
+			.unwrap_err();
 
 		assert_eq!(error.status_code(), StatusCode::TOO_MANY_REQUESTS);
 		assert!(matches!(
@@ -333,10 +352,16 @@ mod tests {
 		for (body, status, kind) in [
 			(limited, StatusCode::PAYLOAD_TOO_LARGE, ErrorKind::TooLarge),
 			(idle, StatusCode::REQUEST_TIMEOUT, ErrorKind::Unknown),
-			(failing(io::ErrorKind::TimedOut), StatusCode::REQUEST_TIMEOUT, ErrorKind::Unknown),
+			(
+				failing(io::ErrorKind::TimedOut),
+				StatusCode::REQUEST_TIMEOUT,
+				ErrorKind::Unknown,
+			),
 			(failing(io::ErrorKind::BrokenPipe), StatusCode::BAD_REQUEST, ErrorKind::Unknown),
 		] {
-			let error = read(&budget, LIMITS, None, body, policy(8)).await.unwrap_err();
+			let error = read(&budget, LIMITS, None, body, policy(8))
+				.await
+				.unwrap_err();
 			assert_eq!(error.status_code(), status);
 			assert_eq!(error.kind(), kind);
 			assert_eq!(budget.in_flight_total(), 0);

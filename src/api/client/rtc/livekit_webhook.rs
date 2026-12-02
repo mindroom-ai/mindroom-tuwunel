@@ -25,10 +25,7 @@ pub(crate) async fn livekit_webhook_route(
 
 	services
 		.livekit
-		.webhook(
-			parts.headers.get(AUTHORIZATION),
-			read_authenticated_body(&services, body),
-		)
+		.webhook(parts.headers.get(AUTHORIZATION), read_authenticated_body(&services, body))
 		.map_ok(|()| ANSWER)
 		.await
 }

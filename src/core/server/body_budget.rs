@@ -118,7 +118,11 @@ impl BodyBudgetGuard {
 	/// Starts an empty reservation for one caller class.
 	#[must_use]
 	pub fn new(budget: &Arc<BodyBudget>, class: BodyBudgetClass) -> Self {
-		Self { budget: budget.clone(), class, reserved: 0 }
+		Self {
+			budget: budget.clone(),
+			class,
+			reserved: 0,
+		}
 	}
 
 	/// Attempts to add bytes to the reservation without waiting for capacity.
@@ -131,7 +135,9 @@ impl BodyBudgetGuard {
 			return true;
 		}
 
-		let Some(next_reserved) = self.reserved.checked_add(bytes) else { return false };
+		let Some(next_reserved) = self.reserved.checked_add(bytes) else {
+			return false;
+		};
 		let limit = match self.class {
 			| BodyBudgetClass::Authenticated if next_reserved > limits.small_request_bytes =>
 				limits.authenticated_large,
@@ -144,7 +150,9 @@ impl BodyBudgetGuard {
 			.budget
 			.pool(self.class)
 			.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-				current.checked_add(bytes).filter(|&next| next <= limit)
+				current
+					.checked_add(bytes)
+					.filter(|&next| next <= limit)
 			})
 			.is_err()
 		{
@@ -161,7 +169,10 @@ impl BodyBudgetGuard {
 			return;
 		}
 
-		let mut slot = lease.0.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut slot = lease
+			.0
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
 		if let Some(guards) = slot.as_mut() {
 			guards.push(self);
 		} else {
@@ -209,7 +220,11 @@ impl Default for RequestBodyGuard {
 
 impl Drop for RequestBodyGuard {
 	fn drop(&mut self) {
-		let guards = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+		let guards = self
+			.0
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.take();
 		drop(guards);
 	}
 }
@@ -249,26 +264,20 @@ mod tests {
 		const MIB: usize = 1024 * 1024;
 		let limits = BodyBudgetLimits::from_max_request_size(24 * MIB);
 
-		assert_eq!(
-			limits,
-			BodyBudgetLimits {
-				small_request_bytes: 64 * 1024,
-				anonymous: 4 * MIB,
-				federation: 48 * MIB,
-				authenticated_large: 96 * MIB,
-				authenticated: 100 * MIB,
-			}
-		);
-		assert_eq!(
-			BodyBudgetLimits::from_max_request_size(3),
-			BodyBudgetLimits {
-				small_request_bytes: 3,
-				anonymous: 3,
-				federation: 6,
-				authenticated_large: 12,
-				authenticated: 15,
-			}
-		);
+		assert_eq!(limits, BodyBudgetLimits {
+			small_request_bytes: 64 * 1024,
+			anonymous: 4 * MIB,
+			federation: 48 * MIB,
+			authenticated_large: 96 * MIB,
+			authenticated: 100 * MIB,
+		});
+		assert_eq!(BodyBudgetLimits::from_max_request_size(3), BodyBudgetLimits {
+			small_request_bytes: 3,
+			anonymous: 3,
+			federation: 6,
+			authenticated_large: 12,
+			authenticated: 15,
+		});
 
 		let saturated = BodyBudgetLimits::from_max_request_size(usize::MAX);
 		assert_eq!(saturated.authenticated_large, usize::MAX);
@@ -386,7 +395,9 @@ mod tests {
 			let budget = budget.clone();
 			thread::spawn(move || {
 				let mut guard = BodyBudgetGuard::new(&budget, class);
-				guard.try_reserve(LIMITS.anonymous, LIMITS).then_some(guard)
+				guard
+					.try_reserve(LIMITS.anonymous, LIMITS)
+					.then_some(guard)
 			})
 		});
 		// A winning reservation stays held even after its thread returns.

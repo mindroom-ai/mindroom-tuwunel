@@ -164,8 +164,9 @@ where
 			)
 			.await?;
 			let json_body = parse_json(&request.parts.method, &body, route, scheme)?;
-			let auth = authenticate::<T, ADMIN>(services, &mut request, json_body.as_ref(), route)
-				.await?;
+			let auth =
+				authenticate::<T, ADMIN>(services, &mut request, json_body.as_ref(), route)
+					.await?;
 
 			(body, guard, json_body, auth)
 		} else {
@@ -247,8 +248,8 @@ pub(super) fn parse_json(
 
 	let json_body = from_slice(body).ok();
 	let signed = scheme == Scheme::ServerSignatures;
-	let json_endpoint = signed
-		|| matches!(*method, Method::POST | Method::PUT | Method::DELETE | Method::PATCH);
+	let json_endpoint =
+		signed || matches!(*method, Method::POST | Method::PUT | Method::DELETE | Method::PATCH);
 
 	if json_body.is_some() || !json_endpoint {
 		return Ok(json_body);

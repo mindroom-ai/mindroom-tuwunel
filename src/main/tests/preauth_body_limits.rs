@@ -136,10 +136,7 @@ async fn proxy_bodies(services: &Services, base: &str) -> Result {
 		.fallback(stand_in)
 		.with_state((seen, release.clone()));
 	let mut tasks = JoinSet::new();
-	tasks.spawn_on(
-		from_tcp(listener)?.serve(app.into_make_service()),
-		services.server.runtime(),
-	);
+	tasks.spawn_on(from_tcp(listener)?.serve(app.into_make_service()), services.server.runtime());
 
 	let registration: Registration = RegistrationInit {
 		id: "body_limits".to_owned(),
@@ -190,7 +187,13 @@ async fn proxy_bodies(services: &Services, base: &str) -> Result {
 			.map_err(|_| err!("the proxy did not forward the request in time"))?
 			.ok_or_else(|| err!("the appservice closed before receiving the request"))?;
 		assert_eq!(forwarded, payload);
-		assert_eq!(services.server.body_budget.in_flight_authenticated(), LARGE_UPLOAD);
+		assert_eq!(
+			services
+				.server
+				.body_budget
+				.in_flight_authenticated(),
+			LARGE_UPLOAD
+		);
 		release.notify_one();
 
 		Ok::<_, tuwunel_core::Error>(())
@@ -207,7 +210,9 @@ async fn stand_in(
 	State((seen, release)): State<(UnboundedSender<Bytes>, Arc<Notify>)>,
 	request: Request,
 ) -> StatusCode {
-	let body = to_bytes(request.into_body(), LARGE_UPLOAD).await.unwrap_or_default();
+	let body = to_bytes(request.into_body(), LARGE_UPLOAD)
+		.await
+		.unwrap_or_default();
 	seen.send(body).ok();
 	release.notified().await;
 
@@ -383,7 +388,9 @@ async fn federation_pool_isolation(services: &Services, base: &str) -> Result {
 
 async fn small_client_requests(services: &Services, base: &str) -> Result {
 	let client = Client { services, base, token: USER_TOKEN };
-	client.post("keys/query", &json!({"device_keys": {}})).await?;
+	client
+		.post("keys/query", &json!({"device_keys": {}}))
+		.await?;
 
 	// Give the anonymous login-flows request a small body to reserve.
 	let response = services
@@ -471,8 +478,8 @@ async fn raw_request(base: &str, method: &str, path: &str, headers: &str) -> Res
 		.strip_prefix("http://")
 		.ok_or_else(|| err!("expected plain HTTP"))?;
 	let head = format!(
-		"{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
-		 Content-Type: application/json\r\n{headers}\r\n"
+		"{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: \
+		 application/json\r\n{headers}\r\n"
 	);
 	let mut stream = TcpStream::connect(addr).await?;
 	stream.write_all(head.as_bytes()).await?;
@@ -541,7 +548,9 @@ fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn split_bytes<'a>(bytes: &'a [u8], delimiter: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
-	let offset = bytes.windows(delimiter.len()).position(|window| window == delimiter)?;
+	let offset = bytes
+		.windows(delimiter.len())
+		.position(|window| window == delimiter)?;
 	let (head, tail) = bytes.split_at(offset);
 
 	Some((head, tail.strip_prefix(delimiter)?))

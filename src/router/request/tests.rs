@@ -57,11 +57,19 @@ async fn accounted_handler(
 #[tokio::test]
 async fn end_of_stream_requests_do_not_get_a_lease() {
 	for method in [Method::GET, Method::POST, Method::DELETE] {
-		let request = Request::builder().method(method).body(Body::empty()).unwrap();
+		let request = Request::builder()
+			.method(method)
+			.body(Body::empty())
+			.unwrap();
 		assert!(request.body().is_end_stream());
 
 		let inner = service_fn(async |request: Request<Body>| {
-			assert!(request.extensions().get::<RequestBodyLease>().is_none());
+			assert!(
+				request
+					.extensions()
+					.get::<RequestBodyLease>()
+					.is_none()
+			);
 			Ok::<_, Infallible>(StatusCode::OK)
 		});
 		assert_eq!(dispatch(request, inner).await.status(), StatusCode::OK);
