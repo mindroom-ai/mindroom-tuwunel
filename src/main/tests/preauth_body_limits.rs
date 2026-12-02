@@ -410,8 +410,8 @@ async fn authenticated_headroom(services: &Services, base: &str) -> Result {
 	assert!(uploads.try_reserve(limits.authenticated_large, limits));
 
 	let headers = format!(
-		"Authorization: Bearer {USER_TOKEN}\r\nContent-Type: application/octet-stream\r\n\
-		 Content-Length: {LARGE_UPLOAD}\r\n"
+		"Authorization: Bearer {USER_TOKEN}\r\nContent-Type: \
+		 application/octet-stream\r\nContent-Length: {LARGE_UPLOAD}\r\n"
 	);
 	let mut stream = raw_request(base, "POST", UPLOAD, &headers).await?;
 	let first_frame = Bytes::from(vec![b'x'; 16 * 1024]);
@@ -419,10 +419,8 @@ async fn authenticated_headroom(services: &Services, base: &str) -> Result {
 
 	// Keep the upload incomplete and the socket open. An implementation that
 	// takes these bytes from the small-request headroom waits for another frame.
-	let (response, ()) = tokio::try_join!(
-		raw_matrix_response(stream),
-		small_client_requests(services, base),
-	)?;
+	let (response, ()) =
+		tokio::try_join!(raw_matrix_response(stream), small_client_requests(services, base),)?;
 	assert_eq!(response, (429, "M_LIMIT_EXCEEDED".into()));
 	let response = federation_transaction(services, base, "authenticated-headroom").await?;
 	let status = response.status();
@@ -546,9 +544,8 @@ async fn raw_request(base: &str, method: &str, path: &str, headers: &str) -> Res
 	let addr = base
 		.strip_prefix("http://")
 		.ok_or_else(|| err!("expected plain HTTP"))?;
-	let head = format!(
-		"{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{headers}\r\n"
-	);
+	let head =
+		format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{headers}\r\n");
 	let mut stream = TcpStream::connect(addr).await?;
 	stream.write_all(head.as_bytes()).await?;
 

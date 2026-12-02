@@ -62,7 +62,9 @@ impl BodyBudgetLimits {
 		Self {
 			small_request_bytes,
 			anonymous,
-			anonymous_per_source: (anonymous / 8).max(small_request_bytes).min(anonymous),
+			anonymous_per_source: (anonymous / 8)
+				.max(small_request_bytes)
+				.min(anonymous),
 			federation,
 			federation_per_source: max_request_size.min(federation),
 			authenticated_large,
@@ -128,7 +130,10 @@ impl BodyBudget {
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner);
 		let current = sources.get(&key).copied().unwrap_or_default();
-		let Some(next) = current.checked_add(bytes).filter(|&next| next <= limit) else {
+		let Some(next) = current
+			.checked_add(bytes)
+			.filter(|&next| next <= limit)
+		else {
 			return false;
 		};
 		sources.insert(key, next);
@@ -208,7 +213,11 @@ impl BodyBudgetGuard {
 		let (limit, source_limit) = match self.class {
 			| BodyBudgetClass::Authenticated => {
 				let large = self.known_large || next_reserved > limits.small_request_bytes;
-				let limit = if large { limits.authenticated_large } else { limits.authenticated };
+				let limit = if large {
+					limits.authenticated_large
+				} else {
+					limits.authenticated
+				};
 
 				(limit, 0)
 			},
@@ -217,7 +226,11 @@ impl BodyBudgetGuard {
 		};
 
 		let source = self.source.map(|ip| (self.class, ip));
-		if source.is_some_and(|key| !self.budget.try_add_source(key, bytes, source_limit)) {
+		if source.is_some_and(|key| {
+			!self
+				.budget
+				.try_add_source(key, bytes, source_limit)
+		}) {
 			return false;
 		}
 
@@ -259,7 +272,8 @@ impl Drop for BodyBudgetGuard {
 				.pool(self.class)
 				.fetch_sub(self.reserved, Ordering::AcqRel);
 			if let Some(ip) = self.source {
-				self.budget.release_source((self.class, ip), self.reserved);
+				self.budget
+					.release_source((self.class, ip), self.reserved);
 			}
 		}
 	}
@@ -267,7 +281,9 @@ impl Drop for BodyBudgetGuard {
 
 fn try_add(pool: &AtomicUsize, bytes: usize, limit: usize) -> bool {
 	pool.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-		current.checked_add(bytes).filter(|&next| next <= limit)
+		current
+			.checked_add(bytes)
+			.filter(|&next| next <= limit)
 	})
 	.is_ok()
 }

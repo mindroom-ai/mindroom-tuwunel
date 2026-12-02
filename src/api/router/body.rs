@@ -103,21 +103,20 @@ pub(super) async fn read_body_for_request(
 	let source = match policy.class {
 		| BodyBudgetClass::Authenticated => None,
 		| BodyBudgetClass::Anonymous | BodyBudgetClass::Federation => {
-			let source = services.server.config.http.ip_source.unwrap_or_default();
+			let source = services
+				.server
+				.config
+				.http
+				.ip_source
+				.unwrap_or_default();
 			rate_limit_ip(parts)
 				.ok()
 				.filter(|&ip| source.identifies_client(ip))
 		},
 	};
-	let (bytes, guard) = read(
-		&services.server.body_budget,
-		limits,
-		Some(&parts.headers),
-		source,
-		body,
-		policy,
-	)
-	.await?;
+	let (bytes, guard) =
+		read(&services.server.body_budget, limits, Some(&parts.headers), source, body, policy)
+			.await?;
 
 	if let Some(lease) = parts.extensions.get::<RequestBodyLease>() {
 		guard.transfer_to(lease);
