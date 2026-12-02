@@ -317,13 +317,8 @@ impl Drop for BodyBudgetGuard {
 	}
 }
 
-#[allow(
-	deprecated,
-	clippy::allow_attributes,
-	reason = "AtomicUsize::try_update is unavailable on the Rust 1.95 MSRV"
-)]
 fn try_add(pool: &AtomicUsize, bytes: usize, limit: usize) -> bool {
-	pool.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+	pool.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
 		current
 			.checked_add(bytes)
 			.filter(|&next| next <= limit)
