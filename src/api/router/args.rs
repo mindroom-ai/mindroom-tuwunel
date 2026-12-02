@@ -189,10 +189,8 @@ where
 						.get::<MasAuthenticated>()
 						.is_none();
 
-				if anonymous && json_tokens(&request.body) > MAX_ANONYMOUS_JSON_TOKENS {
-					return Err!(Request(TooLarge(
-						"Request body has too many JSON values for an unauthenticated request."
-					)));
+				if anonymous {
+					check_anonymous_json_tokens(&request.body)?;
 				}
 
 				parse_json(&request, route, scheme)?
@@ -232,6 +230,17 @@ pub(super) fn record_auth_context(span: &tracing::Span, auth: &Auth) {
 /// structure of such a body's tree to a few hundred KiB on top of the bytes of
 /// its strings.
 const MAX_ANONYMOUS_JSON_TOKENS: usize = 1024;
+
+/// Bounds the structure of an unauthenticated request body before JSON parsing.
+pub fn check_anonymous_json_tokens(body: &[u8]) -> Result {
+	if json_tokens(body) > MAX_ANONYMOUS_JSON_TOKENS {
+		return Err!(Request(TooLarge(
+			"Request body has too many JSON values for an unauthenticated request."
+		)));
+	}
+
+	Ok(())
+}
 
 /// Parses canonical JSON while retaining ordinary JSON for typed deserialization.
 ///

@@ -1,15 +1,16 @@
 #![cfg(test)]
 
+use reqwest::{StatusCode, header::CONTENT_TYPE};
 use serde_json::{Map, Value, json};
 use tuwunel_core::Result;
 use tuwunel_service::Services;
 
 use self::{
-	client::{Client, register},
+	client::{Client, field, register},
 	fixture::boot,
 };
 
-#[expect(dead_code)] // Only posting and registration are used from the client harness.
+#[expect(dead_code)] // Only part of the client API harness is used here.
 mod client;
 mod fixture;
 
@@ -102,6 +103,34 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	let body: Value = response.json().await?;
 
 	assert_eq!(status, 200, "{body}");
+
+	rendezvous_put_limits(services, base).await
+}
+
+async fn rendezvous_put_limits(services: &Services, base: &str) -> Result {
+	let url = format!("{base}/_matrix/client/unstable/io.element.msc4388/rendezvous/missing/txn");
+	let truncated = format!("[{}", r#"{"a":0},"#.repeat(512));
+	let oversized = "x".repeat(65_536);
+
+	// Both bodies are invalid JSON. The truncated array fits the byte limit,
+	// and the oversized body has no JSON tokens.
+	for (case, request_body) in [("truncated", truncated), ("oversized", oversized)] {
+		let response = services
+			.client
+			.clients
+			.default
+			.put(&url)
+			.header(CONTENT_TYPE, "application/json")
+			.body(request_body)
+			.send()
+			.await?;
+
+		let status = response.status();
+		let body: Value = response.json().await?;
+
+		assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{case}: {body}");
+		assert_eq!(field(&body, "errcode")?, "M_TOO_LARGE", "{case}");
+	}
 
 	Ok(())
 }

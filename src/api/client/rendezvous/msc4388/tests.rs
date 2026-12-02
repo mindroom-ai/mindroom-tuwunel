@@ -5,13 +5,20 @@ use ruma::api::error::ErrorKind;
 
 use super::{
 	Error, SEC_FETCH_DEST, SEC_FETCH_MODE, SEC_FETCH_SITE, SEC_FETCH_USER, data_to_string,
-	ensure_safe_get, ensure_txn_id, max_data_bytes,
+	ensure_safe_get, ensure_txn_id, max_data_bytes, max_put_body_bytes,
 };
 
 #[test]
 fn payload_limit_never_exceeds_msc_limit() {
 	assert_eq!(max_data_bytes(1_024), 1_024);
 	assert_eq!(max_data_bytes(usize::MAX), 4_096);
+}
+
+#[test]
+fn put_body_limit_accounts_for_escapes_and_http_limit() {
+	assert_eq!(max_put_body_bytes(usize::MAX, usize::MAX), 28_672);
+	assert_eq!(max_put_body_bytes(1_024, usize::MAX), 10_240);
+	assert_eq!(max_put_body_bytes(usize::MAX, 16_384), 16_384);
 }
 
 #[test]

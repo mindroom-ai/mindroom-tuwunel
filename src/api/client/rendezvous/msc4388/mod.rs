@@ -43,6 +43,7 @@ struct ConcurrentWriteResponse {
 }
 
 const MAX_DATA_BYTES: usize = 4_096;
+const PUT_BODY_ENVELOPE_BYTES: usize = 4_096;
 const SEC_FETCH_DEST: &str = "sec-fetch-dest";
 const SEC_FETCH_MODE: &str = "sec-fetch-mode";
 const SEC_FETCH_SITE: &str = "sec-fetch-site";
@@ -105,6 +106,15 @@ pub(super) fn ensure_data_size(services: &Services, data: &str) -> CoreResult {
 }
 
 fn max_data_bytes(configured: usize) -> usize { configured.min(MAX_DATA_BYTES) }
+
+fn max_put_body_bytes(configured: usize, max_request_size: usize) -> usize {
+	// RFC 8259's \u00XX escapes can expand one data byte to six bytes.
+	// Reserve room for the other fields, whitespace and duplicate keys.
+	max_data_bytes(configured)
+		.saturating_mul(6)
+		.saturating_add(PUT_BODY_ENVELOPE_BYTES)
+		.min(max_request_size)
+}
 
 pub(super) fn ensure_safe_get(headers: &HeaderMap) -> CoreResult {
 	let destination = headers

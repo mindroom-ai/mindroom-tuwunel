@@ -638,8 +638,16 @@ the authentication error rather than `M_NOT_JSON`. A request without an
 authenticated user or MAS, as for login, registration and token requests, is
 refused with `M_TOO_LARGE` when its body holds more than 1,024 brackets, commas
 and colons outside strings; those bodies hold a few dozen values. Upstream has
-the same bug. Files: `src/api/router/args.rs`, `src/api/router.rs`,
-`src/api/mas/mod.rs`; test in `src/main/tests/client_body_after_auth.rs`.
+the same bug.
+
+`put_msc4388_route` also checks the token limit before parsing. Its raw PUT
+body limit is six times the allowed payload size (up to 4,096 bytes) to
+account for JSON escaping, plus 4,096 bytes for the envelope, without
+exceeding `max_request_size`. A recorded transaction still replays without
+reading its body. Files: `src/api/router/args.rs`, `src/api/router.rs`,
+`src/api/mas/mod.rs`, `src/api/client/rendezvous/msc4388/{mod.rs,put.rs}`;
+tests in `src/api/client/rendezvous/msc4388/tests.rs` and
+`src/main/tests/{client_body_after_auth.rs,rendezvous_msc4388.rs}`.
 
 ### Missing-event and state id answers are read up to a limit
 

@@ -1,7 +1,7 @@
 use std::result::Result as StdResult;
 
 use axum::{
-	body::Body,
+	body::{Body, to_bytes},
 	extract::{Path, State, rejection::PathRejection},
 };
 use bytes::Bytes;
@@ -17,8 +17,10 @@ use tuwunel_service::{
 	rendezvous::{Attempt, Meta, Put},
 };
 
-use super::{Error, Result, ensure_available, ensure_data_size, ensure_txn_id};
-use crate::{ClientIp, RumaResponse, router::read_body};
+use super::{
+	Error, Result, ensure_available, ensure_data_size, ensure_txn_id, max_put_body_bytes,
+};
+use crate::{ClientIp, RumaResponse, router::check_anonymous_json_tokens};
 
 type Id = SmallString<[u8; 32]>;
 type SequenceToken = SmallString<[u8; 43]>;
@@ -74,7 +76,15 @@ async fn send(services: &Services, id: &str, txn_id: &TransactionId, body: Body)
 }
 
 async fn parse_body(services: &Services, body: Body) -> CoreResult<SendBody> {
-	let body = read_body(services, body).await?;
+	let max_bytes = max_put_body_bytes(
+		services.config.rendezvous.session_max_bytes,
+		services.server.config.http.max_request_size,
+	);
+	let body = to_bytes(body, max_bytes)
+		.await
+		.map_err(|e| err!(Request(TooLarge("Rendezvous payload is too large: {e}"))))?;
+
+	check_anonymous_json_tokens(&body)?;
 
 	// As the Ruma extractor: syntax outranks a field error, and a duplicate key
 	// keeps its last value.
