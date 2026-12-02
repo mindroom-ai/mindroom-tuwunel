@@ -613,6 +613,15 @@ again when its room's turn comes. Upstream has the same bug. Files:
 `src/main/tests/federation_inbound_parse.rs` and
 `src/main/tests/federation_origin_key_fetch.rs`.
 
+### Federated invite and knock summaries use the client stripped-state shape
+
+Legacy entries without a string event type and state key, a valid Matrix sender
+ID, or object content are omitted. Only those four fields are sent to clients.
+For both legacy entries and full PDUs, stripped membership content drops
+`displayname` and `avatar_url` values that are neither strings nor null. The
+signed events and federation verification rules are unchanged. Files:
+`src/service/membership/{stripped_state.rs,knock.rs}`.
+
 ### Client bodies are parsed after authentication
 
 A client request's body was also parsed into a JSON tree before the request
