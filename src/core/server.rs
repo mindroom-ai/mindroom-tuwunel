@@ -21,8 +21,9 @@ use tokio::{runtime, sync::broadcast};
 
 pub use self::{
 	body_budget::{
-		BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits, MAX_ANONYMOUS_BODY_BYTES,
-		RequestBodyGuard, RequestBodyLease, anonymous_body_limit, anonymous_body_timeout,
+		BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits, BodyBudgetSource,
+		MAX_ANONYMOUS_BODY_BYTES, PoolLimits, RequestBodyGuard, RequestBodyLease,
+		SMALL_ANONYMOUS_BODY_BYTES, anonymous_body_limit, anonymous_body_timeout,
 	},
 	progress::Progress,
 };

@@ -1,10 +1,11 @@
 use std::result::Result as StdResult;
 
 use axum::{
-	body::{Body, to_bytes},
-	extract::{Path, State, rejection::PathRejection},
+	body::Body,
+	extract::{Path, Request, State, rejection::PathRejection},
 };
 use bytes::Bytes;
+use http::request::Parts;
 use ruma::{
 	OwnedTransactionId, TransactionId,
 	api::client::rendezvous::update_rendezvous_session::msc4388::Response,
@@ -20,7 +21,10 @@ use tuwunel_service::{
 use super::{
 	Error, Result, ensure_available, ensure_data_size, ensure_txn_id, max_put_body_bytes,
 };
-use crate::{ClientIp, RumaResponse, router::check_anonymous_json_tokens};
+use crate::{
+	ClientIp, RumaResponse,
+	router::{check_anonymous_json_tokens, read_anonymous_body},
+};
 
 type Id = SmallString<[u8; 32]>;
 type SequenceToken = SmallString<[u8; 43]>;
@@ -37,7 +41,7 @@ pub(crate) async fn put_msc4388_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	path: StdResult<Path<PathParams>, PathRejection>,
-	body: Body,
+	request: Request,
 ) -> Result<RumaResponse<Response>> {
 	ensure_available(&services, client)?;
 
@@ -45,11 +49,13 @@ pub(crate) async fn put_msc4388_route(
 
 	ensure_txn_id(&txn_id)?;
 
+	let (parts, body) = request.into_parts();
+
 	// MSC4388: a recorded transaction is answered before the body is validated,
 	// which the Ruma extractor would parse first.
 	let meta = match services.rendezvous.recorded(&id, &txn_id) {
 		| Some(meta) => meta,
-		| None => send(&services, &id, &txn_id, body).await?,
+		| None => send(&services, &id, &txn_id, &parts, body).await?,
 	};
 
 	let sequence_token = meta.sequence_token().to_owned();
@@ -57,8 +63,14 @@ pub(crate) async fn put_msc4388_route(
 	Ok(RumaResponse(Response { sequence_token }))
 }
 
-async fn send(services: &Services, id: &str, txn_id: &TransactionId, body: Body) -> Result<Meta> {
-	let SendBody { sequence_token, data } = parse_body(services, body).await?;
+async fn send(
+	services: &Services,
+	id: &str,
+	txn_id: &TransactionId,
+	parts: &Parts,
+	body: Body,
+) -> Result<Meta> {
+	let SendBody { sequence_token, data } = parse_body(services, parts, body).await?;
 
 	ensure_data_size(services, &data)?;
 
@@ -75,14 +87,12 @@ async fn send(services: &Services, id: &str, txn_id: &TransactionId, body: Body)
 	}
 }
 
-async fn parse_body(services: &Services, body: Body) -> CoreResult<SendBody> {
+async fn parse_body(services: &Services, parts: &Parts, body: Body) -> CoreResult<SendBody> {
 	let max_bytes = max_put_body_bytes(
 		services.config.rendezvous.session_max_bytes,
 		services.server.config.http.max_request_size,
 	);
-	let body = to_bytes(body, max_bytes)
-		.await
-		.map_err(|e| err!(Request(TooLarge("Rendezvous payload is too large: {e}"))))?;
+	let body = read_anonymous_body(services, parts, body, max_bytes).await?;
 
 	check_anonymous_json_tokens(&body)?;
 

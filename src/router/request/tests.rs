@@ -43,8 +43,9 @@ async fn accounted_handler(
 ) -> StatusCode {
 	let body = to_bytes(body, 16).await.unwrap();
 	assert_eq!(body.as_ref(), b"data");
-	let mut guard = BodyBudgetGuard::new(&budget, BodyBudgetClass::Authenticated);
-	assert!(guard.try_reserve(body.len(), BodyBudgetLimits::from_max_request_size(16)));
+	let limits = BodyBudgetLimits::from_max_request_size(16);
+	let mut guard = BodyBudgetGuard::new(&budget, BodyBudgetClass::Authenticated, limits);
+	assert!(guard.try_reserve(body.len()));
 	guard.transfer_to(&lease);
 	drop(lease);
 

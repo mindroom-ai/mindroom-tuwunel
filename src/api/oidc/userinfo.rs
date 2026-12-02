@@ -32,8 +32,17 @@ pub(crate) async fn userinfo_route(
 		.await
 		.unwrap_or_else(|e| {
 			let status = e.status_code();
-			let msg = e.sanitized_message();
-			let mut resp = oauth_error(status, "invalid_token", &msg);
+			let code = match status {
+				| StatusCode::TOO_MANY_REQUESTS => "slow_down",
+				| StatusCode::PAYLOAD_TOO_LARGE | StatusCode::REQUEST_TIMEOUT =>
+					"invalid_request",
+				| _ => "invalid_token",
+			};
+			let mut resp = oauth_error(status, code, &e.sanitized_message());
+			if code != "invalid_token" {
+				resp.headers_mut()
+					.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+			}
 
 			// RFC 6750 §3: include WWW-Authenticate on 401 responses.
 			if status == StatusCode::UNAUTHORIZED {

@@ -643,8 +643,9 @@ the same bug.
 `put_msc4388_route` also checks the token limit before parsing. Its raw PUT
 body limit is six times the allowed payload size (up to 4,096 bytes) to
 account for JSON escaping, plus 4,096 bytes for the envelope, without
-exceeding `max_request_size`. A recorded transaction still replays without
-reading its body. Files: `src/api/router/args.rs`, `src/api/router.rs`,
+exceeding `max_request_size`. The PUT uses anonymous body admission, but a
+recorded transaction still replays without reading its body or reserving bytes.
+Files: `src/api/router/args.rs`, `src/api/router.rs`,
 `src/api/mas/mod.rs`, `src/api/client/rendezvous/msc4388/{mod.rs,put.rs}`;
 tests in `src/api/client/rendezvous/msc4388/tests.rs` and
 `src/main/tests/{client_body_after_auth.rs,rendezvous_msc4388.rs}`.
@@ -663,30 +664,27 @@ fifth of `http.receive_timeout` (15 seconds by default). Federation bodies
 must finish reading within the full receive timeout (75 seconds by default),
 even if data keeps arriving. Email validation, native Apple login, OIDC
 form and JSON submissions, and legacy rendezvous also use anonymous body
-admission. The OIDC userinfo form and legacy rendezvous keep their lower
-endpoint limits. The standalone `read_body` helper uses the anonymous pool
-and deadline but has no request address; callers that authenticate first,
-such as the LiveKit webhook, can opt into `read_authenticated_body`.
-Authenticated and federation bodies still have a per-request limit of
-`http.max_request_size`.
+admission, as do unrecorded MSC4388 PUTs. Endpoint-specific lower size
+limits still apply. The LiveKit webhook uses authenticated admission after
+its token verifies. Authenticated and federation bodies still have a
+per-request limit of `http.max_request_size`.
 
-The anonymous, federation and authenticated pools are independent. By
-default they allow 4 MiB, 96 MiB and 100 MiB respectively. Federation gets
-four times `http.max_request_size`. Where a client address is known, a
-single IPv4 address or IPv6 /64 can hold up to 512 KiB of anonymous bodies
-or 24 MiB of federation bodies by default. The per-source caps use the
-configured client IP source, exempting a loopback socket peer that may
-represent a local reverse proxy. Source entries are removed as soon as
-there are no bytes reserved for them.
+The pools are independent. At defaults, the anonymous pool allows 4 MiB
+plus 1 MiB of headroom for bodies up to 4 KiB; federation and authenticated
+pools each allow 96 MiB (four times `http.max_request_size`) plus 4 MiB for
+bodies up to 64 KiB. Declared-large bodies cannot use the headroom even for
+the first frame, and streaming bodies stop qualifying if they grow past the
+threshold. Anonymous and federation bodies also have default per-source caps
+of 512 KiB and 24 MiB respectively, keyed by IPv4 address or IPv6 /64. The
+caps use the IP source installed on the router. Missing or invalid configured
+forwarding headers share an unknown-source bucket; loopback socket peers
+remain exempt when the socket itself is the source.
 
-The authenticated pool has an extra 4 MiB of headroom at defaults. Bodies
-already known to exceed 64 KiB cannot use it, even for the first frame.
-Bodies of unknown length stop qualifying once they grow past 64 KiB.
 An exhausted pool or source cap answers 429 (`M_LIMIT_EXCEEDED` for Matrix
-errors). Request leases keep the bytes counted until the handler returns;
-Standalone helpers without request parts count them only while reading.
-The budget counts body bytes, not the memory used by parsed bodies or
-handler state.
+and `slow_down` for OAuth/OIDC API responses). OAuth/OIDC API body size and
+read deadline errors use `invalid_request`. Request leases keep the raw
+bytes counted until the handler returns; the budget does not count parsed
+bodies or handler state.
 Files: `src/core/server/body_budget.rs`, `src/api/router/{body,args,proxy,request}.rs`,
 `src/api/client/{routes.rs,rtc/livekit_webhook.rs,rendezvous/}`,
 `src/api/oidc/{routes,userinfo}.rs`, `src/router/{layers,request}.rs`;
