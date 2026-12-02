@@ -344,7 +344,7 @@ mod tests {
 		}
 
 		let (state, _guard) = tuwunel_api::router::state::create(services.clone());
-		let router = super::support::api_router(&services.server, state).with_state(state);
+		let router = super::support::api_router(&services.server).with_state(state);
 
 		let body = request(
 			&router,

@@ -65,7 +65,7 @@ mod tests {
 			.await?;
 
 		let (state, _guard) = tuwunel_api::router::state::create(services.clone());
-		let router = api_router(&services.server, state).with_state(state);
+		let router = api_router(&services.server).with_state(state);
 		let created = request(
 			&router,
 			"POST",

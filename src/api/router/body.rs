@@ -2,10 +2,15 @@
 
 use std::{error::Error as StdError, io, net::IpAddr, sync::Arc, time::Duration};
 
-use axum::{body::Body, extract::State, middleware::Next, response::Response};
+use axum::{
+	body::Body,
+	handler::Handler,
+	response::{IntoResponse, Response},
+};
 use bytes::{Bytes, BytesMut};
+use futures::{FutureExt, future::BoxFuture};
 use http::{HeaderMap, Request, StatusCode, header::CONTENT_LENGTH, request::Parts};
-use http_body_util::{BodyExt, LengthLimitError};
+use http_body_util::BodyExt;
 use hyper::body::Body as _;
 use ruma::api::error::{ErrorKind, LimitExceededErrorData};
 use tokio::time::timeout;
@@ -15,13 +20,13 @@ use tuwunel_core::{
 	config::Http,
 	err,
 	server::{
-		BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits, MAX_ANONYMOUS_BODY_BYTES,
-		RequestBodyLease, anonymous_body_timeout,
+		BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits, RequestBodyLease,
+		anonymous_body_limit, anonymous_body_timeout,
 	},
 };
 use tuwunel_service::Services;
 
-use super::client_ip::rate_limit_ip;
+use super::{State, client_ip::rate_limit_ip};
 
 #[derive(Clone, Copy)]
 pub(super) struct BodyPolicy {
@@ -41,7 +46,7 @@ impl BodyPolicy {
 
 	pub(super) fn anonymous(http: &Http) -> Self {
 		Self {
-			max_bytes: MAX_ANONYMOUS_BODY_BYTES.min(http.max_request_size),
+			max_bytes: anonymous_body_limit(http.max_request_size),
 			class: BodyBudgetClass::Anonymous,
 			timeout: Some(anonymous_body_timeout(http.receive_timeout)),
 		}
@@ -57,21 +62,34 @@ impl BodyPolicy {
 }
 
 /// Applies anonymous body admission before a public form or JSON extractor.
-pub async fn anonymous_body_middleware(
-	State(services): State<crate::State>,
-	request: Request<Body>,
-	next: Next,
-) -> Result<Response> {
-	if request.body().is_end_stream() {
-		return Ok(next.run(request).await);
+#[derive(Clone, Copy)]
+pub struct AnonymousBody<H>(pub H);
+
+impl<H, T> Handler<T, State> for AnonymousBody<H>
+where
+	H: Handler<T, State>,
+{
+	type Future = BoxFuture<'static, Response>;
+
+	fn call(self, request: Request<Body>, state: State) -> Self::Future {
+		async move {
+			if request.body().is_end_stream() {
+				return self.0.call(request, state).await;
+			}
+
+			let (parts, body) = request.into_parts();
+			let policy = BodyPolicy::anonymous(&state.server.config.http);
+			let (bytes, _guard) =
+				match read_body_for_request(&state, &parts, body, policy).await {
+					| Ok(collected) => collected,
+					| Err(error) => return error.into_response(),
+				};
+			let request = Request::from_parts(parts, Body::from(bytes));
+
+			self.0.call(request, state).await
+		}
+		.boxed()
 	}
-
-	let (parts, body) = request.into_parts();
-	let policy = BodyPolicy::anonymous(&services.server.config.http);
-	let (bytes, _guard) = read_body_for_request(&services, &parts, body, policy).await?;
-	let request = Request::from_parts(parts, Body::from(bytes));
-
-	Ok(next.run(request).await)
 }
 
 /// Reads a public endpoint's body using anonymous admission and its own size cap.
@@ -100,20 +118,7 @@ pub(super) async fn read_body_for_request(
 	policy: BodyPolicy,
 ) -> Result<(Bytes, Option<BodyBudgetGuard>)> {
 	let limits = budget_limits(services);
-	let source = match policy.class {
-		| BodyBudgetClass::Authenticated => None,
-		| BodyBudgetClass::Anonymous | BodyBudgetClass::Federation => {
-			let source = services
-				.server
-				.config
-				.http
-				.ip_source
-				.unwrap_or_default();
-			rate_limit_ip(parts)
-				.ok()
-				.filter(|&ip| source.identifies_client(ip))
-		},
-	};
+	let source = source_for_request(services, parts);
 	let (bytes, guard) =
 		read(&services.server.body_budget, limits, Some(&parts.headers), source, body, policy)
 			.await?;
@@ -142,18 +147,25 @@ fn budget_limits(services: &Services) -> BodyBudgetLimits {
 	BodyBudgetLimits::from_max_request_size(services.server.config.http.max_request_size)
 }
 
+fn source_for_request(services: &Services, parts: &Parts) -> Option<IpAddr> {
+	let source = services.server.config.http.ip_source.unwrap_or_default();
+
+	rate_limit_ip(parts)
+		.ok()
+		.filter(|&ip| source.identifies_client(ip))
+}
+
 fn check_content_length(
 	headers: Option<&HeaderMap>,
 	body: &Body,
 	max_bytes: usize,
-) -> Result<Option<u64>> {
+) -> Result<u64> {
 	let max_bytes = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-	let lower = body.size_hint().lower();
-	if lower > max_bytes {
+	let mut length = body.size_hint().lower();
+	if length > max_bytes {
 		return Err(too_large());
 	}
 
-	let mut length = (lower != 0).then_some(lower);
 	if let Some(headers) = headers {
 		for value in headers.get_all(CONTENT_LENGTH) {
 			let value = value.to_str().unwrap_or_default().trim_ascii();
@@ -166,7 +178,7 @@ fn check_content_length(
 				return Err(too_large());
 			}
 
-			length = length.max(Some(declared));
+			length = length.max(declared);
 		}
 	}
 
@@ -183,7 +195,7 @@ async fn read(
 ) -> Result<(Bytes, BodyBudgetGuard)> {
 	let declared_len = check_content_length(headers, &body, policy.max_bytes)?;
 	let small_threshold = u64::try_from(limits.small_request_bytes).unwrap_or(u64::MAX);
-	let known_large = declared_len.is_some_and(|len| len > small_threshold);
+	let known_large = declared_len > small_threshold;
 
 	let mut guard = BodyBudgetGuard::new_with_source(budget, policy.class, source, known_large);
 	let read = collect(body, &mut guard, limits, policy.max_bytes);
@@ -245,10 +257,6 @@ async fn collect(
 fn frame_error(error: &axum::Error) -> Error {
 	let mut source: Option<&(dyn StdError + 'static)> = Some(error);
 	while let Some(cause) = source {
-		if cause.is::<LengthLimitError>() {
-			return too_large();
-		}
-
 		if cause.is::<TimeoutError>()
 			|| cause
 				.downcast_ref::<io::Error>()
@@ -281,16 +289,13 @@ mod tests {
 	use bytes::Bytes;
 	use futures::{StreamExt, stream};
 	use http::{HeaderMap, HeaderValue, StatusCode, header::CONTENT_LENGTH};
-	use http_body_util::{Limited, StreamBody};
+	use http_body_util::StreamBody;
 	use hyper::body::Frame;
 	use ruma::api::error::ErrorKind;
 	use tower_http::timeout::TimeoutBody;
 	use tuwunel_core::{
 		config::Http,
-		server::{
-			BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits,
-			MAX_ANONYMOUS_BODY_BYTES,
-		},
+		server::{BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits},
 	};
 
 	use super::{BodyPolicy, check_content_length, read};
@@ -325,8 +330,8 @@ mod tests {
 		}
 
 		headers.append(CONTENT_LENGTH, HeaderValue::from_static("2"));
-		assert_eq!(check_content_length(Some(&headers), &Body::empty(), 4).unwrap(), Some(4));
-		assert_eq!(check_content_length(None, &Body::empty(), 4).unwrap(), None);
+		assert_eq!(check_content_length(Some(&headers), &Body::empty(), 4).unwrap(), 4);
+		assert_eq!(check_content_length(None, &Body::empty(), 4).unwrap(), 0);
 
 		for length in ["  5 ", "18446744073709551616"] {
 			let mut headers = headers.clone();
@@ -338,7 +343,7 @@ mod tests {
 		let body = Body::from("12345");
 		let error = check_content_length(None, &body, 4).unwrap_err();
 		assert_eq!(error.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
-		assert_eq!(check_content_length(Some(&headers), &body, 5).unwrap(), Some(5));
+		assert_eq!(check_content_length(Some(&headers), &body, 5).unwrap(), 5);
 	}
 
 	#[tokio::test]
@@ -434,10 +439,8 @@ mod tests {
 	#[tokio::test]
 	async fn frame_errors_keep_their_status_through_wrappers() {
 		let budget = Arc::new(BodyBudget::default());
-		let limited = Body::new(Limited::new(Body::from("too long"), 2));
 		let idle = Body::new(TimeoutBody::new(Duration::ZERO, stalled()));
 		for (body, status, kind) in [
-			(limited, StatusCode::PAYLOAD_TOO_LARGE, ErrorKind::TooLarge),
 			(idle, StatusCode::REQUEST_TIMEOUT, ErrorKind::Unknown),
 			(
 				failing(io::ErrorKind::TimedOut),
@@ -483,37 +486,12 @@ mod tests {
 		assert_eq!(budget.in_flight_total(), 0);
 	}
 
-	#[tokio::test]
-	async fn standalone_policies_distinguish_anonymous_and_authenticated_bodies() {
-		let budget = Arc::new(BodyBudget::default());
+	#[test]
+	fn anonymous_policy_sets_a_total_deadline_unlike_authenticated_policy() {
 		let http = Http::default();
-		let limits = BodyBudgetLimits::from_max_request_size(http.max_request_size);
-		let payload = Bytes::from(vec![b'x'; MAX_ANONYMOUS_BODY_BYTES + 1]);
 
-		let policy = BodyPolicy::anonymous(&http);
-		assert_eq!(policy.timeout, Some(Duration::from_secs(15)));
-		let error = read(&budget, limits, None, None, Body::from(payload.clone()), policy)
-			.await
-			.unwrap_err();
-		assert_eq!(error.kind(), ErrorKind::TooLarge);
-		assert_eq!(budget.in_flight_total(), 0);
-		let (bytes, guard) = read(&budget, limits, None, None, Body::from("data"), policy)
-			.await
-			.unwrap();
-		assert_eq!(budget.in_flight_anonymous(), bytes.len());
-		drop(guard);
-
-		let policy = BodyPolicy::authenticated(&http);
-		assert_eq!(policy.timeout, None);
-		let body = Body::from(payload.clone());
-		let (bytes, guard) = read(&budget, limits, None, None, body, policy)
-			.await
-			.unwrap();
-		assert_eq!(bytes, payload);
-		assert_eq!(budget.in_flight_authenticated(), payload.len());
-		assert_eq!(budget.in_flight_anonymous(), 0);
-		drop(guard);
-		assert_eq!(budget.in_flight_total(), 0);
+		assert_eq!(BodyPolicy::anonymous(&http).timeout, Some(Duration::from_secs(15)));
+		assert_eq!(BodyPolicy::authenticated(&http).timeout, None);
 	}
 
 	fn stalled() -> Body { Body::from_stream(stream::pending::<Result<Bytes, io::Error>>()) }

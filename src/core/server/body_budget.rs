@@ -7,19 +7,25 @@ use std::{
 	collections::{HashMap, hash_map::Entry},
 	net::IpAddr,
 	sync::{
-		Arc, Mutex, PoisonError,
+		Arc, Mutex,
 		atomic::{AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
 
-use crate::config::ip_source::address_key;
+use crate::{config::ip_source::address_key, utils::mutex::MutexExt};
 
 /// Maximum body size for a request without authentication: one 64 KiB Matrix JSON object.
 pub const MAX_ANONYMOUS_BODY_BYTES: usize = 64 * 1024;
 
 /// Divisor of the configured receive timeout for the total anonymous read time.
-pub const ANONYMOUS_BODY_TIMEOUT_DIVISOR: u32 = 5;
+const ANONYMOUS_BODY_TIMEOUT_DIVISOR: u32 = 5;
+
+/// Caps the anonymous body size at the configured per-request limit.
+#[must_use]
+pub fn anonymous_body_limit(max_request_size: usize) -> usize {
+	MAX_ANONYMOUS_BODY_BYTES.min(max_request_size)
+}
 
 /// Derives the anonymous body deadline from the configured idle timeout.
 ///
@@ -54,19 +60,16 @@ impl BodyBudgetLimits {
 	/// Computes pool limits without scaling the anonymous ceiling with large uploads.
 	#[must_use]
 	pub fn from_max_request_size(max_request_size: usize) -> Self {
-		let small_request_bytes = MAX_ANONYMOUS_BODY_BYTES.min(max_request_size);
+		let small_request_bytes = anonymous_body_limit(max_request_size);
 		let anonymous = (64 * MAX_ANONYMOUS_BODY_BYTES).min(max_request_size);
-		let federation = max_request_size.saturating_mul(4);
 		let authenticated_large = max_request_size.saturating_mul(4);
 
 		Self {
 			small_request_bytes,
 			anonymous,
-			anonymous_per_source: (anonymous / 8)
-				.max(small_request_bytes)
-				.min(anonymous),
-			federation,
-			federation_per_source: max_request_size.min(federation),
+			anonymous_per_source: (anonymous / 8).max(small_request_bytes),
+			federation: authenticated_large,
+			federation_per_source: max_request_size,
 			authenticated_large,
 			authenticated: authenticated_large.saturating_add(anonymous),
 		}
@@ -125,10 +128,7 @@ impl BodyBudget {
 	}
 
 	fn try_add_source(&self, key: SourceKey, bytes: usize, limit: usize) -> bool {
-		let mut sources = self
-			.sources
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner);
+		let mut sources = self.sources.lock_adopting();
 		let current = sources.get(&key).copied().unwrap_or_default();
 		let Some(next) = current
 			.checked_add(bytes)
@@ -142,10 +142,7 @@ impl BodyBudget {
 	}
 
 	fn release_source(&self, key: SourceKey, bytes: usize) {
-		let mut sources = self
-			.sources
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner);
+		let mut sources = self.sources.lock_adopting();
 		if let Entry::Occupied(mut entry) = sources.entry(key) {
 			let remaining = entry.get().saturating_sub(bytes);
 			if remaining == 0 {
@@ -252,15 +249,9 @@ impl BodyBudgetGuard {
 			return;
 		}
 
-		let mut slot = lease
-			.0
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner);
+		let mut slot = lease.0.lock_adopting();
 		if let Some(guards) = slot.as_mut() {
 			guards.push(self);
-		} else {
-			drop(slot);
-			drop(self);
 		}
 	}
 }
@@ -316,11 +307,7 @@ impl Default for RequestBodyGuard {
 
 impl Drop for RequestBodyGuard {
 	fn drop(&mut self) {
-		let guards = self
-			.0
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner)
-			.take();
+		let guards = self.0.lock_adopting().take();
 		drop(guards);
 	}
 }
@@ -424,6 +411,12 @@ mod tests {
 			assert!(guard.try_reserve(4, LIMITS));
 			guard
 		});
+		let mut declared_large =
+			BodyBudgetGuard::new_with_source(&budget, Authenticated, None, true);
+		assert!(
+			!declared_large.try_reserve(1, LIMITS),
+			"a known-large first frame cannot use headroom"
+		);
 		assert_eq!(budget.in_flight_authenticated(), LIMITS.authenticated_large);
 
 		let mut next = BodyBudgetGuard::new(&budget, Authenticated);
@@ -444,61 +437,36 @@ mod tests {
 	}
 
 	#[test]
-	fn known_large_cannot_use_headroom_even_before_crossing_the_threshold() {
-		let budget = Arc::new(BodyBudget::default());
-		let mut uploads = BodyBudgetGuard::new(&budget, Authenticated);
-		assert!(uploads.try_reserve(LIMITS.authenticated_large, LIMITS));
-
-		let mut declared_large =
-			BodyBudgetGuard::new_with_source(&budget, Authenticated, None, true);
-		assert!(!declared_large.try_reserve(1, LIMITS));
-		assert_eq!(budget.in_flight_authenticated(), LIMITS.authenticated_large);
-		let mut small = BodyBudgetGuard::new(&budget, Authenticated);
-		assert!(small.try_reserve(LIMITS.small_request_bytes, LIMITS));
-	}
-
-	#[test]
-	fn each_class_caps_one_source_without_blocking_others() {
+	fn each_class_caps_one_ipv4_address_or_ipv6_prefix_without_blocking_others() {
 		let budget = Arc::new(BodyBudget::default());
 		let limits = BodyBudgetLimits::from_max_request_size(24 * 1024 * 1024);
-		let ip = "192.0.2.1".parse().unwrap();
-		let other = "192.0.2.2".parse().unwrap();
 
-		for (class, cap) in [
-			(Anonymous, limits.anonymous_per_source),
-			(Federation, limits.federation_per_source),
+		for addresses in [
+			["192.0.2.1", "192.0.2.1", "192.0.2.2"],
+			["2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:3::1"],
 		] {
-			let mut full = BodyBudgetGuard::new_with_source(&budget, class, Some(ip), false);
-			let mut same = BodyBudgetGuard::new_with_source(&budget, class, Some(ip), false);
-			let mut other = BodyBudgetGuard::new_with_source(&budget, class, Some(other), false);
-			assert!(full.try_reserve(cap, limits));
-			assert!(!same.try_reserve(1, limits));
-			assert!(other.try_reserve(cap, limits));
+			let [first, same, other] = addresses.map(|address| address.parse().unwrap());
+			for (class, cap) in [
+				(Anonymous, limits.anonymous_per_source),
+				(Federation, limits.federation_per_source),
+			] {
+				let guard =
+					|ip| BodyBudgetGuard::new_with_source(&budget, class, Some(ip), false);
+				let mut full = guard(first);
+				let mut same = guard(same);
+				let mut other = guard(other);
+				assert!(full.try_reserve(cap, limits));
+				assert!(!same.try_reserve(1, limits));
+				assert!(other.try_reserve(cap, limits));
+				assert_eq!(budget.sources.lock().unwrap().len(), 2);
+
+				drop(full);
+				assert!(same.try_reserve(cap, limits));
+				drop((same, other));
+				assert!(budget.sources.lock().unwrap().is_empty());
+				assert_eq!(budget.in_flight_total(), 0);
+			}
 		}
-
-		assert_eq!(budget.in_flight_total(), 0);
-		assert!(budget.sources.lock().unwrap().is_empty());
-	}
-
-	#[test]
-	fn ipv6_addresses_share_a_cap_only_within_the_same_prefix() {
-		let budget = Arc::new(BodyBudget::default());
-		let first = "2001:db8:1:2::1".parse().unwrap();
-		let same = "2001:db8:1:2::2".parse().unwrap();
-		let other = "2001:db8:1:3::1".parse().unwrap();
-		let mut first = BodyBudgetGuard::new_with_source(&budget, Anonymous, Some(first), false);
-		let mut same = BodyBudgetGuard::new_with_source(&budget, Anonymous, Some(same), false);
-		let mut other = BodyBudgetGuard::new_with_source(&budget, Anonymous, Some(other), false);
-
-		assert!(first.try_reserve(LIMITS.anonymous_per_source, LIMITS));
-		assert!(!same.try_reserve(1, LIMITS));
-		assert!(other.try_reserve(1, LIMITS));
-		assert_eq!(budget.sources.lock().unwrap().len(), 2);
-
-		drop(first);
-		assert!(same.try_reserve(LIMITS.anonymous_per_source, LIMITS));
-		drop((same, other));
-		assert!(budget.sources.lock().unwrap().is_empty());
 	}
 
 	#[test]

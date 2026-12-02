@@ -42,7 +42,7 @@ use tower_http::{
 use tracing::Level;
 use tuwunel_api::router::{ConfiguredIpSource, TrustedPeerSubnets, state::Guard};
 use tuwunel_core::{
-	Result, Server, config::IpSource, debug, error, server::MAX_ANONYMOUS_BODY_BYTES,
+	Result, Server, config::IpSource, debug, error, server::anonymous_body_limit,
 	utils::content_disposition::content_type_is,
 };
 use tuwunel_service::Services;
@@ -262,7 +262,7 @@ fn cors_layer(server: &Server) -> CorsLayer {
 }
 
 fn body_limit_layer(max_request_size: usize) -> DefaultBodyLimit {
-	DefaultBodyLimit::max(MAX_ANONYMOUS_BODY_BYTES.min(max_request_size))
+	DefaultBodyLimit::max(anonymous_body_limit(max_request_size))
 }
 
 fn trusted_peer_subnets_layer(

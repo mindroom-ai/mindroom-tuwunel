@@ -11,19 +11,15 @@ use axum::{
 	Router,
 	body::{Body, Bytes, to_bytes},
 	extract::{ConnectInfo, Request, State},
-	http::{HeaderValue, Request as HttpRequest, StatusCode, header::AUTHORIZATION},
+	http::{Request as HttpRequest, StatusCode},
 };
 use axum_server::from_tcp;
-use futures::TryFutureExt;
 use reqwest::Response;
 use serde_json::{Value, json};
 use tokio::{
 	io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
 	net::TcpStream,
-	sync::{
-		Notify,
-		mpsc::{UnboundedSender, error::TryRecvError, unbounded_channel},
-	},
+	sync::mpsc::{UnboundedSender, error::TryRecvError, unbounded_channel},
 	task::JoinSet,
 	time::{Instant, sleep, timeout},
 };
@@ -31,14 +27,14 @@ use tuwunel_api::router::{read_anonymous_body, read_authenticated_body, read_bod
 use tuwunel_core::{
 	Result, err,
 	ruma::{
-		MilliSecondsSinceUnixEpoch,
+		MilliSecondsSinceUnixEpoch, TransactionId,
 		api::{
 			appservice::{Registration, RegistrationInit},
 			error::ErrorKind,
-			federation::authentication::{XMatrix, XMatrixSigningInput},
+			federation::transactions::send_transaction_message::v1::Request as TransactionRequest,
 		},
 	},
-	server::{BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits},
+	server::{BodyBudget, BodyBudgetClass, BodyBudgetGuard, BodyBudgetLimits},
 };
 use tuwunel_service::Services;
 
@@ -49,6 +45,8 @@ use self::{
 
 #[expect(dead_code)] // Only part of the client harness is used.
 mod client;
+#[expect(dead_code)] // Only the loopback transaction helper is used.
+mod federation;
 mod fixture;
 
 const USER_TOKEN: &str = "preauth-body-limits-access-token";
@@ -139,10 +137,9 @@ async fn proxy_bodies(services: &Services, base: &str) -> Result {
 	listener.set_nonblocking(true)?;
 
 	let (seen, mut received) = unbounded_channel();
-	let release = Arc::new(Notify::new());
 	let app = Router::new()
 		.fallback(stand_in)
-		.with_state((seen, release.clone()));
+		.with_state((seen, services.server.body_budget.clone()));
 	let mut tasks = JoinSet::new();
 	tasks.spawn_on(from_tcp(listener)?.serve(app.into_make_service()), services.server.runtime());
 
@@ -181,48 +178,34 @@ async fn proxy_bodies(services: &Services, base: &str) -> Result {
 	assert_eq!(error, TryRecvError::Empty);
 
 	let payload = Bytes::from(vec![b'x'; LARGE_UPLOAD]);
-	let send = services
+	let response = services
 		.client
 		.clients
 		.default
 		.post(format!("{base}{CLIENT_PROXY}"))
 		.bearer_auth(USER_TOKEN)
 		.body(payload.clone())
-		.send();
-	let observe = async {
-		let forwarded = timeout(REPLY_DEADLINE, received.recv())
-			.await
-			.map_err(|_| err!("the proxy did not forward the request in time"))?
-			.ok_or_else(|| err!("the appservice closed before receiving the request"))?;
-		assert_eq!(forwarded, payload);
-		assert_eq!(
-			services
-				.server
-				.body_budget
-				.in_flight_authenticated(),
-			LARGE_UPLOAD
-		);
-		release.notify_one();
-
-		Ok::<_, tuwunel_core::Error>(())
-	};
-
-	let (response, ()) = tokio::try_join!(send.err_into(), observe)?;
+		.send()
+		.await?;
 	assert_eq!(response.status(), StatusCode::OK);
+	let (forwarded, in_flight) = received
+		.try_recv()
+		.map_err(|e| err!("the proxy did not forward the request: {e}"))?;
+	assert_eq!(forwarded, payload);
+	assert_eq!(in_flight, LARGE_UPLOAD);
 	assert_idle(services);
 
 	Ok(())
 }
 
 async fn stand_in(
-	State((seen, release)): State<(UnboundedSender<Bytes>, Arc<Notify>)>,
+	State((seen, budget)): State<(UnboundedSender<(Bytes, usize)>, Arc<BodyBudget>)>,
 	request: Request,
 ) -> StatusCode {
 	let body = to_bytes(request.into_body(), LARGE_UPLOAD)
 		.await
 		.unwrap_or_default();
-	seen.send(body).ok();
-	release.notified().await;
+	seen.send((body, budget.in_flight_authenticated())).ok();
 
 	StatusCode::OK
 }
@@ -385,8 +368,16 @@ async fn shed_anonymous_body(services: &Services, base: &str) -> Result {
 	assert_eq!(matrix_response(response).await?, (429, "M_LIMIT_EXCEEDED".into()));
 	assert_eq!(budget.in_flight_anonymous(), filled);
 
-	let response = upload(services, base).await?;
-	let uploaded: Value = response.error_for_status()?.json().await?;
+	let uploaded: Value = http
+		.post(format!("{base}{UPLOAD}"))
+		.bearer_auth(USER_TOKEN)
+		.header("Content-Type", "application/octet-stream")
+		.body(vec![b'x'; LARGE_UPLOAD])
+		.send()
+		.await?
+		.error_for_status()?
+		.json()
+		.await?;
 	assert!(field(&uploaded, "content_uri")?.starts_with("mxc://"));
 	assert_eq!(budget.in_flight_anonymous(), filled);
 	assert_eq!(budget.in_flight_total(), filled);
@@ -422,10 +413,9 @@ async fn authenticated_headroom(services: &Services, base: &str) -> Result {
 	let (response, ()) =
 		tokio::try_join!(raw_matrix_response(stream), small_client_requests(services, base),)?;
 	assert_eq!(response, (429, "M_LIMIT_EXCEEDED".into()));
-	let response = federation_transaction(services, base, "authenticated-headroom").await?;
-	let status = response.status();
-	let body: Value = response.json().await?;
-	assert_eq!(status, StatusCode::OK, "{body}");
+	let (status, body) = federation_transaction(services, base).await?;
+	let body: Value = serde_json::from_str(&body)?;
+	assert_eq!(status, 200, "{body}");
 	assert_eq!(budget.in_flight_authenticated(), limits.authenticated_large);
 	assert_eq!(budget.in_flight_anonymous(), 0);
 	assert_eq!(budget.in_flight_federation(), 0);
@@ -442,8 +432,9 @@ async fn federation_pool_isolation(services: &Services, base: &str) -> Result {
 	let mut federation = BodyBudgetGuard::new(budget, BodyBudgetClass::Federation);
 	assert!(federation.try_reserve(limits.federation, limits));
 
-	let response = federation_transaction(services, base, "federation-full").await?;
-	assert_eq!(matrix_response(response).await?, (429, "M_LIMIT_EXCEEDED".into()));
+	let (status, body) = federation_transaction(services, base).await?;
+	let body: Value = serde_json::from_str(&body)?;
+	assert_eq!((status, field(&body, "errcode")?), (429, "M_LIMIT_EXCEEDED"));
 	small_client_requests(services, base).await?;
 	assert_eq!(budget.in_flight_total(), limits.federation);
 
@@ -475,54 +466,14 @@ async fn small_client_requests(services: &Services, base: &str) -> Result {
 	Ok(())
 }
 
-async fn upload(services: &Services, base: &str) -> Result<Response> {
-	let response = services
-		.client
-		.clients
-		.default
-		.post(format!("{base}{UPLOAD}"))
-		.bearer_auth(USER_TOKEN)
-		.header("Content-Type", "application/octet-stream")
-		.body(vec![b'x'; LARGE_UPLOAD])
-		.send()
-		.await?;
-
-	Ok(response)
-}
-
-async fn federation_transaction(services: &Services, base: &str, txn: &str) -> Result<Response> {
-	let ours = services.globals.server_name();
-	let uri = format!("{base}/_matrix/federation/v1/send/{txn}");
-	let body = json!({
-		"origin": ours,
-		"origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
-		"pdus": [],
-	})
-	.to_string();
-	let request = HttpRequest::builder()
-		.method("PUT")
-		.uri(&uri)
-		.body(body.as_str())?;
-	let input = XMatrixSigningInput::new(
-		ours.to_owned(),
-		ours.to_owned(),
-		services.server_keys.keypair(),
+async fn federation_transaction(services: &Services, base: &str) -> Result<(u16, String)> {
+	let request = TransactionRequest::new(
+		TransactionId::new(),
+		services.globals.server_name().to_owned(),
+		MilliSecondsSinceUnixEpoch::now(),
 	);
-	let signature = XMatrix::sign_http_request(&request, input)
-		.map_err(|e| err!("signing the request failed: {e}"))?;
 
-	let response = services
-		.client
-		.clients
-		.default
-		.put(uri)
-		.header(AUTHORIZATION, HeaderValue::from(&signature))
-		.header("Content-Type", "application/json")
-		.body(body)
-		.send()
-		.await?;
-
-	Ok(response)
+	federation::send(services, base, request).await
 }
 
 fn budget_limits(services: &Services) -> BodyBudgetLimits {

@@ -495,7 +495,7 @@ async fn serve(services: Arc<Services>) -> Result<(Router, Guard)> {
 	}
 
 	let (state, guard) = tuwunel_api::router::state::create(services.clone());
-	let router = support::api_router(&services.server, state).with_state(state);
+	let router = support::api_router(&services.server).with_state(state);
 
 	Ok((router, guard))
 }

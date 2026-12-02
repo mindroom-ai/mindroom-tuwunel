@@ -39,8 +39,8 @@ use tuwunel_service::{
 use url::form_urlencoded::parse as parse_query;
 
 use super::{
-	args::{parse_json, record_auth_context, serialize_body},
-	auth::{Auth, AuthDispatch, Scheme, auth, origin_key},
+	args::{authenticate, read_signed, serialize_body},
+	auth::Auth,
 	body::{BodyPolicy, read_body_for_request},
 	request::{PathParams, Request, from_parts},
 };
@@ -102,7 +102,8 @@ pub async fn proxy(services: &Services, request: HttpRequest<Body>) -> Result<Re
 
 	let (body, _body_guard, auth, signed) = match root {
 		| Root::Client => {
-			let auth = authenticate::<AccessToken>(services, &mut request, None, route).await?;
+			let auth =
+				authenticate::<AccessToken, false>(services, &mut request, None, route).await?;
 			let (body, guard) = read_body_for_request(
 				services,
 				&request.parts,
@@ -114,20 +115,15 @@ pub async fn proxy(services: &Services, request: HttpRequest<Body>) -> Result<Re
 			(body, guard, auth, None)
 		},
 		| Root::Federation => {
-			let origin_key = origin_key(services, &mut request).await?;
-			request.parts.extensions.insert(origin_key);
-			let (body, guard) = read_body_for_request(
+			let (body, guard, signed) =
+				read_signed(services, &mut request, raw_body, route).await?;
+			let auth = authenticate::<ServerSignatures, false>(
 				services,
-				&request.parts,
-				raw_body,
-				BodyPolicy::federation(&services.server.config.http),
+				&mut request,
+				signed.as_ref(),
+				route,
 			)
 			.await?;
-			let signed =
-				parse_json(&request.parts.method, &body, route, Scheme::ServerSignatures)?;
-			let auth =
-				authenticate::<ServerSignatures>(services, &mut request, signed.as_ref(), route)
-					.await?;
 
 			(body, guard, auth, signed)
 		},
@@ -179,23 +175,6 @@ async fn claim(
 /// cannot tell an unclaimed path from an unknown one.
 fn not_found() -> Error {
 	Error::Request(ErrorKind::Unrecognized, "Not Found".into(), StatusCode::NOT_FOUND)
-}
-
-/// Authenticates a proxied request as the claimed API's native routes do.
-#[tracing::instrument(level = "debug", skip_all)]
-async fn authenticate<A: AuthDispatch>(
-	services: &Services,
-	request: &mut Request,
-	json_body: Option<&CanonicalJsonValue>,
-	route: TypeId,
-) -> Result<Auth> {
-	let auth = auth::<A>(services, request, json_body, route).await?;
-
-	if let Some(span) = request.parts.extensions.get::<tracing::Span>() {
-		record_auth_context(span, &auth);
-	}
-
-	Ok(auth)
 }
 
 /// The request sent on to the appservice, before its credentials are added.

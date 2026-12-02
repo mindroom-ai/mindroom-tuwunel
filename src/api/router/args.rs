@@ -22,7 +22,8 @@ use ruma::{
 };
 use serde_json::{Value as JsonValue, from_slice};
 use tuwunel_core::{
-	Err, Error, Result, err, implement, smallvec::SmallVec, utils::string::EMPTY,
+	Err, Error, Result, err, implement, server::BodyBudgetGuard, smallvec::SmallVec,
+	utils::string::EMPTY,
 };
 use tuwunel_service::{Services, appservice::RegistrationInfo};
 
@@ -152,25 +153,21 @@ where
 		let (mut request, raw_body) = request_from(request).await?;
 
 		let (body, _body_guard, json_body, auth) = if scheme == Scheme::ServerSignatures {
-			// Validate the head and resolve the key without collecting the body.
-			let origin_key = origin_key(services, &mut request).await?;
-			request.parts.extensions.insert(origin_key);
-
-			let (body, guard) = read_body_for_request(
+			let (body, guard, json_body) =
+				read_signed(services, &mut request, raw_body, route).await?;
+			let auth = authenticate::<T::Authentication, ADMIN>(
 				services,
-				&request.parts,
-				raw_body,
-				BodyPolicy::federation(&services.server.config.http),
+				&mut request,
+				json_body.as_ref(),
+				route,
 			)
 			.await?;
-			let json_body = parse_json(&request.parts.method, &body, route, scheme)?;
-			let auth =
-				authenticate::<T, ADMIN>(services, &mut request, json_body.as_ref(), route)
-					.await?;
 
 			(body, guard, json_body, auth)
 		} else {
-			let auth = authenticate::<T, ADMIN>(services, &mut request, None, route).await?;
+			let auth =
+				authenticate::<T::Authentication, ADMIN>(services, &mut request, None, route)
+					.await?;
 			let anonymous = auth.sender_user.is_none()
 				&& auth.appservice_info.is_none()
 				&& request
@@ -201,7 +198,23 @@ where
 	}
 }
 
-pub(super) fn record_auth_context(span: &tracing::Span, auth: &Auth) {
+/// Resolves the origin key before reading the canonical body it signs.
+pub(super) async fn read_signed(
+	services: &Services,
+	request: &mut Request,
+	raw_body: Body,
+	route: TypeId,
+) -> Result<(Bytes, Option<BodyBudgetGuard>, Option<CanonicalJsonValue>)> {
+	let origin_key = origin_key(services, request).await?;
+	request.parts.extensions.insert(origin_key);
+	let policy = BodyPolicy::federation(&services.server.config.http);
+	let (body, guard) = read_body_for_request(services, &request.parts, raw_body, policy).await?;
+	let json_body = parse_json(&request.parts.method, &body, route, Scheme::ServerSignatures)?;
+
+	Ok((body, guard, json_body))
+}
+
+fn record_auth_context(span: &tracing::Span, auth: &Auth) {
 	_ = auth
 		.sender_user
 		.as_deref()
@@ -236,7 +249,7 @@ const MAX_ANONYMOUS_JSON_TOKENS: usize = 1024;
 /// POST and DELETE bodies on other routes become objects for UIA.
 /// A server-signed body must be canonical JSON because its signature covers only
 /// the canonical form; only a zero-byte body is authenticated without content.
-pub(super) fn parse_json(
+fn parse_json(
 	method: &Method,
 	body: &[u8],
 	route: TypeId,
@@ -304,17 +317,13 @@ fn json_tokens(body: &[u8]) -> usize {
 }
 
 /// Authenticates the caller and enforces administrator-only access when required.
-async fn authenticate<T, const ADMIN: bool>(
-	services: &State,
+pub(super) async fn authenticate<A: AuthDispatch, const ADMIN: bool>(
+	services: &Services,
 	request: &mut Request,
 	json_body: Option<&CanonicalJsonValue>,
 	route: TypeId,
-) -> Result<Auth>
-where
-	T: IncomingRequest + Debug + Send + Sync + 'static,
-	T::Authentication: AuthDispatch,
-{
-	let auth = auth::<T::Authentication>(services, request, json_body, route).await?;
+) -> Result<Auth> {
+	let auth = auth::<A>(services, request, json_body, route).await?;
 
 	if let Some(span) = request.parts.extensions.get::<tracing::Span>() {
 		record_auth_context(span, &auth);

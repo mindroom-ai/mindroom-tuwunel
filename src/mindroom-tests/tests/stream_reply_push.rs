@@ -80,7 +80,7 @@ fn terminal_replies_preserve_highlight_and_gateway_tweaks() -> Result {
 		}
 
 		let (state, _guard) = tuwunel_api::router::state::create(services.clone());
-		let router = api_router(&services.server, state).with_state(state);
+		let router = api_router(&services.server).with_state(state);
 		let room = create_room(&router).await;
 		for token in [HELPER_TOKEN, OBSERVER_TOKEN] {
 			request(&router, "POST", &format!("/rooms/{room}/join"), token, json!({})).await;

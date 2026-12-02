@@ -41,7 +41,7 @@ pub(crate) async fn setup(services: &Arc<Services>) -> Result<(Router, Guard)> {
 		.await?;
 
 	let (state, guard) = tuwunel_api::router::state::create(services.clone());
-	let router = api_router(&services.server, state).with_state(state);
+	let router = api_router(&services.server).with_state(state);
 
 	Ok((router, guard))
 }
