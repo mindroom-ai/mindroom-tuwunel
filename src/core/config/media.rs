@@ -514,6 +514,14 @@ pub struct Thumbnail {
 /// - `check_root_domain` strips only the first label of the host:
 ///   `en.wikipedia.org` is also checked as `wikipedia.org`, but
 ///   `en.m.wikipedia.org` only as `m.wikipedia.org`.
+/// - For structured Bluesky previews, add `public.api.bsky.app` to
+///   `domain_explicit_allowlist` alongside the post host. `bsky.app` alone
+///   does not admit this API, even with `check_root_domain` enabled.
+/// - For structured X/Twitter previews, also allow `api.fxtwitter.com`
+///   and enable `x_fxtwitter_enabled`. Without API permission the server
+///   falls back to ordinary HTML previews.
+/// - Relayed CDN media (e.g. `cdn.bsky.app` or `pbs.twimg.com`) follows
+///   the ordinary HTML-preview image policy, with CIDR and size checks.
 #[expect(rustdoc::broken_intra_doc_links, rustdoc::bare_urls)]
 #[derive(Clone, Debug, Deserialize)]
 #[config_example_generator(

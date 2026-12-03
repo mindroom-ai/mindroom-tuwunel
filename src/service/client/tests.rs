@@ -57,3 +57,41 @@ async fn well_known_refuses_plain_http_before_connecting() -> Result {
 
 	Ok(())
 }
+
+#[cfg(feature = "url_preview")]
+#[tokio::test]
+async fn social_preview_api_client_does_not_follow_redirects() -> Result {
+	use std::time::Duration;
+
+	use tokio::{
+		io::{AsyncReadExt, AsyncWriteExt},
+		net::TcpListener,
+	};
+
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+	let listener = TcpListener::bind("127.0.0.1:0").await?;
+	let endpoint = format!("http://{}/status/123", listener.local_addr()?);
+	let server = async {
+		let (mut stream, _) = listener.accept().await?;
+		let mut buf = [0; 1024];
+		assert_ne!(stream.read(&mut buf).await?, 0);
+		stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:0/escaped\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await
+	};
+	let fetch = fixture
+		.services
+		.client
+		.url_preview_api
+		.get(&endpoint)
+		.send();
+	let (served, response) =
+		tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(server, fetch) })
+			.await
+			.expect("local redirect response");
+	served?;
+	let response = response?;
+	assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+	assert_eq!(response.url().as_str(), endpoint);
+	Ok(())
+}

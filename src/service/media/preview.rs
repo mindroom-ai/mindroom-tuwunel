@@ -184,6 +184,8 @@ impl CachedPreview {
 #[derive(Clone, Copy)]
 pub(super) enum Agent {
 	Page,
+	#[cfg(feature = "url_preview")]
+	SocialApi,
 	Media,
 }
 
@@ -352,7 +354,12 @@ fn cache_url_preview(&self, url: &Url, data: UrlPreviewData) -> Result<UrlPrevie
 /// `preview_headers` applies.
 #[implement(Service)]
 pub(super) fn preview_get(&self, url: &Url, agent: Agent) -> reqwest::RequestBuilder {
-	let request = self.services.client.url_preview.get(url.as_str());
+	let client = match agent {
+		| Agent::Page | Agent::Media => &self.services.client.url_preview,
+		#[cfg(feature = "url_preview")]
+		| Agent::SocialApi => &self.services.client.url_preview_api,
+	};
+	let request = client.get(url.as_str());
 
 	self.preview_headers(request, url, agent)
 }
@@ -373,14 +380,15 @@ pub(super) fn preview_headers(
 ) -> reqwest::RequestBuilder {
 	let config: &Config = &self.services.config;
 	let default_user_agent = config.media.url_preview.user_agent.as_deref();
-	let user_agent = match agent {
-		| Agent::Page => default_user_agent,
-		| Agent::Media => config
+	let user_agent = if matches!(agent, Agent::Media) {
+		config
 			.media
 			.url_preview
 			.media_user_agent
 			.as_deref()
-			.or(default_user_agent),
+			.or(default_user_agent)
+	} else {
+		default_user_agent
 	};
 
 	let request = match user_agent {
@@ -1139,7 +1147,7 @@ pub fn url_preview_allowed(&self, url: &Url) -> bool {
 	cfg!(feature = "url_preview") && url_allowed(&self.services.config.media.url_preview, url)
 }
 
-fn url_allowed(url_preview: &UrlPreview, url: &Url) -> bool {
+pub(super) fn url_allowed(url_preview: &UrlPreview, url: &Url) -> bool {
 	if ["http", "https"]
 		.iter()
 		.all(|&scheme| !scheme.eq_ignore_ascii_case(url.scheme()))

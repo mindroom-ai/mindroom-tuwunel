@@ -184,12 +184,19 @@ describes this rebase. Earlier rebase records remain historical snapshots.
 URL previews can now include `og:site_name`, `og:image:alt`, and `twitter:card`.
 Public Bluesky posts also return a versioned `io.mindroom.preview` object with
 post text, author, media and a single quoted post, alongside OpenGraph metadata
-for other clients. Media is served through the server's CIDR-checked Matrix
-relay. Adapter failures fall back to ordinary HTML previews.
+for other clients. Bluesky visibility labels exclude restricted posts and
+quotes, and sensitive attachments are not relayed. Text-only posts use the
+relayed avatar as their OpenGraph image without adding it to the post's media.
 
-Set `media.url_preview.x_fxtwitter_enabled = true` to enrich X and Twitter
-previews via the third-party FxTwitter API. It is off by default and reloadable;
-only links allowed by the existing preview policy qualify for either adapter.
+With `media.url_preview.domain_explicit_allowlist` (legacy
+`url_preview_domain_explicit_allowlist`), allow both the post host and
+`public.api.bsky.app` for Bluesky. `check_root_domain` removes only one label,
+so `bsky.app` alone does not admit the API. For X/Twitter, allow
+`api.fxtwitter.com` and enable the off-by-default, reloadable
+`media.url_preview.x_fxtwitter_enabled` option. API redirects are not followed;
+denied endpoints and other adapter failures fall back to HTML. Relayed CDN
+media (e.g. `cdn.bsky.app` or `pbs.twimg.com`) follows the ordinary HTML-preview
+image policy, with CIDR and size checks.
 
 ### Stored signing keys of a remote server stay small
 
