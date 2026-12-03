@@ -36,7 +36,7 @@ use webpage::OpengraphObject;
 
 #[cfg(feature = "url_preview")]
 use super::MXC_LENGTH;
-use super::Service;
+use super::{MindroomPreview, Service};
 #[cfg(feature = "url_preview")]
 use crate::client::read_response_capped;
 
@@ -135,6 +135,30 @@ pub struct UrlPreviewData {
 		rename = "og:url"
 	)]
 	pub og_url: Option<String>,
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		rename = "og:site_name"
+	)]
+	pub site_name: Option<String>,
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		rename = "og:image:alt"
+	)]
+	pub image_alt: Option<String>,
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		rename = "twitter:card"
+	)]
+	pub twitter_card: Option<String>,
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		rename = "io.mindroom.preview"
+	)]
+	pub mindroom_preview: Option<MindroomPreview>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -201,6 +225,7 @@ struct Oembed {
 	kind: Option<String>,
 	title: Option<String>,
 	author_name: Option<String>,
+	provider_name: Option<String>,
 	thumbnail_url: Option<String>,
 }
 
@@ -222,6 +247,11 @@ pub async fn get_url_preview(&self, url: &Url) -> Result<UrlPreviewData> {
 #[implement(Service)]
 pub async fn request_url_preview(&self, url: &Url) -> Result<UrlPreviewData> {
 	self.check_url_host(url)?;
+
+	#[cfg(feature = "url_preview")]
+	if let Some(data) = self.social_post_preview(url).await {
+		return self.cache_url_preview(url, data);
+	}
 
 	let response = self.preview_get(url, Agent::Page).send().await?;
 
@@ -305,6 +335,11 @@ pub async fn request_url_preview(&self, url: &Url) -> Result<UrlPreviewData> {
 		| _ => return Err!(Request(Unknown("Unsupported Content-Type"))),
 	};
 
+	self.cache_url_preview(url, data)
+}
+
+#[implement(Service)]
+fn cache_url_preview(&self, url: &Url, data: UrlPreviewData) -> Result<UrlPreviewData> {
 	let ttl = Duration::from_secs(self.services.config.media.url_preview.cache_ttl);
 	let cached = CachedPreview::new(ttl, data)?;
 
@@ -316,7 +351,7 @@ pub async fn request_url_preview(&self, url: &Url) -> Result<UrlPreviewData> {
 /// Build a preview request through the preview client, carrying the headers
 /// `preview_headers` applies.
 #[implement(Service)]
-fn preview_get(&self, url: &Url, agent: Agent) -> reqwest::RequestBuilder {
+pub(super) fn preview_get(&self, url: &Url, agent: Agent) -> reqwest::RequestBuilder {
 	let request = self.services.client.url_preview.get(url.as_str());
 
 	self.preview_headers(request, url, agent)
@@ -381,7 +416,7 @@ fn is_youtube(url: &Url) -> bool {
 ///
 /// A missing peer address cannot be screened, so it fails closed.
 #[implement(Service)]
-fn check_remote_addr(&self, response: &reqwest::Response) -> Result {
+pub(super) fn check_remote_addr(&self, response: &reqwest::Response) -> Result {
 	let Some(remote_addr) = response.remote_addr() else {
 		return Err!(Request(Forbidden("URL preview response has no peer address")));
 	};
@@ -483,6 +518,10 @@ async fn oembed_preview(&self, endpoint: &Url, page: &Url) -> Result<UrlPreviewD
 	Ok(UrlPreviewData {
 		title: oembed.title,
 		description: oembed.author_name,
+		site_name: oembed
+			.provider_name
+			.filter(|s| !s.is_empty())
+			.or_else(|| Some("YouTube".to_owned())),
 		video_type: video_type(oembed.kind.as_deref()).map(Into::into),
 		og_type: og_type(oembed.kind.as_deref()),
 		og_url: Some(page.as_str().to_owned()),
@@ -543,7 +582,7 @@ async fn oembed_image(&self, thumbnail_url: Option<&str>) -> UrlPreviewData {
 /// relayed mxc.
 #[cfg(feature = "url_preview")]
 #[implement(Service)]
-async fn preview_image(&self, image_url: &Url) -> Result<UrlPreviewData> {
+pub(super) async fn preview_image(&self, image_url: &Url) -> Result<UrlPreviewData> {
 	self.check_url_host(image_url)?;
 
 	let response = self
@@ -723,7 +762,7 @@ fn require_media_type(response: &reqwest::Response, class: &str) -> Result {
 /// underlying file size while routing clients through this server.
 #[cfg(feature = "url_preview")]
 #[implement(Service)]
-fn register_lazy_media(&self, url: &str) -> String {
+pub(super) fn register_lazy_media(&self, url: &str) -> String {
 	let mxc = self.mint_lazy_media();
 
 	self.db.insert_lazy_media(&mxc, url);
@@ -843,15 +882,6 @@ async fn download_html(&self, url: &Url, response: reqwest::Response) -> Result<
 		return Err!(Request(Unknown("Failed to parse HTML")));
 	};
 
-	// twitter:* card tags mirror og:; some pages emit only the twitter set,
-	// or (fixvx) an empty og: value beside the real twitter: one
-	let twitter = |key| {
-		html.meta
-			.get(key)
-			.map(String::as_str)
-			.filter(|content| !content.is_empty())
-	};
-
 	// `webpage` does not resolve relative URLs in `og:` meta tags; resolve
 	// against the page URL, then keep only the http(s) ones we can fetch
 	let image_url = html
@@ -860,8 +890,8 @@ async fn download_html(&self, url: &Url, response: reqwest::Response) -> Result<
 		.first()
 		.map(|obj| obj.url.as_str())
 		.filter(|image| !image.is_empty())
-		.or_else(|| twitter("twitter:image"))
-		.or_else(|| twitter("twitter:image:src"))
+		.or_else(|| twitter_tag(&html, "twitter:image"))
+		.or_else(|| twitter_tag(&html, "twitter:image:src"))
 		.map(|image| url.join(image))
 		.transpose()
 		.map_err(|e| err!(Request(Unknown("Invalid preview image URL: {e}"))))?
@@ -901,24 +931,7 @@ async fn download_html(&self, url: &Url, response: reqwest::Response) -> Result<
 		data.audio = self.lazy_media(url, obj, "audio/");
 	}
 
-	let props = html.opengraph.properties;
-
-	data.title = props
-		.get("title")
-		.cloned()
-		.filter(|title| !title.is_empty())
-		.or_else(|| twitter("twitter:title").map(ToOwned::to_owned))
-		.or(html.title);
-
-	data.description = props
-		.get("description")
-		.cloned()
-		.filter(|description| !description.is_empty())
-		.or_else(|| twitter("twitter:description").map(ToOwned::to_owned))
-		.or(html.description);
-
-	data.og_type = Some(html.opengraph.og_type);
-	data.og_url = props.get("url").cloned();
+	apply_html_metadata(&mut data, html);
 
 	// a page whose head metadata sits past the cap parses clean and yields
 	// nothing, which is indistinguishable from a page carrying no tags
@@ -932,6 +945,55 @@ async fn download_html(&self, url: &Url, response: reqwest::Response) -> Result<
 	}
 
 	Ok(data)
+}
+
+// Twitter card tags mirror OpenGraph tags. Some sites emit only the former,
+// or an empty OpenGraph value beside a populated Twitter one.
+#[cfg(feature = "url_preview")]
+fn twitter_tag<'a>(html: &'a webpage::HTML, key: &str) -> Option<&'a str> {
+	html.meta
+		.get(key)
+		.map(String::as_str)
+		.filter(|s| !s.is_empty())
+}
+
+#[cfg(feature = "url_preview")]
+fn apply_html_metadata(data: &mut UrlPreviewData, html: webpage::HTML) {
+	let props = &html.opengraph.properties;
+
+	data.site_name = props
+		.get("site_name")
+		.filter(|s| !s.is_empty())
+		.cloned()
+		.or_else(|| twitter_tag(&html, "twitter:site").map(ToOwned::to_owned));
+
+	data.image_alt = html
+		.opengraph
+		.images
+		.first()
+		.and_then(|image| image.properties.get("alt"))
+		.filter(|s| !s.is_empty())
+		.cloned()
+		.or_else(|| twitter_tag(&html, "twitter:image:alt").map(ToOwned::to_owned));
+
+	data.twitter_card = twitter_tag(&html, "twitter:card").map(ToOwned::to_owned);
+
+	let title = props
+		.get("title")
+		.filter(|title| !title.is_empty())
+		.cloned()
+		.or_else(|| twitter_tag(&html, "twitter:title").map(ToOwned::to_owned));
+
+	data.description = props
+		.get("description")
+		.filter(|description| !description.is_empty())
+		.cloned()
+		.or_else(|| twitter_tag(&html, "twitter:description").map(ToOwned::to_owned))
+		.or(html.description);
+
+	data.title = title.or(html.title);
+	data.og_type = Some(html.opengraph.og_type);
+	data.og_url = props.get("url").cloned();
 }
 
 #[cfg(not(feature = "url_preview"))]
@@ -1178,7 +1240,7 @@ mod tests {
 
 	use super::{CachedPreview, UrlPreview, UrlPreviewData, enabled, is_youtube, url_allowed};
 	#[cfg(feature = "url_preview")]
-	use super::{oembed_endpoint, reserve_capped, video_type};
+	use super::{apply_html_metadata, oembed_endpoint, reserve_capped, video_type};
 
 	const TTL: Duration = Duration::from_hours(24);
 
@@ -1309,23 +1371,61 @@ mod tests {
 			audio_size: Some(4096),
 			og_type: Some("website".to_owned()),
 			og_url: Some("https://example.org/".to_owned()),
+			..Default::default()
 		}
 	}
 
 	#[test]
 	fn preview_cbor_missing_fields_default() {
-		let sparse = UrlPreviewData {
-			title: Some("Only a title".to_owned()),
-			..Default::default()
-		};
+		#[derive(serde::Serialize)]
+		struct Legacy {
+			#[serde(rename = "og:title")]
+			title: &'static str,
+			#[serde(rename = "og:image")]
+			image: &'static str,
+		}
 
-		let bytes = to_vec(&sparse).expect("encodes");
-		let decoded: UrlPreviewData = from_slice(&bytes).expect("decodes");
+		let bytes = to_vec(Legacy {
+			title: "Old title",
+			image: "mxc://example.org/legacy",
+		})
+		.expect("legacy cache encoding");
+		let decoded: UrlPreviewData = from_slice(&bytes).expect("legacy preview decodes");
+		assert_eq!(decoded.title.as_deref(), Some("Old title"));
+		assert_eq!(decoded.image.as_deref(), Some("mxc://example.org/legacy"));
+		assert!(decoded.site_name.is_none());
+		assert!(decoded.image_alt.is_none());
+		assert!(decoded.twitter_card.is_none());
+		assert!(decoded.mindroom_preview.is_none());
+	}
 
-		assert_eq!(decoded.title.as_deref(), Some("Only a title"));
-		assert!(decoded.description.is_none());
-		assert!(decoded.image.is_none());
-		assert!(decoded.og_url.is_none());
+	#[cfg(feature = "url_preview")]
+	#[test]
+	fn html_preview_prefers_nonempty_opengraph_with_twitter_fallback() {
+		for (site, alt, expected_site, expected_alt) in [
+			("OpenGraph Site", "OpenGraph alt", "OpenGraph Site", "OpenGraph alt"),
+			("", "", "@twitter_site", "Twitter alt"),
+		] {
+			let body = format!(
+				r#"<!doctype html><html><head>
+				<meta property="og:site_name" content="{site}">
+				<meta property="og:image" content="https://example.org/first.png">
+				<meta property="og:image:alt" content="{alt}">
+				<meta property="og:image" content="https://example.org/second.png">
+				<meta property="og:image:alt" content="Never use the second image alt">
+				<meta name="twitter:site" content="@twitter_site">
+				<meta name="twitter:image:alt" content="Twitter alt">
+				<meta name="twitter:card" content="summary_large_image">
+				</head></html>"#,
+			);
+			let html = webpage::HTML::from_string(body, None).expect("valid HTML");
+			let mut data = UrlPreviewData::default();
+			apply_html_metadata(&mut data, html);
+			let json = serde_json::to_value(data).expect("preview JSON");
+			assert_eq!(json["og:site_name"], expected_site);
+			assert_eq!(json["og:image:alt"], expected_alt);
+			assert_eq!(json["twitter:card"], "summary_large_image");
+		}
 	}
 
 	#[test]

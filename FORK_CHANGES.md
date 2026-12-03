@@ -179,6 +179,18 @@ describes this rebase. Earlier rebase records remain historical snapshots.
 
 ## Runtime Changes
 
+### Rich URL previews for social posts
+
+URL previews can now include `og:site_name`, `og:image:alt`, and `twitter:card`.
+Public Bluesky posts also return a versioned `io.mindroom.preview` object with
+post text, author, media and a single quoted post, alongside OpenGraph metadata
+for other clients. Media is served through the server's CIDR-checked Matrix
+relay. Adapter failures fall back to ordinary HTML previews.
+
+Set `media.url_preview.x_fxtwitter_enabled = true` to enrich X and Twitter
+previews via the third-party FxTwitter API. It is off by default and reloadable;
+only links allowed by the existing preview policy qualify for either adapter.
+
 ### Stored signing keys of a remote server stay small
 
 Every signing-key document fetched for a server, from the server itself or

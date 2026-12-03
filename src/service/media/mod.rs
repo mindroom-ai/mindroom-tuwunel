@@ -1,6 +1,7 @@
 mod data;
 pub(super) mod migrations;
 mod preview;
+mod preview_social;
 mod remote;
 mod space;
 mod tests;
@@ -47,6 +48,7 @@ use self::{data::Data, preview::Agent, remote::Fetch, thumbnail::sequence};
 pub use self::{
 	data::Metadata,
 	preview::UrlPreviewData,
+	preview_social::{MindroomPreview, SocialAuthor, SocialMedia, SocialQuote},
 	thumbnail::{Animate, Dim},
 };
 use crate::storage::Provider;
