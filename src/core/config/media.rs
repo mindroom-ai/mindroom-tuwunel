@@ -693,6 +693,16 @@ pub struct UrlPreview {
 	/// legacy: url_preview_accept_language
 	#[serde(default)]
 	pub accept_language: Option<String>,
+
+	/// Uses the third-party FxTwitter API to enrich previews of X posts.
+	///
+	/// Only post identifiers from already-allowed preview URLs are sent to
+	/// FxTwitter. Changes affect new fetches, not cached previews.
+	///
+	/// reloadable: yes
+	/// default: false
+	#[serde(default)]
+	pub x_fxtwitter_enabled: bool,
 }
 
 /// Video thumbnails
@@ -890,6 +900,7 @@ impl Default for UrlPreview {
 			user_agent: Default::default(),
 			media_user_agent: Default::default(),
 			accept_language: Default::default(),
+			x_fxtwitter_enabled: Default::default(),
 		}
 	}
 }

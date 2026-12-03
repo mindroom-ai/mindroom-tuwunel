@@ -3738,6 +3738,15 @@
 #
 #accept_language =
 
+# Uses the third-party FxTwitter API to enrich previews of X posts.
+#
+# Only post identifiers from already-allowed preview URLs are sent to
+# FxTwitter. Changes affect new fetches, not cached previews.
+#
+# reloadable: yes
+#
+#x_fxtwitter_enabled = false
+
 
 ################################################################################
 # Video thumbnails
