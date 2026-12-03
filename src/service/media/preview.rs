@@ -251,7 +251,19 @@ pub async fn request_url_preview(&self, url: &Url) -> Result<UrlPreviewData> {
 	self.check_url_host(url)?;
 
 	#[cfg(feature = "url_preview")]
-	if let Some(data) = self.social_post_preview(url).await {
+	let social = self.social_post_preview(url).await;
+	#[cfg(not(feature = "url_preview"))]
+	let social = None;
+	self.finish_url_preview(url, social).await
+}
+
+#[implement(Service)]
+pub(super) async fn finish_url_preview(
+	&self,
+	url: &Url,
+	social: Option<UrlPreviewData>,
+) -> Result<UrlPreviewData> {
+	if let Some(data) = social {
 		return self.cache_url_preview(url, data);
 	}
 

@@ -1,6 +1,8 @@
 use serde_json::json;
 
-use super::{CDN, IMAGE, Platform, PostLink, bsky_document, parse_post, rendered, url};
+use super::{
+	CDN, IMAGE, Platform, PostLink, PostUnavailable, bsky_document, parse_post, rendered, url,
+};
 
 #[test]
 fn bluesky_preview_matches_only_post_urls() {
@@ -147,7 +149,7 @@ fn bluesky_preview_relays_direct_mp4_but_never_hls() {
 	assert_eq!(post.media[0].url, IMAGE);
 }
 
-fn quoted_image() -> serde_json::Value {
+pub(super) fn quoted_image() -> serde_json::Value {
 	json!({"$type": "app.bsky.embed.record#view", "record": {
 		"$type": "app.bsky.embed.record#viewRecord",
 		"author": {"handle": "quote.example", "avatar": format!("{CDN}/quote-avatar")},
@@ -158,7 +160,7 @@ fn quoted_image() -> serde_json::Value {
 
 #[test]
 fn bluesky_preview_rejects_hidden_posts_and_omits_hidden_quotes() {
-	for label in ["!no-unauthenticated", "!hide", "!takedown"] {
+	for label in ["!no-unauthenticated", "!hide", "!takedown", "!warn"] {
 		for owner in ["author", "post"] {
 			let labels = json!([{"val": label}]);
 			let mut top_level = bsky_document(&quoted_image());
@@ -168,7 +170,13 @@ fn bluesky_preview_rejects_hidden_posts_and_omits_hidden_quotes() {
 			} else {
 				post["labels"] = labels.clone();
 			}
-			assert!(parse_post(&top_level, Platform::Bluesky).is_none(), "{owner}: {label}");
+			assert!(
+				matches!(
+					parse_post(&top_level, Platform::Bluesky),
+					Err(PostUnavailable::Suppressed)
+				),
+				"{owner}: {label}"
+			);
 
 			let mut embed = quoted_image();
 			let quote = &mut embed["record"];
@@ -201,7 +209,6 @@ fn bluesky_preview_never_relays_sensitive_media() {
 		"gore",
 		"self-harm",
 		"sensitive",
-		"!warn",
 	] {
 		let mut doc = bsky_document(
 			&json!({"$type": "app.bsky.embed.images#view", "images": [{"fullsize": format!("{CDN}/sensitive")}]}),
@@ -233,7 +240,7 @@ fn bluesky_preview_never_relays_sensitive_media() {
 #[test]
 fn bluesky_preview_omits_quotes_on_sensitive_posts_and_sensitive_quotes() {
 	let mut embed = quoted_image();
-	embed["labels"] = json!([{"val": "!warn"}]);
+	embed["labels"] = json!([{"val": "sensitive"}]);
 	let parent = bsky_document(&embed);
 	let parsed = parse_post(&parent, Platform::Bluesky).expect("public parent text");
 	assert_eq!(parsed.checked_urls().count(), 0, "an embed warning suppresses all relay URLs");

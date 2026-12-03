@@ -7,13 +7,14 @@ use super::{
 };
 use crate::media::{Service, UrlPreviewData};
 
+#[derive(Clone, Copy)]
 pub(super) enum Primary<'a> {
 	Media(usize, &'a str),
 	Avatar(&'a str),
 }
 
-impl Post<'_> {
-	pub(super) fn primary(&self, platform: Platform) -> Option<Primary<'_>> {
+impl<'a> Post<'a> {
+	pub(super) fn primary(&self, platform: Platform) -> Option<Primary<'a>> {
 		if matches!(platform, Platform::Bluesky) && self.media.is_empty() {
 			return self.text.author.avatar.map(Primary::Avatar);
 		}
@@ -73,7 +74,9 @@ pub(super) async fn render_social_post(
 			.unwrap_or_default(),
 		| None => UrlPreviewData::default(),
 	};
-	Ok(render_post(url, platform, post, data, |raw| self.register_lazy_media(raw)))
+	Ok(render_post(url, platform, post, primary, data, |raw| {
+		self.register_lazy_media(raw)
+	}))
 }
 
 #[implement(Service)]
@@ -88,13 +91,13 @@ pub(super) fn render_post<F>(
 	url: &Url,
 	platform: Platform,
 	post: Post<'_>,
+	primary: Option<Primary<'_>>,
 	mut data: UrlPreviewData,
 	relay: F,
 ) -> UrlPreviewData
 where
 	F: Fn(&str) -> String,
 {
-	let primary = post.primary(platform);
 	let avatar = matches!(primary, Some(Primary::Avatar(_)))
 		.then(|| data.image.clone())
 		.flatten();
@@ -148,7 +151,7 @@ where
 		(primary.is_some() && data.image.is_some()) || (platform == "x" && !media.is_empty());
 	UrlPreviewData {
 		title: Some(format!("{} ({})", author_main.name, author_main.handle)),
-		description: Some(text.text.to_owned()),
+		description: Some(text.text.as_ref().to_owned()),
 		site_name: Some(site.to_owned()),
 		og_type: Some("article".to_owned()),
 		og_url: Some(url.as_str().to_owned()),
@@ -158,12 +161,12 @@ where
 			kind: "post".to_owned(),
 			platform: platform.to_owned(),
 			author: author_main,
-			text: text.text.to_owned(),
+			text: text.text.into_owned(),
 			created_at: text.created_at,
 			media,
 			quote: quote.map(|quote| SocialQuote {
 				author: author(quote.text.author, None),
-				text: quote.text.text.to_owned(),
+				text: quote.text.text.into_owned(),
 				created_at: quote.text.created_at,
 				url: quote.url.map(Into::into),
 				media_thumbnail: quote.image.map(&relay),

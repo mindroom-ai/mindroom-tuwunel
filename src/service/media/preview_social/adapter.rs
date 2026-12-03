@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
@@ -15,7 +15,7 @@ pub(super) const SOCIAL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const SOCIAL_API_MAX_SIZE: usize = 256 * 1024;
 
 pub(super) const MAX_MEDIA: usize = 4;
-const MAX_TEXT: usize = 4000;
+pub(super) const MAX_TEXT: usize = 4000;
 
 #[derive(Clone, Copy)]
 pub(super) enum Platform {
@@ -95,9 +95,24 @@ async fn fetch_social_post(&self, url: &Url, link: PostLink<'_>) -> Result<UrlPr
 			self.social_json(&fxtwitter::endpoint(name, id)?, SOCIAL_API_MAX_SIZE)
 				.await?,
 	};
-	let post = parse_post(&doc, platform)
-		.ok_or_else(|| err!(Request(Unknown("Social API did not return a post"))))?;
-	self.render_social_post(url, platform, post).await
+	self.render_social_document(url, platform, &doc)
+		.await
+}
+
+#[implement(Service)]
+pub(super) async fn render_social_document(
+	&self,
+	url: &Url,
+	platform: Platform,
+	doc: &Value,
+) -> Result<UrlPreviewData> {
+	match parse_post(doc, platform) {
+		| Ok(post) => self.render_social_post(url, platform, post).await,
+		// A successful empty preview is cacheable and must not trigger an HTML fetch.
+		| Err(PostUnavailable::Suppressed) => Ok(UrlPreviewData::default()),
+		| Err(PostUnavailable::Missing) =>
+			Err(err!(Request(Unknown("Social API did not return a post")))),
+	}
 }
 
 pub(super) fn api_request<T, F>(endpoint: &Url, allowed: bool, build: F) -> Result<T>
@@ -128,10 +143,16 @@ pub(super) async fn social_json(&self, endpoint: &Url, limit: usize) -> Result<V
 	decode_json(&body)
 }
 
-pub(super) fn parse_post(doc: &Value, platform: Platform) -> Option<Post<'_>> {
+#[derive(Debug)]
+pub(super) enum PostUnavailable {
+	Missing,
+	Suppressed,
+}
+
+pub(super) fn parse_post(doc: &Value, platform: Platform) -> Result<Post<'_>, PostUnavailable> {
 	match platform {
 		| Platform::Bluesky => bluesky::parse(doc),
-		| Platform::X => fxtwitter::parse(doc),
+		| Platform::X => fxtwitter::parse(doc).ok_or(PostUnavailable::Missing),
 	}
 }
 
@@ -157,7 +178,7 @@ pub(super) struct Media<'a> {
 
 pub(super) struct Text<'a> {
 	pub(super) author: Author<'a>,
-	pub(super) text: &'a str,
+	pub(super) text: Cow<'a, str>,
 	pub(super) created_at: Option<String>,
 }
 
@@ -200,7 +221,7 @@ impl<'a> Text<'a> {
 	) -> Option<Self> {
 		Some(Self {
 			author,
-			text: clamp_text(record["text"].as_str()?),
+			text: Cow::Borrowed(clamp_text(record["text"].as_str()?, MAX_TEXT)),
 			created_at: date.map(timestamp),
 		})
 	}
@@ -212,9 +233,9 @@ pub(super) fn handle<'a>(author: &'a Value, key: &str) -> Option<&'a str> {
 		.filter(|handle| !handle.is_empty())
 }
 
-fn clamp_text(text: &str) -> &str {
+pub(super) fn clamp_text(text: &str, limit: usize) -> &str {
 	text.char_indices()
-		.nth(MAX_TEXT)
+		.nth(limit)
 		.and_then(|(end, _)| text.get(..end))
 		.unwrap_or(text)
 }

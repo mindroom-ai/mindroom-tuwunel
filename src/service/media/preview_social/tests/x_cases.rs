@@ -108,11 +108,17 @@ fn x_preview_video_poster_and_single_quote_roundtrip() {
 		assert_eq!(serde_json::to_value(decoded).expect("re-encode JSON"), json);
 	}
 
-	doc["tweet"]["quote"]["url"] = json!("javascript:alert(1)");
-	let sanitized = rendered(&doc, Platform::X)
-		.mindroom_preview
-		.expect("post");
-	assert!(sanitized.quote.expect("kept quote").url.is_none());
+	for url in [
+		"javascript:alert(1)",
+		"https://example.org/quote",
+		"https://x.com.example.org/quote",
+	] {
+		doc["tweet"]["quote"]["url"] = json!(url);
+		let sanitized = rendered(&doc, Platform::X)
+			.mindroom_preview
+			.expect("post");
+		assert!(sanitized.quote.expect("kept quote").url.is_none(), "{url}");
+	}
 }
 
 #[test]

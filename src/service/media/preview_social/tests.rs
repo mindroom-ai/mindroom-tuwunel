@@ -2,15 +2,14 @@ use serde_json::{Value, json};
 use tuwunel_core::config::media::UrlPreview;
 
 use super::{
-	adapter::{Platform, PostLink, api_request, decode_json, parse_post},
+	adapter::{Platform, PostLink, PostUnavailable, api_request, decode_json, parse_post},
 	bluesky, fxtwitter,
 	relay::render_post,
 };
 use crate::media::{UrlPreviewData, preview::url_allowed};
 
-#[cfg(test)]
 mod bluesky_cases;
-#[cfg(test)]
+mod bluesky_embeds;
 mod x_cases;
 
 const IMAGE: &str = "mxc://relay.example/primary";
@@ -43,7 +42,8 @@ fn rendered(doc: &Value, platform: Platform) -> UrlPreviewData {
 		post.checked_urls().all(|url| url.is_ok()),
 		"fixture media URLs should all be HTTP(S)"
 	);
-	let measured = if post.primary(platform).is_some() {
+	let primary = post.primary(platform);
+	let measured = if primary.is_some() {
 		UrlPreviewData {
 			image: Some(IMAGE.to_owned()),
 			image_width: Some(160),
@@ -54,7 +54,7 @@ fn rendered(doc: &Value, platform: Platform) -> UrlPreviewData {
 	} else {
 		UrlPreviewData::default()
 	};
-	render_post(&original, platform, post, measured, |raw| {
+	render_post(&original, platform, post, primary, measured, |raw| {
 		format!("mxc://relay.example{}", url(raw).path())
 	})
 }
@@ -67,9 +67,13 @@ fn social_preview_rejects_bad_documents_and_selected_non_http_media() {
 			.to_string()
 			.contains("Invalid social API JSON")
 	);
-	assert!(parse_post(&json!({"posts": []}), Platform::Bluesky).is_none());
-	assert!(parse_post(&json!({"code": 404}), Platform::X).is_none());
-	assert!(parse_post(&json!({"code": 200, "tweet": null}), Platform::X).is_none());
+	for (doc, platform) in [
+		(json!({"posts": []}), Platform::Bluesky),
+		(json!({"code": 404}), Platform::X),
+		(json!({"code": 200, "tweet": null}), Platform::X),
+	] {
+		assert!(matches!(parse_post(&doc, platform), Err(PostUnavailable::Missing)));
+	}
 
 	let bad = bsky_document(&json!({"$type": "app.bsky.embed.images#view", "images": [
 		{"fullsize": format!("{CDN}/safe")}, {"fullsize": "file:///bad"},
@@ -117,4 +121,30 @@ fn social_preview_api_hosts_require_operator_permission_before_building_request(
 	})
 	.ok();
 	assert!(fallback.is_none());
+}
+
+#[tokio::test]
+async fn suppressed_bluesky_preview_is_cached_without_html_fallback() -> tuwunel_core::Result {
+	use tuwunel_core::config::Figment;
+
+	let Some(fixture) = crate::test_utils::fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+	let media = &fixture.services.media;
+	for label in ["!no-unauthenticated", "!hide", "!takedown", "!warn"] {
+		let mut doc = bsky_document(&bluesky_cases::quoted_image());
+		doc["posts"][0]["labels"] = json!([{"val": label}]);
+		// The adapter receives a fixture response. The regular caller's HTML path
+		// cannot succeed at port zero, so a successful response proves it was bypassed.
+		let page = url(&format!("http://127.0.0.1:0/{label}"));
+		let social = media
+			.render_social_document(&page, Platform::Bluesky, &doc)
+			.await
+			.ok();
+		let preview = media.finish_url_preview(&page, social).await?;
+		assert_eq!(serde_json::to_value(preview).expect("preview JSON"), json!({}), "{label}");
+		let cached = media.get_url_preview(&page).await?;
+		assert_eq!(serde_json::to_value(cached).expect("cached JSON"), json!({}), "{label}");
+	}
+	Ok(())
 }

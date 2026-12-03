@@ -68,7 +68,9 @@ pub(super) fn parse(doc: &Value) -> Option<Post<'_>> {
 		media: x_media(&tweet["media"]).take(MAX_MEDIA).collect(),
 		quote: post_text(quote).map(|text| Quote {
 			text,
-			url: field(quote, "url").and_then(http_url),
+			url: field(quote, "url")
+				.and_then(http_url)
+				.filter(|url| matches!(url.host_str(), Some("x.com" | "twitter.com"))),
 			image: x_media(&quote["media"])
 				.take(MAX_MEDIA)
 				.find_map(|item| item.image),
