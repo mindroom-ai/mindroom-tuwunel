@@ -192,7 +192,17 @@ fn bluesky_preview_rejects_hidden_posts_and_omits_hidden_quotes() {
 
 #[test]
 fn bluesky_preview_never_relays_sensitive_media() {
-	for label in ["porn", "sexual", "nudity", "graphic-media", "gore", "!warn"] {
+	for label in [
+		"porn",
+		"sexual",
+		"sexual-figurative",
+		"nudity",
+		"graphic-media",
+		"gore",
+		"self-harm",
+		"sensitive",
+		"!warn",
+	] {
 		let mut doc = bsky_document(
 			&json!({"$type": "app.bsky.embed.images#view", "images": [{"fullsize": format!("{CDN}/sensitive")}]}),
 		);
@@ -218,34 +228,37 @@ fn bluesky_preview_never_relays_sensitive_media() {
 			"{label}"
 		);
 	}
+}
 
-	let mut sensitive_parent = bsky_document(&quoted_image());
-	sensitive_parent["posts"][0]["labels"] = json!([{"val": "!warn"}]);
-	let parent = parse_post(&sensitive_parent, Platform::Bluesky).expect("public text");
-	assert_eq!(parent.checked_urls().count(), 0, "a warned parent hides embedded quote media");
-	assert_eq!(
-		parent
-			.quote
-			.expect("quote text retained")
-			.text
-			.text,
-		"Quoted"
-	);
-
+#[test]
+fn bluesky_preview_omits_quotes_on_sensitive_posts_and_sensitive_quotes() {
 	let mut embed = quoted_image();
-	embed["record"]["value"]["labels"]["values"] = json!([{"val": "graphic-media"}]);
-	let post = bsky_document(&embed);
-	let parsed = parse_post(&post, Platform::Bluesky).expect("public parent");
-	assert_eq!(parsed.checked_urls().count(), 1, "only the parent avatar may be relayed");
-	let result = rendered(&post, Platform::Bluesky);
-	let quote = result
-		.mindroom_preview
-		.expect("public parent")
-		.quote
-		.expect("public quote text");
-	assert_eq!(quote.text, "Quoted");
-	assert!(quote.media_thumbnail.is_none());
-	assert!(quote.author.avatar.is_none());
+	embed["labels"] = json!([{"val": "!warn"}]);
+	let parent = bsky_document(&embed);
+	let parsed = parse_post(&parent, Platform::Bluesky).expect("public parent text");
+	assert_eq!(parsed.checked_urls().count(), 0, "an embed warning suppresses all relay URLs");
+	let data = rendered(&parent, Platform::Bluesky);
+	assert!(data.image.is_none());
+	let post = data.mindroom_preview.expect("public parent");
+	assert_eq!(post.text, "A Bluesky post");
+	assert!(post.media.is_empty());
+	assert!(post.quote.is_none(), "an embed warning must also hide quote text");
+
+	for label in ["graphic-media", "sexual-figurative", "self-harm", "sensitive"] {
+		let mut embed = quoted_image();
+		embed["record"]["value"]["labels"]["values"] = json!([{"val": label}]);
+		let parent = bsky_document(&embed);
+		let parsed = parse_post(&parent, Platform::Bluesky).expect("public parent");
+		assert_eq!(
+			parsed.checked_urls().count(),
+			1,
+			"{label}: only the parent avatar may be relayed"
+		);
+		let data = rendered(&parent, Platform::Bluesky);
+		let post = data.mindroom_preview.expect("public parent");
+		assert_eq!(post.text, "A Bluesky post");
+		assert!(post.quote.is_none(), "{label}: sensitive quotes must be omitted entirely");
+	}
 }
 
 #[test]

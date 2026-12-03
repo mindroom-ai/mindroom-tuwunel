@@ -120,31 +120,29 @@ pub(super) fn parse(doc: &Value) -> Option<Post<'_>> {
 	};
 	let record = &post["record"];
 	let visibility = visibility(post, record, std::iter::once(embed));
-	Some(Post {
-		text: post_text(post, record, visibility)?,
-		media: if visibility == Visibility::Public {
-			bsky_media(media)
-		} else {
-			Vec::new()
-		},
-		quote: quote.and_then(|quote| parse_quote(quote, visibility)),
-	})
+	let text = post_text(post, record, visibility)?;
+	let (media, quote) = if visibility == Visibility::Public {
+		(bsky_media(media), quote.and_then(parse_quote))
+	} else {
+		(Vec::new(), None)
+	};
+	Some(Post { text, media, quote })
 }
 
-fn parse_quote(quote: &Value, parent: Visibility) -> Option<Quote<'_>> {
+fn parse_quote(quote: &Value) -> Option<Quote<'_>> {
 	if quote["$type"] != "app.bsky.embed.record#viewRecord" {
 		return None;
 	}
 	let record = &quote["value"];
-	let visibility = visibility(quote, record, array(&quote["embeds"])).max(parent);
+	let embeds = &quote["embeds"];
+	let visibility = visibility(quote, record, array(embeds));
+	if visibility != Visibility::Public {
+		return None;
+	}
 	let text = post_text(quote, record, visibility)?;
 	Some(Quote {
 		url: bsky_quote_url(quote, text.author.handle),
-		image: if visibility == Visibility::Public {
-			array(&quote["embeds"]).find_map(bsky_quote_thumbnail)
-		} else {
-			None
-		},
+		image: array(embeds).find_map(bsky_quote_thumbnail),
 		text,
 	})
 }
@@ -196,8 +194,8 @@ where
 		.filter_map(|label| field(label, "val"))
 		.map(|label| match label {
 			| "!no-unauthenticated" | "!hide" | "!takedown" => Visibility::Hidden,
-			| "!warn" | "porn" | "sexual" | "nudity" | "graphic-media" | "gore" =>
-				Visibility::Sensitive,
+			| "!warn" | "porn" | "sexual" | "sexual-figurative" | "nudity" | "graphic-media"
+			| "gore" | "self-harm" | "sensitive" => Visibility::Sensitive,
 			| _ => Visibility::Public,
 		})
 		.max()
