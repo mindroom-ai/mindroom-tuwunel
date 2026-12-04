@@ -50,7 +50,8 @@ mod tests {
 					assert_theme(&services, &format!("http://{address}")).await
 				}
 				.await;
-				outcome.and(server.server.shutdown())
+				let shutdown = server.server.shutdown();
+				outcome.and(shutdown)
 			};
 			let (running, outcome) = tokio::join!(async_run(&server), exercise);
 
