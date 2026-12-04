@@ -350,7 +350,7 @@ fn complete_continue_html(redirect_url: &str) -> String {
 		<html lang="en">
 			<head>
 				{ACCOUNT_HEAD}
-				<title>Finish signing in · Tuwunel</title>
+				<title>Finish signing in · MindRoom</title>
 			</head>
 			<body class="auth-page">
 				<main class="auth-card auth-complete" aria-labelledby="auth-title">

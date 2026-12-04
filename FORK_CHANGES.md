@@ -158,6 +158,16 @@ upgrade must restart; established sessions are unaffected. Rolling back to an
 older release binary stops enforcing the purpose check on unexpired tokens
 until `authentication.login.token_ttl` elapses.
 
+## MindRoom browser authentication theme
+
+The UIAA fallback templates and `sso.css` in `src/api/client/session/sso/`
+use the MindRoom mark. The shared `src/api/oidc/account/account.css` themes
+SSO confirmation, OIDC sign-in, consent and device pages, account management,
+and email verification. Sign-in templates in `sso.rs`, `oidc/native.rs`, and
+`oidc/complete.rs` use MindRoom titles. Both stylesheets match MindRoom Chat's
+light and dark palettes and follow the browser's system theme. No configuration
+is needed; auth behavior and URLs are unchanged.
+
 ## How To Inspect
 - Fork commits: `git log --reverse --oneline <upstream-base>..HEAD`
 - Files changed in the fork: `git diff --stat <upstream-base>..HEAD`
