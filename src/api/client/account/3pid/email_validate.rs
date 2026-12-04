@@ -12,12 +12,7 @@ use http::{
 use serde::Deserialize;
 use tuwunel_core::utils::html::escape as html_escape;
 
-use crate::ClientIp;
-
-static VALIDATE_HEAD: &str = r#"
-	<meta charset="UTF-8">
-	<link rel="stylesheet" href="/_tuwunel/oidc/account.css">
-"#;
+use crate::{ClientIp, router::ACCOUNT_HEAD};
 
 static GENERIC_FAILURE: &str =
 	"This verification link is invalid or has expired. Request a new one from your client.";
@@ -113,7 +108,7 @@ static CONFIRM_HTML: &str = const_format!(
 <!DOCTYPE html>
 <html lang="en">
 	<head>
-		{VALIDATE_HEAD}
+		{ACCOUNT_HEAD}
 		<title>Verify your email address</title>
 	</head>
 	<body>
@@ -140,7 +135,7 @@ static RESULT_HTML: &str = const_format!(
 <!DOCTYPE html>
 <html lang="en">
 	<head>
-		{VALIDATE_HEAD}
+		{ACCOUNT_HEAD}
 		<title>{{title}}</title>
 	</head>
 	<body>
@@ -157,7 +152,7 @@ static ERROR_HTML: &str = const_format!(
 <!DOCTYPE html>
 <html lang="en">
 	<head>
-		{VALIDATE_HEAD}
+		{ACCOUNT_HEAD}
 		<title>Verification failed</title>
 	</head>
 	<body>

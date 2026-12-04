@@ -861,12 +861,12 @@ static LOGIN_HTML: &str = const_format!(
 <html lang="en">
 	<head>
 		{ACCOUNT_HEAD}
-		<title>Sign in · Tuwunel</title>
+		<title>Sign in · MindRoom</title>
 	</head>
 	<body class="auth-page">
 		<main class="auth-card" aria-labelledby="auth-title">
 			<h1 id="auth-title">Sign in</h1>
-			<p class="auth-description">Sign in to your Tuwunel account.</p>
+			<p class="auth-description">Sign in to your MindRoom account.</p>
 			{{error}}
 			{{password_form}}
 			{{sso_options}}
@@ -882,7 +882,7 @@ static REGISTER_HTML: &str = const_format!(
 <html lang="en">
 	<head>
 		{ACCOUNT_HEAD}
-		<title>Create account · Tuwunel</title>
+		<title>Create account · MindRoom</title>
 	</head>
 	<body class="auth-page">
 		<main class="auth-card" aria-labelledby="auth-title">
@@ -912,7 +912,7 @@ static BOUND_HTML: &str = const_format!(
 <html lang="en">
 	<head>
 		{ACCOUNT_HEAD}
-		<title>Continue signing in · Tuwunel</title>
+		<title>Continue signing in · MindRoom</title>
 	</head>
 	<body class="auth-page">
 		<main class="auth-card" aria-labelledby="auth-title">

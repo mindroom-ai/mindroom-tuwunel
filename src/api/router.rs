@@ -3,7 +3,7 @@ pub(crate) mod auth;
 mod body;
 mod client_ip;
 mod handler;
-mod html;
+pub mod html;
 mod proxy;
 mod request;
 mod response;

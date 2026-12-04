@@ -110,6 +110,7 @@ fn register_client_auth_routes(router: Router<State>) -> Router<State> {
 		.ruma_route(&client::create_openid_token_route)
 		.route("/_tuwunel/sso/complete.js", get(client::sso_complete_js_route))
 		.route("/_tuwunel/sso/sso.css", get(client::sso_css_route))
+		.route("/_tuwunel/sso/logo.svg", get(client::sso_logo_svg_route))
 }
 
 fn register_client_profile_and_data_routes(router: Router<State>) -> Router<State> {

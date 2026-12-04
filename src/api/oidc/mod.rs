@@ -37,7 +37,8 @@ use url::Url;
 pub(crate) use self::{
 	account::{
 		ACCOUNT_MANAGEMENT_ACTIONS_SUPPORTED, account_css_route, account_js_route,
-		get_account_callback_route, get_account_route, post_account_callback_route,
+		account_logo_svg_route, get_account_callback_route, get_account_route,
+		post_account_callback_route,
 	},
 	auth_issuer::auth_issuer_route,
 	auth_metadata::openid_configuration_route,

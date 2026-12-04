@@ -158,6 +158,17 @@ upgrade must restart; established sessions are unaffected. Rolling back to an
 older release binary stops enforcing the purpose check on unexpired tokens
 until `authentication.login.token_ttl` elapses.
 
+## MindRoom browser authentication theme
+
+UIAA fallback and OIDC browser pages use the canonical MindRoom illuminated
+glass M SVG, served at `/_tuwunel/sso/logo.svg` and `/_tuwunel/oidc/logo.svg`.
+The HTML CSP, including the SSO confirmation override, allows same-origin
+images with `img-src 'self'`. The shared `account.css` themes SSO confirmation,
+OIDC sign-in, consent and device pages, account management, and email
+verification. Sign-in pages use MindRoom titles. Both stylesheets match
+MindRoom Chat's light and dark palettes and follow the browser's system theme.
+No configuration is needed; auth behavior and existing URLs are unchanged.
+
 ## How To Inspect
 - Fork commits: `git log --reverse --oneline <upstream-base>..HEAD`
 - Files changed in the fork: `git diff --stat <upstream-base>..HEAD`

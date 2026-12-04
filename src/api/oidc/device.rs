@@ -16,6 +16,7 @@ use http::{
 use ruma::UserId;
 use serde::Deserialize;
 use serde_json::json;
+use tuwunel_api::router::ACCOUNT_HEAD as DEVICE_HEAD;
 use tuwunel_core::{Err, Error, Result, err};
 use tuwunel_service::{
 	Services,
@@ -32,11 +33,6 @@ use super::{
 	url_encode,
 };
 use crate::ClientIp;
-
-static DEVICE_HEAD: &str = r#"
-	<meta charset="UTF-8">
-	<link rel="stylesheet" href="/_tuwunel/oidc/account.css">
-"#;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct DeviceAuthRequest {

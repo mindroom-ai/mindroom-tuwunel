@@ -34,7 +34,7 @@ pub(crate) use self::{
 	refresh::refresh_token_route,
 	sso::{
 		native_apple_login_route, sso_callback_route, sso_complete_js_route, sso_css_route,
-		sso_fallback_route, sso_login_route, sso_login_with_provider_route,
+		sso_fallback_route, sso_login_route, sso_login_with_provider_route, sso_logo_svg_route,
 	},
 	token::login_token_route,
 };
