@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-	use std::{net::TcpListener, time::Duration};
+	use std::{io, net::TcpListener, time::Duration};
 
 	use serde_json::{json, value::to_raw_value};
 	use tokio::{
@@ -9,7 +9,7 @@ mod tests {
 	};
 	use tuwunel::{Args, Runtime, Server, async_run, async_start, async_stop};
 	use tuwunel_core::{
-		Result, err,
+		Result,
 		http::{HeaderMap, StatusCode, header},
 		ruma::{
 			api::client::uiaa::{AuthFlow, AuthType, UiaaInfo},
@@ -41,7 +41,12 @@ mod tests {
 						}
 					})
 					.await
-					.map_err(|_| err!("server listener did not become ready"))?;
+					.map_err(|_| {
+						io::Error::new(
+							io::ErrorKind::TimedOut,
+							"server listener did not become ready",
+						)
+					})?;
 					assert_theme(&services, &format!("http://{address}")).await
 				}
 				.await;
