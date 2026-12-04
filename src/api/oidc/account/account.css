@@ -104,8 +104,12 @@ body.wide {
 body:not(.auth-page)::before,
 .auth-card::before {
 	content: 'MindRoom';
-	display: block;
+	display: inline-flex;
+	align-items: center;
+	min-height: 24px;
 	margin-bottom: 12px;
+	padding-left: 32px;
+	background: url("/_tuwunel/oidc/logo.svg") left center / 24px 24px no-repeat;
 	color: var(--mr-primary);
 	font-size: 12px;
 	font-weight: 600;
@@ -210,7 +214,8 @@ button.danger:hover:not(:disabled) {
 	color: var(--mr-on-success-container);
 }
 
-.err {
+.err,
+a.err:hover {
 	color: var(--mr-danger-text);
 }
 

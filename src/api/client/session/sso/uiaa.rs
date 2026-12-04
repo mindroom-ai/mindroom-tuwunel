@@ -2,6 +2,7 @@ use axum::{extract::State, response::IntoResponse};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use ruma::api::client::uiaa::{AuthType, UiaaInfo, get_uiaa_fallback_page};
 use serde_json::Value as JsonValue;
+use tuwunel_api::router::html::MINDROOM_LOGO_SVG;
 use tuwunel_core::{
 	Err, Result, trace,
 	utils::{BoolExt, url::url_encode},
@@ -129,4 +130,11 @@ pub(crate) async fn sso_css_route() -> impl IntoResponse {
 	let cache_control = (CACHE_CONTROL, "no-cache");
 
 	([content_type, cache_control], SSO_CSS)
+}
+
+pub(crate) async fn sso_logo_svg_route() -> impl IntoResponse {
+	let content_type = (CONTENT_TYPE, "image/svg+xml; charset=utf-8");
+	let cache_control = (CACHE_CONTROL, "public, max-age=86400");
+
+	([content_type, cache_control], MINDROOM_LOGO_SVG)
 }

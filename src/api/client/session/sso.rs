@@ -66,7 +66,7 @@ use url::Url;
 
 pub(crate) use self::{
 	native_apple::native_apple_login_route,
-	uiaa::{sso_complete_js_route, sso_css_route, sso_fallback_route},
+	uiaa::{sso_complete_js_route, sso_css_route, sso_fallback_route, sso_logo_svg_route},
 };
 use super::TOKEN_LENGTH;
 use crate::{ClientIp, Ruma, RumaResponse, router::ACCOUNT_HEAD, utils::bind_new_account_email};
@@ -647,7 +647,8 @@ fn confirm_login_redirect(
 		(
 			CONTENT_SECURITY_POLICY,
 			HeaderValue::from_static(
-				"default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+				"default-src 'none'; img-src 'self'; style-src 'self'; frame-ancestors 'none'; \
+				 base-uri 'none'",
 			),
 		),
 	];

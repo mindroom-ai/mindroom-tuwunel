@@ -68,6 +68,7 @@ pub(crate) struct Handle<S, F> {
 
 const TUWUNEL_CSP: &[&str] = &[
 	"default-src 'none'",
+	"img-src 'self'",
 	"script-src 'self'",
 	"style-src 'self'",
 	"frame-ancestors 'none'",

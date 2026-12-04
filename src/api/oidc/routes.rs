@@ -56,6 +56,7 @@ fn register_oidc_routes(router: Router<State>) -> Router<State> {
 		.route("/_tuwunel/oidc/userinfo", get(oidc::userinfo_route).post(oidc::userinfo_route))
 		.route("/_tuwunel/oidc/account.js", get(oidc::account_js_route))
 		.route("/_tuwunel/oidc/account.css", get(oidc::account_css_route))
+		.route("/_tuwunel/oidc/logo.svg", get(oidc::account_logo_svg_route))
 		.route(
 			"/_tuwunel/oidc/account_callback",
 			get(oidc::get_account_callback_route)

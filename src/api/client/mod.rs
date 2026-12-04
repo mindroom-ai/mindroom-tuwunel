@@ -167,6 +167,7 @@ pub(crate) use self::{
 		get_login_types_route, login_route, login_token_route, logout_all_route, logout_route,
 		native_apple_login_route, refresh_token_route, sso_callback_route, sso_complete_js_route,
 		sso_css_route, sso_fallback_route, sso_login_route, sso_login_with_provider_route,
+		sso_logo_svg_route,
 	},
 	space::get_hierarchy_route,
 	state::{

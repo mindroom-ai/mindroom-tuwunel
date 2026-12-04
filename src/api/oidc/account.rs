@@ -24,7 +24,7 @@ use http::{
 use itertools::Itertools;
 use ruma::{DeviceId, OwnedDeviceId, UserId, profile::ProfileFieldName};
 use serde_html_form::{from_bytes, from_str};
-use tuwunel_api::router::ACCOUNT_HEAD;
+use tuwunel_api::router::{ACCOUNT_HEAD, html::MINDROOM_LOGO_SVG};
 use tuwunel_core::{
 	Err, Error, Result, err,
 	smallvec::SmallVec,
@@ -220,6 +220,13 @@ pub(crate) async fn account_css_route() -> impl IntoResponse {
 	let cache_control = (CACHE_CONTROL, "no-cache");
 
 	([content_type, cache_control], ACCOUNT_CSS)
+}
+
+pub(crate) async fn account_logo_svg_route() -> impl IntoResponse {
+	let content_type = (CONTENT_TYPE, "image/svg+xml; charset=utf-8");
+	let cache_control = (CACHE_CONTROL, "public, max-age=86400");
+
+	([content_type, cache_control], MINDROOM_LOGO_SVG)
 }
 
 async fn handle_account_callback(

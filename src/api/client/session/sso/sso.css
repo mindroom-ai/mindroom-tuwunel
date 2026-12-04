@@ -1,5 +1,6 @@
 /* MindRoom Chat palette. Keep in sync with account.css. */
 :root {
+	color-scheme: light dark;
 	--mr-bg: #F2F2F2;
 	--mr-surface: #FFFFFF;
 	--mr-surface-variant: #F4F4F8;
@@ -24,12 +25,6 @@
 	--mr-warning-bg: #FDEDDC;
 	--mr-warning-border: #F3CFA9;
 	--mr-warning-text: #783B00;
-	--mr-danger: #C0383A;
-	--mr-danger-hover: #AE3234;
-	--mr-on-danger: #FFFFFF;
-	--mr-danger-bg: #FBE9E9;
-	--mr-danger-border: #EFC4C4;
-	--mr-danger-text: #8A2224;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -58,17 +53,10 @@
 		--mr-warning-bg: #4A3116;
 		--mr-warning-border: #6B4B28;
 		--mr-warning-text: #F7DFC3;
-		--mr-danger: #E57C7C;
-		--mr-danger-hover: #E98B8B;
-		--mr-on-danger: #2E0B0B;
-		--mr-danger-bg: #4D1E1F;
-		--mr-danger-border: #6E3032;
-		--mr-danger-text: #F8D3D3;
 	}
 }
 
 body {
-	color-scheme: light dark;
 	box-sizing: border-box;
 	display: grid;
 	place-items: center;
@@ -107,6 +95,13 @@ body {
 	color: var(--mr-primary);
 	font-size: 13px;
 	font-weight: 600;
+}
+
+.brand-logo {
+	display: block;
+	width: 28px;
+	height: 28px;
+	flex: 0 0 auto;
 }
 
 .icon {
