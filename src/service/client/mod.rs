@@ -32,6 +32,10 @@ pub struct Clients {
 	/// URL previews with interface selection and address validation.
 	pub url_preview: Client,
 
+	/// Provider APIs use the preview transport but may not redirect.
+	#[cfg(feature = "url_preview")]
+	pub(crate) url_preview_api: Client,
+
 	/// External media downloads with address and redirect validation.
 	pub extern_media: Client,
 
@@ -204,6 +208,9 @@ fn make_clients(services: &Services) -> Result<Clients> {
 	let default = with!(cb => cb.dns_resolver(Arc::clone(&services.resolver.resolver)));
 
 	let url_preview = with!("preview", cb => preview_builder(services, cb)?);
+	#[cfg(feature = "url_preview")]
+	let url_preview_api =
+		with!("preview", cb => preview_builder(services, cb)?.redirect(Policy::none()));
 
 	let extern_media = with!(cb => cb
 			.dns_resolver(Validating::new(
@@ -234,6 +241,8 @@ fn make_clients(services: &Services) -> Result<Clients> {
 	Ok(Clients {
 		default,
 		url_preview,
+		#[cfg(feature = "url_preview")]
+		url_preview_api,
 		extern_media,
 
 		well_known,

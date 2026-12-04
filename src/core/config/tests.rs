@@ -232,6 +232,18 @@ fn url_preview_accept_language_defaults_to_none() {
 }
 
 #[test]
+fn url_preview_fxtwitter_is_opt_in_and_reloadable() {
+	let original = default_config();
+	let enabled = config_from_toml("[global.media.url_preview]\nx_fxtwitter_enabled = true\n")
+		.expect("FxTwitter option parses");
+
+	assert!(!original.media.url_preview.x_fxtwitter_enabled);
+	assert!(enabled.media.url_preview.x_fxtwitter_enabled);
+	reload(&original, &enabled).expect("enabling FxTwitter should reload");
+	reload(&enabled, &original).expect("disabling FxTwitter should reload");
+}
+
+#[test]
 fn shared_room_profile_requests_require_profile_authentication() {
 	let unauthenticated = "[global]
 limit_profile_requests_to_users_who_share_rooms = true

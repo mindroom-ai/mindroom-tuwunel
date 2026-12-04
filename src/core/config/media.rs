@@ -514,6 +514,14 @@ pub struct Thumbnail {
 /// - `check_root_domain` strips only the first label of the host:
 ///   `en.wikipedia.org` is also checked as `wikipedia.org`, but
 ///   `en.m.wikipedia.org` only as `m.wikipedia.org`.
+/// - For structured previews using `domain_explicit_allowlist` (exact-host
+///   matching, unlike `domain_contains_allowlist`), allow both the post host
+///   and its API host: `public.api.bsky.app` for Bluesky or `api.fxtwitter.com`
+///   for X/Twitter. `bsky.app` alone does not admit the Bluesky API, even with
+///   `check_root_domain` enabled. X/Twitter also requires `x_fxtwitter_enabled`.
+///   Without API permission, the server falls back to ordinary HTML previews.
+/// - Relayed CDN media (e.g. `cdn.bsky.app` or `pbs.twimg.com`) follows
+///   the ordinary HTML-preview image policy, with CIDR and size checks.
 #[expect(rustdoc::broken_intra_doc_links, rustdoc::bare_urls)]
 #[derive(Clone, Debug, Deserialize)]
 #[config_example_generator(
@@ -693,6 +701,16 @@ pub struct UrlPreview {
 	/// legacy: url_preview_accept_language
 	#[serde(default)]
 	pub accept_language: Option<String>,
+
+	/// Uses the third-party FxTwitter API to enrich previews of X posts.
+	///
+	/// Only post identifiers from already-allowed preview URLs are sent to
+	/// FxTwitter. Changes affect new fetches, not cached previews.
+	///
+	/// reloadable: yes
+	/// default: false
+	#[serde(default)]
+	pub x_fxtwitter_enabled: bool,
 }
 
 /// Video thumbnails
@@ -890,6 +908,7 @@ impl Default for UrlPreview {
 			user_agent: Default::default(),
 			media_user_agent: Default::default(),
 			accept_language: Default::default(),
+			x_fxtwitter_enabled: Default::default(),
 		}
 	}
 }
