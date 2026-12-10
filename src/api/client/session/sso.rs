@@ -796,6 +796,7 @@ async fn complete_sso_session(
 
 	// The link is stored, so the account is released before the steps below
 	// lock it.
+	let converted = held.as_ref().is_some_and(at!(1));
 	drop(held);
 
 	if services
@@ -856,6 +857,13 @@ async fn complete_sso_session(
 	join_registration_rooms(services, &user_id, &terms.rooms)
 		.boxed() // size firewall
 		.await;
+
+	if converted {
+		services
+			.membership
+			.replay_pending_invites(&user_id)
+			.await;
+	}
 
 	Ok((user_id, session))
 }

@@ -3,6 +3,8 @@
 //! Arrival sites queue an invite from inside the room's state lock; the
 //! service worker performs the joins once that lock is gone.
 
+mod replay;
+
 use std::time::Duration;
 
 use futures::{FutureExt, StreamExt};
