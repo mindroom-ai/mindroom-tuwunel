@@ -654,7 +654,7 @@ async fn verify_redaction_badge_refresh(services: &Services, base: &str) -> Resu
 		.await?;
 
 	let main_count = || services.pusher.notification_count(&user, &room);
-	let thread_count = || async {
+	let thread_count = async || {
 		services
 			.pusher
 			.thread_notification_counts(&user, &room)
