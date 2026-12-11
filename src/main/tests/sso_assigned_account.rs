@@ -1,11 +1,9 @@
 #![cfg(test)]
 
-#[expect(
-	dead_code,
-	reason = "Only listener readiness and posting are shared with the client API harness."
-)]
 mod client;
 mod fixture;
+#[path = "sso_assigned_account/replay.rs"]
+mod replay;
 
 use std::{
 	collections::HashMap,
@@ -107,8 +105,8 @@ const CHAIN_ASSIGNED: &str = r#"{
 	"hank@example.com" = "@hank:localhost"
 }"#;
 
-/// Environment of a child process that runs one phase of
-/// `sso_assigned_migrated_deactivation` on a database that outlives it.
+/// Environment of a child process that runs one phase of a test on a database
+/// that outlives it.
 const PHASE_ENV: &str = "SSO_ASSIGNED_PHASE";
 const DATABASE_ENV: &str = "SSO_ASSIGNED_DATABASE";
 
@@ -134,8 +132,8 @@ const CHAIN: [&str; 2] = ["chain-a", "chain-b"];
 /// appservice made under its name, and no other account.
 #[test]
 fn sso_assigned_account() -> Result {
-	// A child process of `sso_assigned_migrated_deactivation` runs every test of
-	// this binary, since the server's arguments leave no room for a test filter.
+	// A child process runs every test of this binary, since the server's
+	// arguments leave no room for a test filter.
 	if var(PHASE_ENV).is_ok() {
 		return Ok(());
 	}
@@ -179,6 +177,7 @@ fn sso_assigned_migrated_deactivation() -> Result {
 				services.users.create(&mig, None, None).await
 			}),
 			| "assign" => assign_migrated(&database),
+			| phase if phase.starts_with("replay-") => Ok(()),
 			| _ => Err!("unknown phase {phase}"),
 		};
 	}
@@ -212,7 +211,7 @@ fn assign_migrated(database: &Path) -> Result {
 	})
 }
 
-/// Run one phase of `sso_assigned_migrated_deactivation` in a child process.
+/// Run one phase on the persisted database in a child process.
 fn run_phase(database: &Path, phase: &str) -> Result {
 	let output = Command::new(current_exe()?)
 		.env(PHASE_ENV, phase)

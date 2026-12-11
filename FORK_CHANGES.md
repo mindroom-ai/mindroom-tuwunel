@@ -1123,6 +1123,10 @@ tried, as one is for a new account's name. The server reads a passwordless
 account outside an exclusive namespace as a guest (`users::is_guest`); the
 claim relies on the record instead, and guest handling is unchanged elsewhere.
 
+When first SSO sign-in converts a passwordless account by assignment or claim,
+pending room invitations are queued for acceptance if auto-accept is enabled.
+The same invite policies apply as on arrival; later sign-ins do not replay them.
+
 v2.0.0-mindroom.4 and .5 also claimed an account whose name is in an exclusive
 namespace. Accounts meant to be claimed must now be in a namespace that is not
 exclusive. A refused claim gets the account the sign-in would get without the
