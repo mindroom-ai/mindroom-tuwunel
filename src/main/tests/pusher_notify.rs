@@ -4,7 +4,7 @@ use std::{
 	fs::remove_dir_all, net::TcpListener as StdTcpListener, str::from_utf8, time::Duration,
 };
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::{
 	io::{AsyncReadExt, AsyncWriteExt},
@@ -58,7 +58,6 @@ use tuwunel_service::{
 
 mod client;
 
-#[expect(dead_code)] // Only put_event is used from the event add-on.
 #[path = "client/event.rs"]
 mod event;
 
@@ -70,6 +69,9 @@ mod membership;
 
 #[path = "client/put.rs"]
 mod put;
+
+#[path = "client/redact.rs"]
+mod redact;
 
 type CapturedRequest = (String, Vec<u8>);
 type CaptureRx = UnboundedReceiver<CapturedRequest>;
@@ -118,8 +120,8 @@ struct Fixture<'a> {
 
 /// Exercises the homeserver's Push Gateway API client role end to end against a
 /// stub gateway: delayed-start badge recovery, URL validation, the full and
-/// event-id-only notification formats, and the pushkey removal that honoring
-/// the gateway `rejected` list requires.
+/// event-id-only notification formats, badge refresh after redaction, and the
+/// pushkey removal that honoring the gateway `rejected` list requires.
 ///
 /// One server boot runs the cases sequentially.
 #[test]
@@ -161,6 +163,10 @@ fn pusher_notify() -> Result {
 				verify_permanent_push_error(&services).await?;
 				verify_missing_pusher_reap(&services).await?;
 				run_cases(&services).await?;
+				client::wait_until_ready(&services, &base).await?;
+				verify_redaction_badge_refresh(&services, &base)
+					.boxed_local()
+					.await?;
 				exercise_call_ring_cases(&services, &base).await
 			}
 			.await;
@@ -610,6 +616,84 @@ async fn wait_for_queue_cleanup(services: &Services, destination: &Destination) 
 	timeout(Duration::from_secs(10), cleared)
 		.await
 		.map_err(|_| err!("timed out waiting for sender queue cleanup"))
+}
+
+/// Redacting unread events in either timeline reconciles the gateway's badge.
+async fn verify_redaction_badge_refresh(services: &Services, base: &str) -> Result {
+	let reader = client::Client {
+		services,
+		base,
+		token: "badge-redaction-reader-test-token",
+	};
+	let sender = client::Client {
+		services,
+		base,
+		token: "badge-redaction-sender-test-token",
+	};
+	let user = client::register(services, "badge-redaction-reader", reader.token).await?;
+	let sender_id = client::register(services, "badge-redaction-sender", sender.token).await?;
+	let room = create_room_with(&reader, &[(&sender, &sender_id)]).await?;
+	let root = reader
+		.send_text(&room, "root", "Thread root")
+		.await?;
+	let main = sender
+		.send_text(&room, "main", "Main message")
+		.await?;
+	let second = sender
+		.send_text(&room, "second", "Second main message")
+		.await?;
+	let reply = sender
+		.put_event(
+			&format!("rooms/{room}/send/m.room.message/reply"),
+			&json!({
+				"msgtype": "m.text",
+				"body": "Thread reply",
+				"m.relates_to": { "rel_type": "m.thread", "event_id": root },
+			}),
+		)
+		.await?;
+
+	let main_count = || services.pusher.notification_count(&user, &room);
+	let thread_count = async || {
+		services
+			.pusher
+			.thread_notification_counts(&user, &room)
+			.await
+			.get(&root)
+			.map_or(0, |counts| counts.0)
+	};
+	assert_eq!((main_count().await, thread_count().await), (2, 1));
+
+	// Establish the original badge at the gateway without any event pushes.
+	let pushkey = "redaction-badge";
+	let destination = Destination::Push(user.clone(), pushkey.into());
+	let (mut rx, _stub) = register_stub_pusher(services, &user, pushkey).await?;
+	services.sending.refresh_push_badge(&user).await?;
+	receive_redaction_badge(&mut rx, 3).await?;
+	wait_for_queue_cleanup(services, &destination).await?;
+
+	for (event, txn, counts, badge) in [
+		(&reply, "redact-reply", (2, 0), 2),
+		(&main, "redact-main", (1, 0), 1),
+		(&second, "redact-second", (0, 0), 0),
+	] {
+		sender.redact(&room, event, txn).await?;
+		assert_eq!((main_count().await, thread_count().await), counts, "after {txn}");
+		receive_redaction_badge(&mut rx, badge).await?;
+		wait_for_queue_cleanup(services, &destination).await?;
+	}
+
+	Ok(())
+}
+
+async fn receive_redaction_badge(rx: &mut CaptureRx, unread: u64) -> Result {
+	let (path, body) = recv(rx).await?;
+	assert_eq!(path, NOTIFY_PATH);
+	let body = serde_json::from_slice(&body)
+		.map_err(|e| err!("redaction badge body was not json: {e}"))?;
+	let notification = notification(&body)?;
+	assert_eq!(notification.get("counts"), Some(&json!({"unread": unread})));
+	expect_absent(notification, "event_id")
 }
 
 async fn run_cases(services: &Services) -> Result {
@@ -1525,8 +1609,6 @@ struct RingTestUsers<'a> {
 }
 
 async fn exercise_call_ring_cases(services: &Services, base: &str) -> Result {
-	client::wait_until_ready(services, base).await?;
-
 	let client = |token| client::Client { services, base, token };
 	let users = RingTestUsers {
 		services,

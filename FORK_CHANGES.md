@@ -477,6 +477,13 @@ behind 4,097 later events, read threads leaving no rows or stamps, syncs
 racing an unthreaded receipt over 4,097 thread rows, and a concurrent send
 behind 100,000 sibling rows.
 
+### Redactions refresh the push badge when notifications decrease
+
+Redacting an unread notifying event now queues a push badge refresh after
+lowering the main timeline or thread notification count. Highlight-only
+reductions, already-read events, and repeated redactions do not queue one.
+File: `src/service/pusher/redact.rs`.
+
 ### A withdrawn knock does not move a former member's departure
 
 Under `shared` history visibility a former member reads events up to their

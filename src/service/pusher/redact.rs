@@ -15,6 +15,7 @@ use tuwunel_core::{
 	debug_warn, implement,
 	utils::{
 		BoolExt,
+		result::LogErr,
 		stream::{TryReadyExt, automatic_width},
 	},
 };
@@ -127,11 +128,20 @@ async fn redact_pdu_for_user(&self, user: &UserId, redacted: Redacted<'_>) {
 	};
 
 	let actions = &notified.actions;
-	join(
+	let (notifications_lowered, _highlights_lowered) = join(
 		self.uncount(notifications, actions, user, redacted),
 		self.uncount(highlights, actions, user, redacted),
 	)
 	.await;
+
+	if notifications_lowered {
+		self.services
+			.sending
+			.refresh_push_badge(user)
+			.await
+			.log_err()
+			.ok();
+	}
 }
 
 /// Subtract the event from one of the user's counters if its actions raised
@@ -146,9 +156,9 @@ async fn uncount(
 	actions: &[Action],
 	user: &UserId,
 	redacted: Redacted<'_>,
-) {
+) -> bool {
 	if actions.iter().any(counter.raises).is_false() {
-		return;
+		return false;
 	}
 
 	let Redacted { room_id, thread_root, .. } = redacted;
@@ -168,7 +178,13 @@ async fn uncount(
 }
 
 #[implement(super::Service)]
-async fn uncount_at<K>(&self, counter: Counter<'_>, key: K, user: &UserId, redacted: Redacted<'_>)
+async fn uncount_at<K>(
+	&self,
+	counter: Counter<'_>,
+	key: K,
+	user: &UserId,
+	redacted: Redacted<'_>,
+) -> bool
 where
 	K: Serialize + Debug + Send + Sync,
 {
@@ -186,7 +202,10 @@ where
 			.await
 	{
 		counter.counts.put(key, lowered);
+		return true;
 	}
+
+	false
 }
 
 /// Whether a counter holding `value` still counts the redacted event.
@@ -327,9 +346,12 @@ async fn raised_by_reply(
 mod tests {
 	use std::{fmt::Debug, iter::once, sync::Arc};
 
+	use futures::StreamExt;
 	use ruma::{
-		EventId, RoomId, UserId, event_id,
-		push::{Action, HighlightTweakValue, Tweak},
+		EventId, RoomId, UserId,
+		api::client::push::{PusherIds, PusherInit, PusherKind, set_pusher::v3::Request},
+		device_id, event_id,
+		push::{Action, HighlightTweakValue, HttpPusherData, Tweak},
 		room_id, user_id,
 	};
 	use serde::Serialize;
@@ -342,15 +364,16 @@ mod tests {
 	use crate::{
 		Services,
 		pusher::{Data, Notified},
+		sending::{Destination, SendingEvent},
 		test_utils::fixture,
 	};
 
 	const SHORTROOMID: u64 = 1;
 
-	/// Redacting an unread thread reply lowers the thread count once.
+	/// Redacting an unread thread reply lowers the thread count and queues a badge refresh.
 	///
-	/// A second redaction finds no record and changes nothing. A reply behind
-	/// the thread's stamp was already cleared by the thread receipt.
+	/// A repeat, a reply behind the thread's read stamp, and a highlight-only
+	/// reduction must not queue another refresh.
 	#[tokio::test]
 	async fn redaction_uncounts_an_unread_thread_reply_once() -> Result {
 		let Some(fixture) = fixture(Figment::new()).await? else {
@@ -361,27 +384,61 @@ mod tests {
 		let Data {
 			useridcount_notification: notified,
 			userroomid_notificationcount: notifications,
+			userroomid_highlightcount: highlights,
 			roomuserid_lastnotificationread: last_reads,
 			..
 		} = &pusher.db;
 
 		let (user, room_id, root) = ids();
 		let thread = (user, room_id, root);
+		let pushkey = "redaction-badge";
+		let destination = Destination::Push(user.to_owned(), pushkey.into());
+		let data = HttpPusherData::new("https://example.com/_matrix/push/v1/notify".into());
+		let action = Request::post(
+			PusherInit {
+				ids: PusherIds::new(pushkey.into(), "app.tuwunel.test".into()),
+				kind: PusherKind::Http(data),
+				app_display_name: "Tuwunel Test".into(),
+				device_display_name: "Test Device".into(),
+				profile_tag: None,
+				lang: "en".into(),
+			}
+			.into(),
+		)
+		.action;
+		pusher
+			.set_pusher(user, device_id!("BADGE"), &action)
+			.await?;
 
 		notifications.put(thread, 2_u64);
+		highlights.put(thread, 1_u64);
 		last_reads.put((room_id, user, root), 15_u64);
 		notify(notified, user, 10, &[Action::Notify]);
 		notify(notified, user, 20, &[Action::Notify]);
+		let highlight = Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes));
+		notify(notified, user, 30, &[highlight]);
 
-		for (count, expected) in [(20, 1), (20, 1), (10, 1)] {
+		for (count, expected_highlights) in [(20, 1), (20, 1), (10, 1), (30, 0)] {
 			pusher
 				.redact_pdu_for_user(user, redacted(room_id, count, Some(root)))
 				.await;
 
-			assert_eq!(stored(notifications, thread).await?, expected, "after {count}");
+			assert_eq!(stored(notifications, thread).await?, 1, "after {count}");
+			assert_eq!(stored(highlights, thread).await?, expected_highlights, "after {count}");
+
+			// With services built but not started, every queued row is still visible.
+			let queued: Vec<_> = fixture
+				.services
+				.sending
+				.db
+				.queued_requests(&destination)
+				.map(|(_, event)| event)
+				.collect()
+				.await;
+			assert_eq!(queued, [SendingEvent::BadgeRefresh], "after {count}");
 		}
 
-		for count in [10_u64, 20] {
+		for count in [10_u64, 20, 30] {
 			assert!(notified.qry(&(user, count)).await.is_err(), "record {count} kept");
 		}
 
