@@ -105,11 +105,17 @@ cargo build --release --locked
   originals, pending and finalised delayed events, and plaintext sidecars
   before removing old local media and its variants. It also preserves media
   referenced outside PDUs by user avatars and profiles, room account data, URL
-  previews, and the space hierarchy. It cannot see references inside already
-  encrypted events, remote caches, or arbitrary files. Review warnings and
-  shared references first. If Tuwunel's legacy `media.compat_file_link` option
-  was ever enabled, dangling compatibility symlinks may retain filename
-  metadata and should be audited separately.
+  previews, the space hierarchy, and cached membership state
+  (`userroomid_invitestate`, `userroomid_knockedstate`, and
+  `userroomid_leftstate`). It cannot see references inside already encrypted
+  events, remote caches, or arbitrary files. Review warnings and shared
+  references first. If Tuwunel's legacy `media.compat_file_link` option was ever
+  enabled, dangling compatibility symlinks may retain filename metadata and
+  should be audited separately.
+
+  Existing incremental-sync clients may keep cached plaintext events and old
+  MXCs. Coordinate a cache clear and full resync before deleting old media,
+  or after the server restarts if deletion runs during the offline migration.
 - Apply requests exhaustive compaction of touched RocksDB columns by default.
   Use `--compact=false` to skip that operation. Compaction isn't a guarantee of
   secure erasure: RocksDB WALs, snapshots, filesystem free space, backups,

@@ -95,10 +95,10 @@ Execution per target room:
      - `"m.relates_to"`: copied from original `content["m.relates_to"]` if present (never copying `m.new_content` outside!)
      - MindRoom outer metadata allowlist copied verbatim if present with matching types:
        - `io.mindroom.stream_status` (`str`)
-       - `io.mindroom.silent_schedule` (`true`)
+       - `com.mindroom.config_confirmation_reaction` (`str`)
+       - `io.mindroom.silent_scheduled` (`true`)
        - `io.mindroom.suppress_push` (`true`)
-       - `io.mindroom.visible_router_echo` (`true`)
-       - `io.mindroom.config_confirmation_reaction_id` (`str`)
+       - `com.mindroom.visible_router_voice_echo` (`true`)
    - Preserve original PDU fields (`event_id`, `room_id`, `sender`, `prev_events`, `auth_events`, `origin_server_ts`, `depth`, `hashes`, `origin`, `unsigned`, `msc4354_sticky`) using canonical JSON modification so unknown fields are not silently dropped.
    - Assert serialized PDU size <= 65,535 bytes (fail closed if exceeded).
 7. **Rewrite thread root embedded `latest_event`:**

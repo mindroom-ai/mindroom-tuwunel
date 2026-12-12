@@ -393,6 +393,9 @@ pub(crate) async fn plan_deletions(
 		"url_preview",
 		"url_previews",
 		"roomid_spacehierarchy",
+		"userroomid_invitestate",
+		"userroomid_knockedstate",
+		"userroomid_leftstate",
 	] {
 		let Some(map) = services.db.open_cf(column)? else {
 			continue;

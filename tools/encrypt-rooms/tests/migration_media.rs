@@ -2,7 +2,7 @@ mod common;
 
 use anyhow::Result;
 use common::{Fixture, alice, exports, other, room};
-use ruma::OwnedMxcUri;
+use ruma::{OwnedMxcUri, room_id};
 use serde_json::{Value, json};
 use tuwunel_encrypt_rooms::{MigrationOptions, crypto::MEGOLM, migrate};
 
@@ -174,6 +174,59 @@ async fn non_pdu_references_keep_plaintext_media() -> Result<()> {
 	assert!(report.media.eligible.is_empty() && report.media.deleted.is_empty());
 	assert_eq!(report.media.retained, [avatar.clone(), preview.clone()]);
 	for (url, bytes) in [(avatar, b"avatar image".as_slice()), (preview, b"preview image")] {
+		let mxc = OwnedMxcUri::from(url);
+		assert_eq!(s.media.get_stored(&mxc.parts()?).await?.content, bytes);
+	}
+	Ok(())
+}
+
+#[tokio::test]
+async fn membership_state_references_keep_plaintext_media() -> Result<()> {
+	let f = Fixture::new().await?;
+	let s = &f.services;
+	f.room(room(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let bytes = b"attachment shared with room state";
+	let mut attachments = Vec::new();
+	for (column, name, state_room) in [
+		("userroomid_invitestate", "invite", room_id!("!invite:example.com")),
+		("userroomid_knockedstate", "knock", room_id!("!knock:example.com")),
+		("userroomid_leftstate", "left", room_id!("!left:example.com")),
+	] {
+		let url = f.media(name, bytes).await?;
+		f.append(
+			room(),
+			alice(),
+			"m.room.message",
+			None,
+			json!({"msgtype":"m.image", "body":"image", "url":url}),
+		)
+		.await?;
+		let mut avatar = json!({
+			"type": "m.room.avatar", "state_key": "", "sender": alice(),
+			"content": {"url": url},
+		});
+		if column == "userroomid_leftstate" {
+			avatar["event_id"] = json!("$avatar");
+			avatar["origin_server_ts"] = json!(1);
+		}
+		s.db[column].put_raw((alice(), state_room), serde_json::to_vec(&[avatar])?);
+		attachments.push((column, url));
+	}
+
+	let dir = f.dir.path().join("exports");
+	let report = migrate(s, &[room().to_owned()], &MigrationOptions {
+		apply: true,
+		compact: false,
+		delete_unreferenced_media: true,
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	})
+	.await?;
+	assert_eq!(report.preflight.rooms[0].events.encrypted_events, attachments.len());
+	for (column, url) in attachments {
+		assert!(report.media.retained.contains(&url), "{column} did not protect {url}");
+		assert!(!report.media.deleted.contains(&url), "deleted {url} referenced by {column}");
 		let mxc = OwnedMxcUri::from(url);
 		assert_eq!(s.media.get_stored(&mxc.parts()?).await?.content, bytes);
 	}

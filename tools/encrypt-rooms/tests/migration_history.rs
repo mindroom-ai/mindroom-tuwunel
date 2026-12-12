@@ -90,6 +90,8 @@ async fn full_room_migration_and_verify() -> Result<()> {
 		.await?;
 	let edit = f.append(room(), alice(), "m.room.message", None, json!({"msgtype":"m.text", "body":"* edit",
 		"m.relates_to":{"rel_type":"m.replace", "event_id":root}, "io.mindroom.stream_status":"complete",
+		"io.mindroom.silent_scheduled":true, "com.mindroom.visible_router_voice_echo":true,
+		"com.mindroom.config_confirmation_reaction":"$reaction",
 		"m.new_content":{"msgtype":"m.notice", "body":"sidecar preview", "url":sidecar,
 			"info":{"thumbnail_url":thumbnail}, "io.mindroom.long_text":{"version":2,"encoding":"matrix_event_content_json"}}})).await?;
 	let sticker = f
@@ -278,12 +280,14 @@ async fn full_room_migration_and_verify() -> Result<()> {
 		b"full image"
 	);
 	let encrypted_edit = f.stored(&edit).await?;
-	assert_eq!(encrypted_edit["content"]["m.relates_to"]["event_id"], root.as_str());
-	assert!(
-		encrypted_edit["content"]
-			.get("m.new_content")
-			.is_none()
-	);
+	assert_eq!(encrypted_edit["type"], "m.room.encrypted");
+	let outer_content = &encrypted_edit["content"];
+	assert_eq!(outer_content["m.relates_to"]["event_id"], root.as_str());
+	assert_eq!(outer_content["io.mindroom.stream_status"], "complete");
+	assert_eq!(outer_content["io.mindroom.silent_scheduled"], true);
+	assert_eq!(outer_content["com.mindroom.visible_router_voice_echo"], true);
+	assert_eq!(outer_content["com.mindroom.config_confirmation_reaction"], "$reaction");
+	assert!(outer_content.get("m.new_content").is_none());
 	let inner_edit = decrypt_event(&f, &edit, &dir).await?;
 	let bytes = decrypt_file(&f, inner_edit["content"]["m.new_content"]["file"].clone()).await?;
 	let sidecar: Value = serde_json::from_slice(&bytes)?;

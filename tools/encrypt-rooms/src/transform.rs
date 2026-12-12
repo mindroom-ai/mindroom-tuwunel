@@ -78,15 +78,15 @@ fn wrap_content(content: &Value, session: &MigrationSession, ciphertext: String)
 	if let Some(relation) = content.get(RELATION) {
 		outer[RELATION] = relation.clone();
 	}
-	for field in ["io.mindroom.stream_status", "io.mindroom.config_confirmation_reaction_id"] {
+	for field in ["io.mindroom.stream_status", "com.mindroom.config_confirmation_reaction"] {
 		if content[field].is_string() {
 			outer[field] = content[field].clone();
 		}
 	}
 	for field in [
-		"io.mindroom.silent_schedule",
+		"io.mindroom.silent_scheduled",
 		"io.mindroom.suppress_push",
-		"io.mindroom.visible_router_echo",
+		"com.mindroom.visible_router_voice_echo",
 	] {
 		if content[field] == true {
 			outer[field] = Value::Bool(true);
@@ -419,21 +419,42 @@ mod tests {
 			user_id!("@alice:example.com"),
 			&identity,
 		);
-		let content = json!({"m.relates_to":{"event_id":"$event"},"m.new_content":{"body":"private"},
-			"io.mindroom.stream_status":"complete","io.mindroom.silent_schedule":true,"io.mindroom.suppress_push":false,
-			"io.mindroom.visible_router_echo":"true","io.mindroom.config_confirmation_reaction_id":42});
+		let content = json!({
+			"m.relates_to": {"event_id": "$event"},
+			"m.new_content": {"body": "private"},
+			"io.mindroom.stream_status": "complete",
+			"com.mindroom.config_confirmation_reaction": "$reaction",
+			"io.mindroom.silent_scheduled": true,
+			"io.mindroom.suppress_push": true,
+			"com.mindroom.visible_router_voice_echo": true,
+			"io.mindroom.silent_schedule": true,
+			"io.mindroom.visible_router_echo": true,
+			"io.mindroom.config_confirmation_reaction_id": "$reaction",
+		});
 		let outer = wrap_content(&content, &session, "ciphertext".into());
 		assert_eq!(outer[RELATION], content[RELATION]);
-		assert_eq!(outer["io.mindroom.stream_status"], "complete");
-		assert_eq!(outer["io.mindroom.silent_schedule"], true);
 		assert_eq!(outer["device_id"], "MIGRATE_12345678");
+		for (field, invalid_values) in [
+			("io.mindroom.stream_status", [json!(true), json!(42)]),
+			("com.mindroom.config_confirmation_reaction", [json!(true), json!(42)]),
+			("io.mindroom.silent_scheduled", [json!(false), json!("true")]),
+			("io.mindroom.suppress_push", [json!(false), json!("true")]),
+			("com.mindroom.visible_router_voice_echo", [json!(false), json!("true")]),
+		] {
+			assert_eq!(outer[field], content[field], "{field}");
+			for invalid in invalid_values {
+				let invalid_content = json!({field: invalid});
+				let outer = wrap_content(&invalid_content, &session, "ciphertext".into());
+				assert!(outer.get(field).is_none(), "{field} leaked an invalid value");
+			}
+		}
 		for field in [
 			"m.new_content",
-			"io.mindroom.suppress_push",
+			"io.mindroom.silent_schedule",
 			"io.mindroom.visible_router_echo",
 			"io.mindroom.config_confirmation_reaction_id",
 		] {
-			assert!(outer.get(field).is_none());
+			assert!(outer.get(field).is_none(), "{field} is not allowlisted");
 		}
 		assert!(
 			encode(json!({"event_id":"$event","content":{"ciphertext":"x".repeat(65_535)}}))
