@@ -48,10 +48,7 @@ pub struct EncryptedAttachment {
 	pub hashes: BTreeMap<String, String>,
 }
 
-pub fn encrypt_media_bytes(
-	plaintext: &[u8],
-	new_mxc: &str,
-) -> Result<(Vec<u8>, EncryptedAttachment)> {
+pub fn encrypt_media_bytes(plaintext: &[u8], new_mxc: &str) -> (Vec<u8>, EncryptedAttachment) {
 	let key = Zeroizing::new(rand::random::<[u8; 32]>());
 	let mut iv = [0; 16];
 	iv[..8].copy_from_slice(&rand::random::<[u8; 8]>());
@@ -70,7 +67,7 @@ pub fn encrypt_media_bytes(
 		},
 		hashes: BTreeMap::from([("sha256".into(), B64.encode(Sha256::digest(&ciphertext)))]),
 	};
-	Ok((ciphertext, file))
+	(ciphertext, file)
 }
 
 pub fn decrypt_media_bytes(ciphertext: &[u8], file: &EncryptedAttachment) -> Result<Vec<u8>> {
@@ -183,8 +180,6 @@ pub fn encrypt_backup_session(public_key: &str, session: &MigrationSession) -> R
 
 pub fn encrypt_olm_room_key(
 	olm: &mut Session,
-	sender: &UserId,
-	sender_ed25519: &str,
 	recipient: &UserId,
 	recipient_ed25519: &str,
 	recipient_curve25519: &str,
@@ -209,10 +204,10 @@ pub fn encrypt_olm_room_key(
 		content: Key<'a>,
 	}
 	let plaintext = Zeroizing::new(serde_json::to_vec(&Payload {
-		sender,
+		sender: &session.sender,
 		sender_device: &session.device_id,
 		recipient,
-		keys: BTreeMap::from([("ed25519", sender_ed25519)]),
+		keys: BTreeMap::from([("ed25519", session.ed25519_key.as_str())]),
 		recipient_keys: BTreeMap::from([("ed25519", recipient_ed25519)]),
 		kind: "m.room_key",
 		content: Key {
@@ -314,7 +309,7 @@ mod tests {
 	#[test]
 	fn media_roundtrip_and_tamper_detection() -> Result<()> {
 		let (mut bytes, file) =
-			encrypt_media_bytes(b"attachment", "mxc://example.com/attachment")?;
+			encrypt_media_bytes(b"attachment", "mxc://example.com/attachment");
 		assert_eq!(file.v, "v2");
 		assert_eq!(file.key.k.len(), 43);
 		assert_eq!(&B64.decode(&file.iv)?[8..], &[0; 8]);
@@ -381,8 +376,6 @@ mod tests {
 			let key = recipient.curve25519_key().to_base64();
 			let envelope = encrypt_olm_room_key(
 				&mut outbound,
-				&session.sender,
-				&session.ed25519_key,
 				user_id!("@bob:example.com"),
 				&recipient.ed25519_key().to_base64(),
 				&key,

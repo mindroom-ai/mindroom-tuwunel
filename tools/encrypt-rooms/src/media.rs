@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
 use regex::Regex;
-use ruma::{OwnedMxcUri, UserId};
+use ruma::{Mxc, OwnedMxcUri, UserId};
 use serde_json::Value;
 use tuwunel_core::{
 	config::StorageProvider,
@@ -95,6 +95,13 @@ pub(crate) fn local_mxc(services: &Services, url: &str) -> bool {
 	OwnedMxcUri::from(url)
 		.parts()
 		.is_ok_and(|mxc| mxc.server_name == services.globals.server_name())
+}
+
+async fn has_media_file(services: &Services, mxc: &Mxc<'_>) -> Result<bool> {
+	Ok(pin!(services.db["mediaid_file"].keys_prefix_raw(&(mxc, Interfix)))
+		.try_next()
+		.await?
+		.is_some())
 }
 
 /// Reads only the stored original; the service's get_stored can promote lazy media.
@@ -242,10 +249,7 @@ impl Planner<'_> {
 		let uri = OwnedMxcUri::from(new.as_str());
 		let mxc = uri.parts()?;
 		ensure!(
-			pin!(self.services.db["mediaid_file"].keys_prefix_raw(&(&mxc, Interfix)))
-				.try_next()
-				.await?
-				.is_none()
+			!has_media_file(self.services, &mxc).await?
 				&& !self
 					.state
 					.replaced
@@ -253,7 +257,7 @@ impl Planner<'_> {
 					.any(|file| file.url == new),
 			"generated media identifier collision"
 		);
-		let (ciphertext, file) = encrypt_media_bytes(&bytes, &new)?;
+		let (ciphertext, file) = encrypt_media_bytes(&bytes, &new);
 		self.state.replaced.insert(key, file.clone());
 		if !self.dry_run {
 			self.state
@@ -416,10 +420,7 @@ pub(crate) async fn plan_deletions(
 		ensure!(local_mxc(services, url), "refusing to delete a non-local MXC");
 		let mxc = OwnedMxcUri::from(url.as_str());
 		let parts = mxc.parts()?;
-		if pin!(services.db["mediaid_file"].keys_prefix_raw(&(&parts, Interfix)))
-			.try_next()
-			.await?
-			.is_some()
+		if has_media_file(services, &parts).await?
 			|| services.db["mediaid_lazy"]
 				.get(url)
 				.await

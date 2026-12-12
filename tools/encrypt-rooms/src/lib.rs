@@ -246,18 +246,16 @@ pub async fn migrate(
 	let mut txn = services.db.txn();
 	let mut touched = BTreeSet::new();
 	scrub::scrub_room(services, histories.values(), &mut txn, &mut touched).await?;
-	let mut old_mxcs = BTreeSet::new();
-	let mut protected = BTreeSet::new();
 	for room in &rooms {
 		for change in &room.writes {
 			txn.insert_raw(&services.db[change.column], &change.key, &change.bytes);
 			touched.insert(change.column);
 		}
-		old_mxcs.extend(room.media.replaced_mxcs());
-		protected.extend(room.media.inline_mxc_warnings.iter().cloned());
 	}
 	let media = if opts.delete_unreferenced_media {
 		let mut overlay = Overlay::new();
+		let mut old_mxcs = BTreeSet::new();
+		let mut protected = BTreeSet::new();
 		let originals = histories
 			.values()
 			.flat_map(|history| &history.originals);
@@ -278,6 +276,8 @@ pub async fn migrate(
 			for change in &room.writes {
 				overlay.insert((change.column, &change.key), Some(&change.bytes));
 			}
+			old_mxcs.extend(room.media.replaced_mxcs());
+			protected.extend(room.media.inline_mxc_warnings.iter().cloned());
 		}
 		plan_deletions(services, &old_mxcs, overlay, protected).await?
 	} else {

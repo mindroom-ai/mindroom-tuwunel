@@ -156,8 +156,6 @@ pub(crate) fn plan_delivery<'a>(
 						if let Some(session) = session {
 							let envelope = encrypt_olm_room_key(
 								session,
-								&key.sender,
-								&key.ed25519_key,
 								user,
 								&device.ed.to_base64(),
 								&device.curve.to_base64(),
