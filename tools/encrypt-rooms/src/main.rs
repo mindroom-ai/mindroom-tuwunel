@@ -109,6 +109,15 @@ fn audit(summary: &PreflightSummary) {
 			room.search_tokens,
 			room.retained_originals
 		);
+		for (label, count) in [
+			("orphan edits encrypted", room.events.orphan_edits),
+			("oversized edit fallbacks compacted", room.events.oversized_edits_compacted),
+			("oversized message sidecars created", room.events.oversized_sidecars_created),
+		] {
+			if count != 0 {
+				println!("  {count} {label}");
+			}
+		}
 		if room.federating {
 			eprintln!("warning: {} does not explicitly forbid federation", room.room_id);
 		}

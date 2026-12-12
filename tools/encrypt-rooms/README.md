@@ -62,8 +62,11 @@ cargo build --release --locked
    delivery are not part of the PDU transaction. If apply is interrupted or fails,
    **restore the database and media from the same snapshot**, set aside any
    generated exports, and retry from the restored copy. Do not attempt to
-   resume a failed run on production. Plan memory scales with selected history
-   and the ciphertext bytes of media being migrated.
+   resume a failed run on production. Plan memory scales with selected
+   history, media descriptors, and the plaintext bytes of newly generated
+   sidecars. Existing blobs and sidecars are processed one at a time; their
+   payloads are not buffered across the plan. Apply re-reads them and checks
+   the resulting ciphertext hash against the plan before writing.
 5. Audit the resulting clone and verify decryption with an export for a user
    authorized to see all the selected messages (shown here for
    `@alice:example.com`). Export filenames are base64url of the full Matrix
@@ -120,7 +123,26 @@ cargo build --release --locked
   Use `--compact=false` to skip that operation. Compaction isn't a guarantee of
   secure erasure: RocksDB WALs, snapshots, filesystem free space, backups,
   cache copies and clients need separate handling.
-- State, reactions, redactions and already encrypted events are not converted.
-  Unsupported plaintext timeline types fail closed. Orphaned plaintext
+- The tool encrypts `m.room.message`, stickers (as `m.image`), `io.mindroom.*`,
+  `com.mindroom.*`, and `org.matrix.msc4075.rtc.notification` in the plaintext
+  timeline. State, reactions, redactions and already encrypted events are not
+  converted. Unsupported plaintext timeline types fail closed.
+- Edits with a timeline target must match its sender and type (an already
+  encrypted target has no visible original type), and must target a non-state
+  event. A valid edit whose target is missing is still encrypted and counted
+  as an orphan edit. If a plaintext target survives only as a non-timeline
+  outlier, the dependency on that outlier still blocks migration. Plaintext
   non-state outliers with no known dependency are scrubbed without removing
   their rows; state outlier content is never altered.
+- The tool sizes Megolm events before advancing the ratchet. For oversized
+  text edits it first shortens only the outer fallback. If an `m.text`,
+  `m.notice`, or `m.emote` still exceeds the PDU limit, it writes the complete
+  content (including the edit wrapper, if any) into an encrypted
+  `io.mindroom.long_text` v2 JSON sidecar. An edit's preview carries the sidecar
+  reference inside `m.new_content`. Existing v2 previews can be shortened
+  without wrapping the existing sidecar again. Oversized ordinary media
+  messages and unsupported sidecar formats that would need shrinking fail
+  preflight; attachment files are never replaced with JSON previews.
+- The 65,535-byte PDU budget excludes Tuwunel's derived `unsigned.m.relations`
+  bundle. Bundled copies, including a thread's latest reply, are still
+  encrypted and checked against the larger served-PDU limit.

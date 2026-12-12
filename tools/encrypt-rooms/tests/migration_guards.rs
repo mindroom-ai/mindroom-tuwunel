@@ -349,3 +349,49 @@ async fn backfilled_message_without_history_snapshot_is_refused() -> Result<()> 
 	assert!(!dir.exists());
 	Ok(())
 }
+
+#[tokio::test]
+async fn oversized_media_messages_fail_closed_instead_of_replacing_the_attachment() -> Result<()>
+{
+	let f = Fixture::new().await?;
+	f.room(room(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let root = f.message(room(), "root").await?;
+	let original = f.media("image", b"example attachment").await?;
+	let content = json!({"msgtype":"m.image", "body":"x".repeat(52_000), "url":original});
+	let event = f.message(room(), "fallback").await?;
+	let mut row = f.stored(&event).await?;
+	let dir = f.dir.path().join("exports");
+	let rooms = [room().to_owned()];
+	let mut opts = MigrationOptions {
+		compact: false,
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	};
+	for content in [
+		content.clone(),
+		json!({
+			"msgtype":"m.text", "body":"* edit", "m.new_content":content,
+			"m.relates_to":{"rel_type":"m.replace", "event_id":root},
+		}),
+	] {
+		row["content"] = content;
+		f.patch(&event, &row).await?;
+		opts.apply = false;
+		let err = run_preflight(&f.services, &rooms, &opts)
+			.await
+			.err()
+			.expect("preflight must fail");
+		assert!(err.to_string().contains("unsupported msgtype"));
+		opts.apply = true;
+		let err = migrate(&f.services, &rooms, &opts)
+			.await
+			.err()
+			.expect("apply must fail");
+		assert!(err.to_string().contains("unsupported msgtype"));
+		assert_eq!(f.stored(&event).await?, row);
+		assert!(!dir.exists());
+		assert_eq!(f.services.db["mediaid_file"].count().await, 1);
+	}
+	Ok(())
+}

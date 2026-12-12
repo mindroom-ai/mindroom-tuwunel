@@ -15,7 +15,10 @@ use tuwunel_encrypt_rooms::{
 	migrate, run_preflight,
 	verify::verify_rooms,
 };
-use tuwunel_matrix::{PduCount, PduId, RawPduId};
+use tuwunel_matrix::{
+	Pdu, PduCount, PduId, RawPduId,
+	pdu::{MAX_PDU_BYTES, MAX_SERVED_PDU_BYTES},
+};
 use vodozemac::megolm::{ExportedSessionKey, InboundGroupSession, MegolmMessage, SessionConfig};
 
 async fn decrypt_event(f: &Fixture, id: &EventId, dir: &Path) -> Result<Value> {
@@ -407,17 +410,13 @@ async fn oversized_messages_migrate_losslessly_with_contiguous_ratchet() -> Resu
 		.await?;
 	let large_edit = json!({"body":"界".repeat(17_334), "msgtype":"m.text",
 		"m.mentions":{"user_ids":[alice()]}, "io.mindroom.tool_trace":["example trace"]});
+	let edit_envelope = json!({
+		"body":"* edit fallback", "msgtype":"m.text", "m.relates_to":relation, "m.new_content":large_edit,
+		"format":"org.matrix.custom.html", "formatted_body":"<em>Distinct outer fallback</em>",
+		"io.mindroom.suppress_push":true, "com.mindroom.outer_example":{"example":"outer metadata"},
+	});
 	let sidecar_edit = f
-		.append(
-			room(),
-			alice(),
-			"m.room.message",
-			None,
-			json!({
-				"body":"* edit", "msgtype":"m.text", "m.relates_to":relation, "m.new_content":large_edit,
-				"io.mindroom.suppress_push":true,
-			}),
-		)
+		.append(room(), alice(), "m.room.message", None, edit_envelope.clone())
 		.await?;
 	let preflight = run_preflight(&f.services, &rooms, &opts).await?;
 	let events = preflight.rooms[0].events;
@@ -440,7 +439,7 @@ async fn oversized_messages_migrate_losslessly_with_contiguous_ratchet() -> Resu
 	{
 		let encrypted = f.stored(id).await?;
 		assert_eq!(encrypted["type"], "m.room.encrypted");
-		assert!(serde_json::to_vec(&encrypted)?.len() <= 65_535);
+		assert!(serde_json::to_vec(&encrypted)?.len() <= MAX_PDU_BYTES);
 		let ciphertext = encrypted["content"]["ciphertext"]
 			.as_str()
 			.unwrap();
@@ -476,7 +475,9 @@ async fn oversized_messages_migrate_losslessly_with_contiguous_ratchet() -> Resu
 			.get("io.mindroom.tool_trace")
 			.is_none()
 	);
-	for (preview, original) in [(message, &original), (&edit["m.new_content"], &large_edit)] {
+	assert!(edit.get("io.mindroom.long_text").is_none());
+	assert!(edit.get("file").is_none());
+	for (preview, original) in [(message, &original), (&edit["m.new_content"], &edit_envelope)] {
 		let body = preview["body"].as_str().unwrap();
 		assert!(body.ends_with("\n\n[Message continues in attached file]"));
 		assert_eq!(
@@ -490,5 +491,141 @@ async fn oversized_messages_migrate_losslessly_with_contiguous_ratchet() -> Resu
 		let bytes = decrypt_file(&f, preview["file"].clone()).await?;
 		assert_eq!(&serde_json::from_slice::<Value>(&bytes)?, original);
 	}
+	Ok(())
+}
+
+#[tokio::test]
+async fn oversized_native_sidecar_previews_reuse_the_rewritten_media() -> Result<()> {
+	let f = Fixture::new().await?;
+	f.room(room(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let root = f.message(room(), "root").await?;
+	let relation = json!({"rel_type":"m.replace", "event_id":root});
+	let mut originals = Vec::new();
+	for edit in [false, true] {
+		let text = json!({"msgtype":"m.text", "body":"界".repeat(20_000)});
+		let original = if edit {
+			json!({"msgtype":"m.text", "body":"* edit", "m.relates_to":relation, "m.new_content":text})
+		} else {
+			text
+		};
+		let bytes = serde_json::to_vec(&original)?;
+		let old = f
+			.media(if edit { "edit_sidecar" } else { "message_sidecar" }, &bytes)
+			.await?;
+		let note = "\n\n[Message continues in attached file]";
+		let body = format!("{}{note}", "界".repeat(17_000));
+		let preview = json!({
+			"msgtype":"m.file", "body":body, "url":old, "filename":"message-content.json",
+			"info":{"mimetype":"application/json"},
+			"io.mindroom.long_text":{"version":2, "encoding":"matrix_event_content_json",
+				"original_event_size":bytes.len(), "preview_size":body.chars().count(), "is_complete_content":true},
+		});
+		let content = if edit {
+			json!({"msgtype":"m.text", "body":"* edit", "m.relates_to":relation, "m.new_content":preview})
+		} else {
+			preview
+		};
+		let event = f
+			.append(room(), alice(), "m.room.message", None, content)
+			.await?;
+		originals.push((event, original, old, edit));
+	}
+	let dir = f.dir.path().join("exports");
+	let report = migrate(&f.services, &[room().to_owned()], &MigrationOptions {
+		apply: true,
+		compact: false,
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	})
+	.await?;
+	let info = &report.preflight.rooms[0];
+	assert_eq!(info.replaced_media, 2);
+	assert_eq!(info.events.long_text_sidecars, 2);
+	assert_eq!(info.events.oversized_sidecars_created, 0);
+	assert_eq!(
+		f.services.db["mediaid_file"].count().await,
+		4,
+		"two originals and two replacements"
+	);
+	let verified = verify_export_cli(&f, &export_path(&dir, alice()))?;
+	assert_eq!(verified["decrypted_events"], 3);
+	assert_eq!(verified["verified_attachments"], 2);
+	for (event, original, old, edit) in originals {
+		let decrypted = decrypt_event(&f, &event, &dir).await?;
+		let mut preview = &decrypted["content"];
+		if edit {
+			assert!(preview.get("io.mindroom.long_text").is_none());
+			assert_eq!(preview["m.relates_to"], relation);
+			preview = &preview["m.new_content"];
+		}
+		assert_eq!(preview["msgtype"], "m.file");
+		assert_eq!(preview["filename"], "message-content.json");
+		assert!(preview.get("url").is_none());
+		assert_ne!(preview["file"]["url"], old);
+		let body = preview["body"].as_str().unwrap();
+		assert_eq!(
+			body.matches("[Message continues in attached file]")
+				.count(),
+			1
+		);
+		assert_eq!(preview["io.mindroom.long_text"]["preview_size"], body.chars().count());
+		let bytes = decrypt_file(&f, preview["file"].clone()).await?;
+		assert_eq!(serde_json::from_slice::<Value>(&bytes)?, original);
+	}
+	Ok(())
+}
+
+#[tokio::test]
+async fn thread_bundle_can_exceed_raw_pdu_budget_without_losing_latest_reply() -> Result<()> {
+	let f = Fixture::new().await?;
+	f.room(room(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let root_body = "r".repeat(27_000);
+	let reply_body = "s".repeat(27_000);
+	let root = f.message(room(), &root_body).await?;
+	let reply = f
+		.append(
+			room(),
+			alice(),
+			"m.room.message",
+			None,
+			json!({"msgtype":"m.text", "body":reply_body,
+		"m.relates_to":{"rel_type":"m.thread", "event_id":root}}),
+		)
+		.await?;
+	let before = f.stored(&root).await?;
+	assert!(serde_json::to_vec(&before)?.len() <= MAX_PDU_BYTES);
+	assert_eq!(
+		before["unsigned"]["m.relations"]["m.thread"]["latest_event"]["event_id"],
+		reply.as_str()
+	);
+	let dir = f.dir.path().join("exports");
+	let report = migrate(&f.services, &[room().to_owned()], &MigrationOptions {
+		apply: true,
+		compact: false,
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	})
+	.await?;
+	assert_eq!(
+		report.preflight.rooms[0]
+			.events
+			.oversized_sidecars_created,
+		0
+	);
+	let after = f.stored(&root).await?;
+	let size = serde_json::to_vec(&after)?.len();
+	assert!(size > MAX_PDU_BYTES && size <= MAX_SERVED_PDU_BYTES);
+	let typed: Pdu = f.services.timeline.get_non_outlier(&root).await?;
+	assert!(typed.unsigned.is_some());
+	let thread = &after["unsigned"]["m.relations"]["m.thread"];
+	assert_eq!(thread["count"], 1);
+	assert_eq!(thread["latest_event"]["type"], "m.room.encrypted");
+	assert_eq!(thread["latest_event"]["content"], f.stored(&reply).await?["content"]);
+	assert_eq!(decrypt_event(&f, &root, &dir).await?["content"]["body"], root_body);
+	assert_eq!(decrypt_event(&f, &reply, &dir).await?["content"]["body"], reply_body);
+	let report = verify_export_cli(&f, &export_path(&dir, alice()))?;
+	assert_eq!(report["decrypted_events"], 2);
 	Ok(())
 }
