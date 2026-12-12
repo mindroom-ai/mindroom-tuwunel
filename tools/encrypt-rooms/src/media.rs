@@ -96,7 +96,8 @@ pub(crate) fn is_sidecar(content: &Value) -> bool {
 		&& content[LONG_TEXT]["encoding"] == "matrix_event_content_json"
 }
 
-/// Finds MXCs in string values (including HTML) and object keys without logging surrounding text.
+/// Finds plaintext MXCs (including in HTML) without logging surrounding text.
+/// A Matrix v2 encrypted file is not a candidate for plaintext cleanup.
 pub(crate) fn referenced_mxcs(value: &Value, out: &mut BTreeSet<String>) {
 	fn scan(s: &str, out: &mut BTreeSet<String>) {
 		out.extend(MXC.find_iter(s).map(|m| m.as_str().to_owned()));
@@ -104,6 +105,7 @@ pub(crate) fn referenced_mxcs(value: &Value, out: &mut BTreeSet<String>) {
 	match value {
 		| Value::String(s) => scan(s, out),
 		| Value::Array(items) => items.iter().for_each(|v| referenced_mxcs(v, out)),
+		| Value::Object(map) if value["v"] == "v2" && map.contains_key("key") => {},
 		| Value::Object(map) => map.iter().for_each(|(k, v)| {
 			scan(k, out);
 			referenced_mxcs(v, out);

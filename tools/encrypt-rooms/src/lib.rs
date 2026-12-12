@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
+use figment::{Figment, Profile, Provider, providers::Format};
 use ruma::OwnedRoomId;
 use serde::Serialize;
 use tokio::runtime::Handle;
@@ -37,6 +38,19 @@ use preflight::{
 };
 use transform::{RoomMigrationResult, transform_room};
 
+// Match Tuwunel's TOML format without figment's additional older TOML stack.
+struct Toml;
+
+impl Format for Toml {
+	type Error = toml::de::Error;
+
+	const NAME: &'static str = "TOML";
+
+	fn from_str<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Self::Error> {
+		toml::from_str(text)
+	}
+}
+
 /// Opens the existing database and builds services without starting workers.
 pub async fn open_offline(path: &Path, apply: bool) -> Result<Arc<Services>> {
 	let sources = Sources {
@@ -44,7 +58,27 @@ pub async fn open_offline(path: &Path, apply: bool) -> Result<Arc<Services>> {
 		..Sources::default()
 	};
 	ensure!(path.is_file(), "configuration file does not exist");
-	let mut config = Config::new(&sources.load(std::iter::empty())?)?;
+	// Read exactly the operator-selected file; runtime environment overlays
+	// must not redirect an offline migration to a different database.
+	let toml = Toml::file(path);
+	let data = toml
+		.data()
+		.map_err(|_| anyhow::anyhow!("invalid Tuwunel TOML configuration"))?;
+	let global = data
+		.get(&Profile::Default)
+		.is_some_and(|values| values.contains_key("global"));
+	let file = if global {
+		toml.nested()
+	} else {
+		toml.profile(Profile::new("global"))
+	};
+	let mut config = Config::new(&Figment::new().merge(Config::normalize(file)?))?;
+	ensure!(
+		!config.rocksdb.repair
+			&& config.database_restore_backup.is_none()
+			&& config.test.is_empty(),
+		"repair, restore, and test directives are not supported offline"
+	);
 	ensure!(
 		config.database_path.join("CURRENT").is_file(),
 		"not an existing RocksDB database"
@@ -67,6 +101,7 @@ pub async fn open_offline(path: &Path, apply: bool) -> Result<Arc<Services>> {
 		}
 	}
 	config.rocksdb.read_only = !apply;
+	config.rocksdb.never_drop_columns = true;
 	config.database_migrations = false;
 	config.federation.enable = false;
 	let runtime = Handle::current();

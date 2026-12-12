@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use ruma::{CanonicalJsonObject, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId};
 use serde::Serialize;
 use serde_json::{Value, json};
+use tuwunel_core::utils::result::NotFound;
 use tuwunel_service::Services;
 use zeroize::Zeroizing;
 
@@ -268,8 +269,11 @@ pub(crate) async fn transform_room(
 				"edit target doesn't match its sender or type at {}",
 				pdu.event_id
 			);
+			let edited = &value["content"]["m.new_content"];
 			ensure!(
-				value["content"]["m.new_content"].is_object(),
+				edited.is_object()
+					&& (row.value["type"] != "m.room.message"
+						|| (edited["body"].is_string() && edited["msgtype"].is_string())),
 				"invalid m.new_content on edit {}",
 				pdu.event_id
 			);
@@ -361,7 +365,12 @@ pub(crate) async fn transform_room(
 				}
 			} else {
 				ensure!(
-					!dependencies.contains::<ruma::EventId>(id),
+					!dependencies.contains::<ruma::EventId>(id)
+						&& services.db["eventid_pduid"]
+							.get(id)
+							.await
+							.present()?
+							.is_none(),
 					"ambiguous dependency on non-timeline outlier {id}"
 				);
 				value["content"] = json!({});

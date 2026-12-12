@@ -80,7 +80,8 @@ cargo build --release --locked
 ## Scope and options
 
 - `migrate` is read-only without `--apply`. Preflight and verify also open
-  RocksDB read-only. `--json` produces machine-readable audit reports.
+  RocksDB read-only. Configuration comes from the explicit `--config` file,
+  without environment overrides. `--json` produces machine-readable reports.
 - `--no-to-device` and `--no-key-backup` disable individual delivery methods.
   Reachability is checked with the enabled methods, including whether the
   pre-key inventory is sufficient across distinct synthetic senders.
