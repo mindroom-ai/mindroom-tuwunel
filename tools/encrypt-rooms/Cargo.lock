@@ -4000,6 +4000,7 @@ dependencies = [
  "hmac",
  "pbkdf2",
  "rand 0.10.3",
+ "regex",
  "ruma",
  "serde",
  "serde_json",
