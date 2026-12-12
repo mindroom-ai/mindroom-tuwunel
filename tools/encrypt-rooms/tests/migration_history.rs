@@ -12,7 +12,7 @@ use tuwunel_encrypt_rooms::{
 	MigrationOptions,
 	crypto::{EncryptedAttachment, MEGOLM, decrypt_media_bytes, decrypt_room_key_export},
 	delivery::{DeliveryOptions, export_path},
-	migrate,
+	migrate, run_preflight,
 	verify::verify_rooms,
 };
 use tuwunel_matrix::{PduCount, PduId, RawPduId};
@@ -44,6 +44,20 @@ async fn decrypt_file(f: &Fixture, value: Value) -> Result<Vec<u8>> {
 	decrypt_media_bytes(&stored.content, &file)
 }
 
+fn verify_export_cli(f: &Fixture, exported: &Path) -> Result<Value> {
+	let pass = f.dir.path().join("passphrase.txt");
+	fs::write(&pass, PASSPHRASE)?;
+	let verify = f
+		.cli("verify")?
+		.arg("--decrypt-with-export")
+		.arg(exported)
+		.arg("--passphrase-file")
+		.arg(&pass)
+		.output()?;
+	assert!(verify.status.success(), "{}", String::from_utf8_lossy(&verify.stderr));
+	Ok(serde_json::from_slice(&verify.stdout)?)
+}
+
 #[tokio::test]
 async fn full_room_migration_and_verify() -> Result<()> {
 	let f = Fixture::new().await?;
@@ -61,11 +75,15 @@ async fn full_room_migration_and_verify() -> Result<()> {
 	let variant_path = s.media.get_media_path_sha256(&variant);
 	fs::write(&variant_path, b"old variant")?;
 	s.db["mediaid_file"].insert(variant.as_slice(), []);
+	let nested_sidecar = f
+		.media("nested_sidecar", &serde_json::to_vec(&json!({"url":nested}))?)
+		.await?;
 	let sidecar = f
 		.media(
 			"sidecar",
 			&serde_json::to_vec(
-				&json!({"msgtype":"m.notice", "body":"long text", "custom":{"url":nested}}),
+				&json!({"msgtype":"m.notice", "body":"long text", "custom":{"url":nested_sidecar,
+					"io.mindroom.long_text":{"version":2,"encoding":"matrix_event_content_json"}}}),
 			)?,
 		)
 		.await?;
@@ -199,6 +217,7 @@ async fn full_room_migration_and_verify() -> Result<()> {
 	assert!(
 		report.media.deleted.contains(&image)
 			&& report.media.deleted.contains(&sidecar)
+			&& report.media.deleted.contains(&nested_sidecar)
 			&& report.media.deleted.contains(&nested)
 	);
 	assert!(report.media.retained.contains(&thumbnail));
@@ -258,19 +277,8 @@ async fn full_room_migration_and_verify() -> Result<()> {
 	assert_eq!(fs::metadata(&exported)?.permissions().mode() & 0o777, 0o600);
 	let verified = verify_rooms(s, &[room().to_owned()], Some((&exported, PASSPHRASE))).await?;
 	assert_eq!(verified.decrypted_events, 5);
-	assert_eq!(verified.verified_attachments, 5);
-	let pass = f.dir.path().join("passphrase.txt");
-	fs::write(&pass, PASSPHRASE)?;
-	let verify = f
-		.cli("verify")?
-		.arg("--decrypt-with-export")
-		.arg(&exported)
-		.arg("--passphrase-file")
-		.arg(&pass)
-		.output()?;
-	assert!(verify.status.success(), "{}", String::from_utf8_lossy(&verify.stderr));
-	let cli_report: Value = serde_json::from_slice(&verify.stdout)?;
-	assert_eq!(cli_report["decrypted_events"], 5);
+	assert_eq!(verified.verified_attachments, 6);
+	assert_eq!(verify_export_cli(&f, &exported)?["decrypted_events"], 5);
 	let decrypted_sticker = decrypt_event(&f, &sticker, &dir).await?;
 	assert_eq!(decrypted_sticker["type"], "m.room.message");
 	assert_eq!(decrypted_sticker["content"]["msgtype"], "m.image");
@@ -292,6 +300,195 @@ async fn full_room_migration_and_verify() -> Result<()> {
 	let bytes = decrypt_file(&f, inner_edit["content"]["m.new_content"]["file"].clone()).await?;
 	let sidecar: Value = serde_json::from_slice(&bytes)?;
 	assert!(sidecar["custom"].get("url").is_none());
-	assert_eq!(decrypt_file(&f, sidecar["custom"]["file"].clone()).await?, b"nested object");
+	let bytes = decrypt_file(&f, sidecar["custom"]["file"].clone()).await?;
+	let nested: Value = serde_json::from_slice(&bytes)?;
+	assert_eq!(decrypt_file(&f, nested["file"].clone()).await?, b"nested object");
+	Ok(())
+}
+
+#[tokio::test]
+async fn encrypts_orphan_edits_and_additional_timeline_types() -> Result<()> {
+	let f = Fixture::new().await?;
+	f.room(room(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let edit = f.message(room(), "* edit").await?;
+	let edit_content = json!({
+		"body":"* edit", "msgtype":"m.text",
+		"m.relates_to":{"rel_type":"m.replace", "event_id":"$missing"},
+		"m.new_content":{"body":"edit", "msgtype":"m.text"},
+	});
+	let mut row = f.stored(&edit).await?;
+	row["content"] = edit_content.clone();
+	row["content"]["m.new_content"]["body"] = json!(42);
+	f.patch(&edit, &row).await?;
+	let dir = f.dir.path().join("exports");
+	let rooms = [room().to_owned()];
+	let mut opts = MigrationOptions {
+		compact: false,
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	};
+	let err = run_preflight(&f.services, &rooms, &opts)
+		.await
+		.err()
+		.expect("malformed edit must fail");
+	assert!(err.to_string().contains("invalid m.new_content"));
+	row["content"] = edit_content.clone();
+	f.patch(&edit, &row).await?;
+
+	let mut expected = vec![(edit, "m.room.message", edit_content)];
+	for (kind, content) in [
+		("com.mindroom.thread.tag", json!({"tag":"example"})),
+		("org.matrix.msc4075.rtc.notification", json!({"notification_type":"ring"})),
+	] {
+		let id = f
+			.append(room(), alice(), kind, None, content.clone())
+			.await?;
+		expected.push((id, kind, content));
+	}
+	let preflight = run_preflight(&f.services, &rooms, &opts).await?;
+	let events = preflight.rooms[0].events;
+	assert_eq!(events.orphan_edits, 1);
+	assert_eq!(events.edits, 0);
+	assert_eq!(events.encrypted_events, 3);
+	assert!(!dir.exists());
+	opts.apply = true;
+	let report = migrate(&f.services, &rooms, &opts).await?;
+	assert_eq!(report.preflight.rooms[0].events.orphan_edits, 1);
+	assert_eq!(verify_export_cli(&f, &export_path(&dir, alice()))?["decrypted_events"], 3);
+	for (id, kind, content) in expected {
+		assert_eq!(f.stored(&id).await?["type"], "m.room.encrypted");
+		let inner = decrypt_event(&f, &id, &dir).await?;
+		assert_eq!(inner["type"], kind);
+		assert_eq!(inner["content"], content);
+	}
+	Ok(())
+}
+
+#[tokio::test]
+async fn oversized_messages_migrate_losslessly_with_contiguous_ratchet() -> Result<()> {
+	let f = Fixture::new().await?;
+	f.room(room(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let root = f.message(room(), "root").await?;
+	let relation = json!({"rel_type":"m.replace", "event_id":root});
+	let edited = json!({"body":"界".repeat(4333), "msgtype":"m.text",
+		"format":"org.matrix.custom.html", "formatted_body":format!("<p>{}</p>", "x".repeat(13_000))});
+	let compacted_edit = f
+		.append(
+			room(),
+			alice(),
+			"m.room.message",
+			None,
+			json!({
+				"body":format!("* {}", edited["body"].as_str().unwrap()), "msgtype":"m.text",
+				"format":edited["format"], "formatted_body":edited["formatted_body"],
+				"m.relates_to":relation, "m.new_content":edited,
+			}),
+		)
+		.await?;
+	let dir = f.dir.path().join("exports");
+	let rooms = [room().to_owned()];
+	let mut opts = MigrationOptions {
+		compact: false,
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	};
+	let compact_preflight = run_preflight(&f.services, &rooms, &opts).await?;
+	let events = compact_preflight.rooms[0].events;
+	assert_eq!(events.oversized_edits_compacted, 1);
+	assert_eq!(events.oversized_sidecars_created, 0);
+	let original = json!({"body":"🙂".repeat(13_500), "msgtype":"m.notice",
+		"m.relates_to":{"rel_type":"m.thread", "event_id":root},
+		"m.mentions":{"user_ids":[alice()]}, "io.mindroom.stream_status":"complete",
+		"io.mindroom.reasoning":{"text":"example reasoning"}, "com.mindroom.example":true});
+	let message = f
+		.append(room(), alice(), "m.room.message", None, original.clone())
+		.await?;
+	let large_edit = json!({"body":"界".repeat(17_334), "msgtype":"m.text",
+		"m.mentions":{"user_ids":[alice()]}, "io.mindroom.tool_trace":["example trace"]});
+	let sidecar_edit = f
+		.append(
+			room(),
+			alice(),
+			"m.room.message",
+			None,
+			json!({
+				"body":"* edit", "msgtype":"m.text", "m.relates_to":relation, "m.new_content":large_edit,
+				"io.mindroom.suppress_push":true,
+			}),
+		)
+		.await?;
+	let preflight = run_preflight(&f.services, &rooms, &opts).await?;
+	let events = preflight.rooms[0].events;
+	assert_eq!(events.oversized_sidecars_created, 2);
+	assert_eq!(f.services.db["mediaid_file"].count().await, 0);
+	assert!(!dir.exists());
+
+	opts.apply = true;
+	let report = migrate(&f.services, &rooms, &opts).await?;
+	let room_report = &report.preflight.rooms[0];
+	assert_eq!(room_report.replaced_media, 0, "sidecars are generated, not replacements");
+	assert_eq!(room_report.events.oversized_edits_compacted, 1);
+	assert_eq!(room_report.events.oversized_sidecars_created, 2);
+	let verified = verify_export_cli(&f, &export_path(&dir, alice()))?;
+	assert_eq!(verified["decrypted_events"], 4);
+	assert_eq!(verified["verified_attachments"], 2);
+	for (index, id) in [&root, &compacted_edit, &message, &sidecar_edit]
+		.into_iter()
+		.enumerate()
+	{
+		let encrypted = f.stored(id).await?;
+		assert_eq!(encrypted["type"], "m.room.encrypted");
+		assert!(serde_json::to_vec(&encrypted)?.len() <= 65_535);
+		let ciphertext = encrypted["content"]["ciphertext"]
+			.as_str()
+			.unwrap();
+		assert_eq!(MegolmMessage::from_base64(ciphertext)?.message_index() as usize, index);
+	}
+	let compacted = decrypt_event(&f, &compacted_edit, &dir).await?;
+	let compacted = &compacted["content"];
+	assert_eq!(compacted["m.new_content"], edited);
+	assert_eq!(compacted["m.relates_to"], relation);
+	assert_eq!(compacted["body"], format!("* {}…", "界".repeat(66)));
+	assert!(compacted.get("format").is_none());
+	assert!(compacted.get("formatted_body").is_none());
+
+	let message = decrypt_event(&f, &message, &dir).await?;
+	let message = &message["content"];
+	for name in [
+		"msgtype",
+		"m.relates_to",
+		"m.mentions",
+		"io.mindroom.stream_status",
+		"com.mindroom.example",
+	] {
+		assert_eq!(message[name], original[name]);
+	}
+	assert!(message.get("io.mindroom.reasoning").is_none());
+	let edit = decrypt_event(&f, &sidecar_edit, &dir).await?;
+	let edit = &edit["content"];
+	assert_eq!(edit["m.relates_to"], relation);
+	assert_eq!(edit["io.mindroom.suppress_push"], true);
+	assert_eq!(edit["m.new_content"]["m.mentions"], large_edit["m.mentions"]);
+	assert!(
+		edit["m.new_content"]
+			.get("io.mindroom.tool_trace")
+			.is_none()
+	);
+	for (preview, original) in [(message, &original), (&edit["m.new_content"], &large_edit)] {
+		let body = preview["body"].as_str().unwrap();
+		assert!(body.ends_with("\n\n[Message continues in attached file]"));
+		assert_eq!(
+			preview["io.mindroom.long_text"],
+			json!({
+				"version":2,"encoding":"matrix_event_content_json",
+				"original_event_size":serde_json::to_vec(original)?.len(),
+				"preview_size":body.chars().count(), "is_complete_content":true,
+			})
+		);
+		let bytes = decrypt_file(&f, preview["file"].clone()).await?;
+		assert_eq!(&serde_json::from_slice::<Value>(&bytes)?, original);
+	}
 	Ok(())
 }

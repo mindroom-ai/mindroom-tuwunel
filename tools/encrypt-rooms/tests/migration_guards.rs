@@ -230,7 +230,15 @@ async fn fail_closed_dry_run_and_idempotency() -> Result<()> {
 	s.db["delayid_event"].remove("example");
 	f.room(other(), false).await?;
 	f.encryption(other(), MEGOLM).await?;
-	f.message(other(), &"x".repeat(50_000)).await?;
+	// Oversized messages have a sidecar fallback; custom timeline types do not.
+	f.append(
+		other(),
+		alice(),
+		"io.mindroom.example",
+		None,
+		json!({"body":"x".repeat(50_000)}),
+	)
+	.await?;
 	assert!(
 		migrate(s, &[room().to_owned(), other().to_owned()], &opts)
 			.await

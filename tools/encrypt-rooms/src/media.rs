@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
 use regex::Regex;
-use ruma::{Mxc, OwnedMxcUri, UserId};
+use ruma::{Mxc, OwnedMxcUri, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
 use tuwunel_core::{
 	config::StorageProvider,
@@ -18,18 +18,41 @@ use tuwunel_database::Interfix;
 use tuwunel_service::{Services, media::MXC_LENGTH, storage::GetResultPayload};
 use zeroize::Zeroizing;
 
-use crate::crypto::{EncryptedAttachment, encrypt_media_bytes};
+use crate::crypto::{EncryptedAttachment, encrypt_media_bytes_with_key_iv, media_key_iv};
 
-const LONG_TEXT: &str = "io.mindroom.long_text";
+pub(crate) const LONG_TEXT: &str = "io.mindroom.long_text";
 const MAX_DEPTH: usize = 32;
 static MXC: LazyLock<Regex> = LazyLock::new(|| {
 	Regex::new(r"mxc://[A-Za-z0-9.\-:\[\]]+/[A-Za-z0-9_\-]+").expect("valid MXC pattern")
 });
 
+type Replacements = BTreeMap<(String, bool), EncryptedAttachment>;
+
+// Only newly generated sidecars retain payload bytes between planning and storage.
+enum PendingSource {
+	LocalBlob {
+		old_url: String,
+	},
+	LocalSidecar {
+		old_url: String,
+	},
+	GeneratedBytes(Zeroizing<Vec<u8>>),
+}
+
+struct PendingMedia {
+	new_url: OwnedMxcUri,
+	uploader: OwnedUserId,
+	key: Zeroizing<[u8; 32]>,
+	iv: [u8; 16],
+	expected_sha256: String,
+	source: PendingSource,
+}
+
 #[derive(Default)]
 pub struct MediaMigrationState {
-	replaced: BTreeMap<(String, bool), EncryptedAttachment>,
-	pending: Vec<(OwnedMxcUri, ruma::OwnedUserId, Vec<u8>)>,
+	replaced: Replacements,
+	new_mxcs: BTreeSet<String>,
+	pending: Vec<PendingMedia>,
 	pub skipped_external_mxcs: BTreeSet<String>,
 	pub inline_mxc_warnings: BTreeSet<String>,
 }
@@ -42,8 +65,55 @@ impl MediaMigrationState {
 			.collect()
 	}
 
+	pub fn has_pending(&self) -> bool { !self.pending.is_empty() }
+
+	pub(crate) fn new_mxcs(&self) -> &BTreeSet<String> { &self.new_mxcs }
+
+	async fn plan_bytes(
+		&mut self,
+		services: &Services,
+		bytes: &[u8],
+		uploader: &UserId,
+		dry_run: bool,
+		source: impl FnOnce() -> PendingSource,
+	) -> Result<EncryptedAttachment> {
+		let new =
+			format!("mxc://{}/{}", services.globals.server_name(), random_string(MXC_LENGTH));
+		let uri = OwnedMxcUri::from(new.as_str());
+		ensure!(
+			!has_media_file(services, &uri.parts()?).await? && self.new_mxcs.insert(new.clone()),
+			"generated media identifier collision"
+		);
+		let (key, iv) = media_key_iv();
+		let (_, file) = encrypt_media_bytes_with_key_iv(bytes, &new, &key, &iv);
+		if !dry_run {
+			self.pending.push(PendingMedia {
+				new_url: uri,
+				uploader: uploader.to_owned(),
+				key,
+				iv,
+				expected_sha256: file.hashes["sha256"].clone(),
+				source: source(),
+			});
+		}
+		Ok(file)
+	}
+
+	pub(crate) async fn encrypt_generated_bytes(
+		&mut self,
+		services: &Services,
+		bytes: &[u8],
+		uploader: &UserId,
+		dry_run: bool,
+	) -> Result<EncryptedAttachment> {
+		self.plan_bytes(services, bytes, uploader, dry_run, || {
+			PendingSource::GeneratedBytes(Zeroizing::new(bytes.to_vec()))
+		})
+		.await
+	}
+
 	pub async fn store(&mut self, services: &Services) -> Result<()> {
-		if self.pending.is_empty() {
+		if !self.has_pending() {
 			return Ok(());
 		}
 		// Use the same provider selection as media.create, including replicas.
@@ -54,12 +124,44 @@ impl MediaMigrationState {
 			.collect();
 		ensure!(!providers.is_empty(), "no media storage providers for writes");
 		let mut directories = BTreeSet::new();
-		for (url, uploader, bytes) in self.pending.drain(..) {
-			let mxc = url.parts()?;
+		for pending in self.pending.drain(..) {
+			let PendingMedia {
+				new_url,
+				uploader,
+				key,
+				iv,
+				expected_sha256,
+				source,
+			} = pending;
+			let plaintext = match source {
+				| PendingSource::LocalBlob { old_url } =>
+					Zeroizing::new(read_local(services, &old_url).await?),
+				| PendingSource::LocalSidecar { old_url } => {
+					let bytes = Zeroizing::new(read_local(services, &old_url).await?);
+					let content = parse_sidecar(&bytes, &old_url)?;
+					drop(bytes);
+					MediaRewriter::Replay {
+						server_name: services.globals.server_name(),
+						replaced: &self.replaced,
+					}
+					.rewrite_sidecar(content, 0)
+					.await?
+				},
+				| PendingSource::GeneratedBytes(bytes) => bytes,
+			};
+			let (bytes, file) =
+				encrypt_media_bytes_with_key_iv(&plaintext, new_url.as_str(), &key, &iv);
+			drop(plaintext);
+			ensure!(
+				file.hashes["sha256"] == expected_sha256,
+				"media changed after planning: {new_url}"
+			);
+			let mxc = new_url.parts()?;
 			services
 				.media
 				.create(&mxc, Some(&uploader), None, Some("application/octet-stream"), &bytes)
 				.await?;
+			drop(bytes);
 			// Resolve the actual object name from the metadata written by Tuwunel.
 			let mut keys = pin!(services.db["mediaid_file"].keys_prefix_raw(&(&mxc, Interfix)));
 			let key = keys
@@ -92,9 +194,13 @@ impl MediaMigrationState {
 }
 
 pub(crate) fn local_mxc(services: &Services, url: &str) -> bool {
+	is_local_mxc(services.globals.server_name(), url)
+}
+
+fn is_local_mxc(server_name: &ServerName, url: &str) -> bool {
 	OwnedMxcUri::from(url)
 		.parts()
-		.is_ok_and(|mxc| mxc.server_name == services.globals.server_name())
+		.is_ok_and(|mxc| mxc.server_name == server_name)
 }
 
 async fn has_media_file(services: &Services, mxc: &Mxc<'_>) -> Result<bool> {
@@ -161,18 +267,55 @@ pub async fn rewrite_content_media(
 	dry_run: bool,
 	state: &mut MediaMigrationState,
 ) -> Result<()> {
-	let mut planner = Planner { services, uploader, dry_run, state };
+	let mut planner = MediaRewriter::Plan { services, state, uploader, dry_run };
 	planner.rewrite(content, false, 0).await
 }
 
-struct Planner<'a> {
-	services: &'a Services,
-	uploader: &'a UserId,
-	dry_run: bool,
-	state: &'a mut MediaMigrationState,
+fn parse_sidecar(bytes: &[u8], old: &str) -> Result<Value> {
+	let content: Value = serde_json::from_slice(bytes)
+		.map_err(|_| anyhow::anyhow!("invalid long-text sidecar JSON: {old}"))?;
+	ensure!(content.is_object(), "expected a long-text sidecar content object: {old}");
+	Ok(content)
 }
 
-impl Planner<'_> {
+enum MediaRewriter<'a> {
+	Plan {
+		services: &'a Services,
+		state: &'a mut MediaMigrationState,
+		uploader: &'a UserId,
+		dry_run: bool,
+	},
+	Replay {
+		server_name: &'a ServerName,
+		replaced: &'a Replacements,
+	},
+}
+
+impl MediaRewriter<'_> {
+	fn server_name(&self) -> &ServerName {
+		match self {
+			| Self::Plan { services, .. } => services.globals.server_name(),
+			| Self::Replay { server_name, .. } => server_name,
+		}
+	}
+
+	fn record_refs(&mut self, value: &Value) {
+		if let Self::Plan { state, .. } = self {
+			referenced_mxcs(value, &mut state.inline_mxc_warnings);
+		}
+	}
+
+	async fn rewrite_sidecar(
+		&mut self,
+		mut content: Value,
+		depth: usize,
+	) -> Result<Zeroizing<Vec<u8>>> {
+		self.rewrite(&mut content, true, depth).await?;
+		Ok(Zeroizing::new(serde_json::to_vec(&content)?))
+	}
+
+	// Use exactly the same traversal and serialization order in both modes,
+	// including at each nested sidecar boundary.
 	async fn rewrite(&mut self, value: &mut Value, recursive: bool, depth: usize) -> Result<()> {
 		ensure!(depth <= MAX_DEPTH, "media sidecar nesting limit exceeded (possibly cyclic)");
 		let sidecar = is_sidecar(value);
@@ -184,20 +327,18 @@ impl Planner<'_> {
 						.and_then(Value::as_str)
 						.filter(|s| s.starts_with("mxc://"))
 					{
-						if local_mxc(self.services, old) {
+						if is_local_mxc(self.server_name(), old) {
 							ensure!(
 								!fields.contains_key(file),
 								"ambiguous plaintext and encrypted media fields"
 							);
 							let attachment = self
-								.encrypt(old, url == "url" && sidecar, depth)
+								.attachment(old, url == "url" && sidecar, depth)
 								.await?;
 							fields.remove(url);
 							fields.insert(file.to_owned(), serde_json::to_value(attachment)?);
-						} else {
-							self.state
-								.skipped_external_mxcs
-								.insert(old.to_owned());
+						} else if let Self::Plan { state, .. } = self {
+							state.skipped_external_mxcs.insert(old.to_owned());
 						}
 					}
 				}
@@ -210,7 +351,7 @@ impl Planner<'_> {
 					if recursive || matches!(name.as_str(), "m.new_content" | "info") {
 						Box::pin(self.rewrite(child, recursive, depth + 1)).await?;
 					} else {
-						referenced_mxcs(child, &mut self.state.inline_mxc_warnings);
+						self.record_refs(child);
 					}
 				}
 			},
@@ -218,52 +359,50 @@ impl Planner<'_> {
 				for child in items {
 					Box::pin(self.rewrite(child, true, depth + 1)).await?;
 				},
-			| _ => referenced_mxcs(value, &mut self.state.inline_mxc_warnings),
+			| _ => self.record_refs(value),
 		}
 		Ok(())
 	}
 
-	async fn encrypt(
+	async fn attachment(
 		&mut self,
 		old: &str,
 		sidecar: bool,
 		depth: usize,
 	) -> Result<EncryptedAttachment> {
-		let key = (old.to_owned(), sidecar);
-		if let Some(file) = self.state.replaced.get(&key) {
-			return Ok(file.clone());
-		}
-		let mut bytes = Zeroizing::new(read_local(self.services, old).await?);
+		let lookup = (old.to_owned(), sidecar);
+		let mut bytes = match self {
+			| Self::Replay { replaced, .. } =>
+				return replaced
+					.get(&lookup)
+					.cloned()
+					.with_context(|| format!("missing planned replacement for {old}")),
+			| Self::Plan { state, services, .. } => {
+				if let Some(file) = state.replaced.get(&lookup) {
+					return Ok(file.clone());
+				}
+				Zeroizing::new(read_local(services, old).await?)
+			},
+		};
 		if sidecar {
-			let mut content: Value = serde_json::from_slice(&bytes)
-				.map_err(|_| anyhow::anyhow!("invalid long-text sidecar JSON: {old}"))?;
-			ensure!(content.is_object(), "expected a long-text sidecar content object: {old}");
-			Box::pin(self.rewrite(&mut content, true, depth + 1)).await?;
-			bytes = Zeroizing::new(serde_json::to_vec(&content)?);
+			let content = parse_sidecar(&bytes, old)?;
+			drop(bytes);
+			bytes = Box::pin(self.rewrite_sidecar(content, depth + 1)).await?;
 		}
-		let new = format!(
-			"mxc://{}/{}",
-			self.services.globals.server_name(),
-			random_string(MXC_LENGTH)
-		);
-		let uri = OwnedMxcUri::from(new.as_str());
-		let mxc = uri.parts()?;
-		ensure!(
-			!has_media_file(self.services, &mxc).await?
-				&& !self
-					.state
-					.replaced
-					.values()
-					.any(|file| file.url == new),
-			"generated media identifier collision"
-		);
-		let (ciphertext, file) = encrypt_media_bytes(&bytes, &new);
-		self.state.replaced.insert(key, file.clone());
-		if !self.dry_run {
-			self.state
-				.pending
-				.push((uri, self.uploader.to_owned(), ciphertext));
-		}
+		let Self::Plan { services, state, uploader, dry_run } = self else {
+			unreachable!("replay resolved above");
+		};
+		let file = state
+			.plan_bytes(services, &bytes, uploader, *dry_run, || {
+				let old_url = old.to_owned();
+				if sidecar {
+					PendingSource::LocalSidecar { old_url }
+				} else {
+					PendingSource::LocalBlob { old_url }
+				}
+			})
+			.await?;
+		state.replaced.insert(lookup, file.clone());
 		Ok(file)
 	}
 }
@@ -464,5 +603,61 @@ mod tests {
 			mxcs,
 			["mxc://example.com/inline".into(), "mxc://example.com/thumbnail".into()].into()
 		);
+	}
+
+	#[tokio::test]
+	async fn replay_derives_identical_hashes_for_nested_sidecars() -> Result<()> {
+		let server_name = ruma::server_name!("example.com");
+		let old_blob = "mxc://example.com/blob";
+		let old_inner = "mxc://example.com/inner";
+		let old_outer = "mxc://example.com/outer";
+		let new_inner = "mxc://example.com/encrypted_inner";
+		let new_outer = "mxc://example.com/encrypted_outer";
+		let key = Zeroizing::new([17; 32]);
+		let iv = [0; 16];
+		let (_, blob) = encrypt_media_bytes_with_key_iv(
+			b"thumbnail",
+			"mxc://example.com/encrypted_blob",
+			&key,
+			&iv,
+		);
+		let inner_plain =
+			br#"{ "info": { "thumbnail_url": "mxc://example.com/blob" }, "body":"inner" }"#;
+		let inner_expected =
+			serde_json::to_vec(&json!({"info":{"thumbnail_file":blob}, "body":"inner"}))?;
+		let (_, inner) = encrypt_media_bytes_with_key_iv(&inner_expected, new_inner, &key, &iv);
+		let meta = json!({"version":2,"encoding":"matrix_event_content_json"});
+		let outer_plain = serde_json::to_vec(&json!({"body":"outer", "nested":[{
+			"url":old_inner, (LONG_TEXT):meta,
+		}]}))?;
+		let outer_expected = serde_json::to_vec(&json!({"body":"outer", "nested":[{
+			"file":inner, (LONG_TEXT):meta,
+		}]}))?;
+		let (_, outer) = encrypt_media_bytes_with_key_iv(&outer_expected, new_outer, &key, &iv);
+		let mut replaced = Replacements::from([
+			((old_blob.to_owned(), false), blob),
+			((old_inner.to_owned(), true), inner.clone()),
+		]);
+		let mut replay = MediaRewriter::Replay { server_name, replaced: &replaced };
+		for (old, plain, expected) in
+			[(old_inner, inner_plain.as_slice(), inner), (old_outer, &outer_plain, outer)]
+		{
+			let derived = replay
+				.rewrite_sidecar(parse_sidecar(plain, old)?, 0)
+				.await?;
+			let (_, file) = encrypt_media_bytes_with_key_iv(&derived, &expected.url, &key, &iv);
+			assert_eq!(file.hashes["sha256"], expected.hashes["sha256"]);
+		}
+		replaced.remove(&(old_inner.to_owned(), true));
+		let mut replay = MediaRewriter::Replay { server_name, replaced: &replaced };
+		let err = replay
+			.rewrite_sidecar(parse_sidecar(&outer_plain, old_outer)?, 0)
+			.await
+			.unwrap_err();
+		assert!(
+			err.to_string()
+				.contains("missing planned replacement")
+		);
+		Ok(())
 	}
 }

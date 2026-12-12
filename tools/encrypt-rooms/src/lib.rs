@@ -180,6 +180,7 @@ async fn prepare(
 	let mut rooms = Vec::new();
 	let mut summary = PreflightSummary { rooms: Vec::new() };
 	let mut device_ids = BTreeSet::new();
+	let mut media_ids = BTreeSet::new();
 	let mut readiness = BTreeMap::new();
 	for (room, history) in &histories {
 		let joined = joined_members(services, room).await?;
@@ -192,6 +193,9 @@ async fn prepare(
 		}
 		let plan = transform_room(services, room, history, &joined, !opts.apply, &mut device_ids)
 			.await?;
+		for mxc in plan.media.new_mxcs() {
+			ensure!(media_ids.insert(mxc.clone()), "generated media identifier collision");
+		}
 		summary.rooms.push(RoomPreflightReport {
 			room_id: room.clone(),
 			federating: services.state_accessor.is_federating(room).await,
@@ -294,13 +298,13 @@ pub async fn migrate(
 		return Ok(report);
 	}
 
-	// All validation and ciphertext construction finished before any write.
+	// Validation and ciphertext planning finished before any write.
 	// Write and sync blobs and keys first: a failure must not publish unreadable history.
 	// The history and auxiliary deletes are committed together, then old files
 	// can be removed without leaving a live event pointing at an absent blob.
 	deliver_keys(services, delivery, &mut touched).await?;
 	for room in &mut rooms {
-		if !room.media.replaced_mxcs().is_empty() {
+		if room.media.has_pending() {
 			touched.extend(["mediaid_file", "mediaid_user"]);
 		}
 		room.media.store(services).await?;

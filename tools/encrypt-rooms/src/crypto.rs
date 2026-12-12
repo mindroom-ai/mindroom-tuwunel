@@ -49,11 +49,25 @@ pub struct EncryptedAttachment {
 }
 
 pub fn encrypt_media_bytes(plaintext: &[u8], new_mxc: &str) -> (Vec<u8>, EncryptedAttachment) {
+	let (key, iv) = media_key_iv();
+	encrypt_media_bytes_with_key_iv(plaintext, new_mxc, &key, &iv)
+}
+
+pub(crate) fn media_key_iv() -> (Zeroizing<[u8; 32]>, [u8; 16]) {
 	let key = Zeroizing::new(rand::random::<[u8; 32]>());
 	let mut iv = [0; 16];
 	iv[..8].copy_from_slice(&rand::random::<[u8; 8]>());
+	(key, iv)
+}
+
+pub(crate) fn encrypt_media_bytes_with_key_iv(
+	plaintext: &[u8],
+	new_mxc: &str,
+	key: &[u8; 32],
+	iv: &[u8; 16],
+) -> (Vec<u8>, EncryptedAttachment) {
 	let mut ciphertext = plaintext.to_vec();
-	AesCtr::new((&*key).into(), (&iv).into()).apply_keystream(&mut ciphertext);
+	AesCtr::new(key.into(), iv.into()).apply_keystream(&mut ciphertext);
 	let file = EncryptedAttachment {
 		v: "v2".into(),
 		url: new_mxc.into(),
