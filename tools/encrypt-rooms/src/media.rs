@@ -378,6 +378,36 @@ pub(crate) async fn plan_deletions(
 			}
 		}
 	}
+	// Non-PDU values may be plain text or binary; neither requires valid JSON.
+	// Match literal candidates even when a binary field has no text delimiter.
+	// Some families (notably the legacy url_previews) may not exist.
+	let candidate_lengths: BTreeSet<_> = old_mxcs.iter().map(String::len).collect();
+	for column in [
+		"userid_avatarurl",
+		"useridprofilekey_value",
+		"roomuserdataid_accountdata",
+		"url_preview",
+		"url_previews",
+		"roomid_spacehierarchy",
+	] {
+		let Some(map) = services.db.open_cf(column)? else {
+			continue;
+		};
+		let mut scan = pin!(map.raw_stream());
+		while let Some((_, bytes)) = scan.try_next().await? {
+			let text = String::from_utf8_lossy(bytes);
+			for (start, _) in text.match_indices("mxc://") {
+				let suffix = &text[start..];
+				for &len in candidate_lengths.range(..=suffix.len()) {
+					if let Some(url) = suffix.get(..len)
+						&& old_mxcs.contains(url)
+					{
+						protected.insert(url.to_owned());
+					}
+				}
+			}
+		}
+	}
 	for url in old_mxcs {
 		if protected.contains(url) {
 			report.retained.push(url.clone());

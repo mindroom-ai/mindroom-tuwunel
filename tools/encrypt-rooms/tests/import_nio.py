@@ -13,3 +13,4 @@ olm = Olm(user, device, store)
 export, passphrase_file = sys.argv[1:]
 olm.import_keys(export, Path(passphrase_file).read_text().rstrip("\r\n"))
 assert len(list(olm.inbound_group_store)) == 1
+print("matrix-nio Olm.import_keys(): imported one Megolm session")

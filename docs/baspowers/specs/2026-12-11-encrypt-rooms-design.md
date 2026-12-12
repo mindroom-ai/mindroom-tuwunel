@@ -32,7 +32,12 @@ tools/encrypt-rooms/
     scrub.rs           # tokenids wipe + zero-row verification, eventid_originalpdu/timeredacted_eventid cleanup, threadrootid_titlecounts cleanup, outlier audit/transform, RocksDB compaction
     verify.rs          # post-migration DB audit + optional end-to-end decryption & media hash verification
   tests/
-    migration_e2e.rs   # full end-to-end integration tests against real Tuwunel Services/RocksDB + vodozemac decryption & media verification
+    common/mod.rs         # shared real Tuwunel Services/RocksDB fixture
+    migration_history.rs  # end-to-end history migration, decryption & verification
+    migration_delivery.rs # visibility cohorts, key delivery & Python interop
+    migration_guards.rs   # fail-closed guards, CLI behavior & idempotency
+    migration_media.rs    # media deletion and retained references
+    import_nio.py         # matrix-nio room-key export import
 ```
 
 ## Pre-Step (Online)
@@ -52,7 +57,7 @@ Checks every target room and fails closed (non-zero exit) if any hard prerequisi
 6. **Per-member E2EE readiness:** For every joined member (human or bot), inspects `keyid_key`, `onetimekeyid4225_otk`, `userdeviceidalgorithm_fallback`, and `backupid_algorithm`:
    - Lists active devices with valid Curve25519 + Ed25519 keys, OTK count, fallback key presence.
    - Reports whether the user has an active `m.megolm_backup.v1.curve25519-aes-sha2` backup version.
-   - Flags any joined member who has **zero** reachable key-delivery targets (no device with OTK/fallback AND no active key backup), failing closed unless `--export-keys-dir` is supplied.
+   - Checks each historical session's recipients for at least one enabled key-delivery path, accounting for pre-key budgets across synthetic senders. An unreachable recipient fails preflight unless `--export-keys-dir` is supplied.
 
 ### 2. `migrate` (Dry-Run by Default; `--apply` to Mutate)
 Inputs: same room selection + `--apply`, `--delete-unreferenced-media`, `--export-keys-dir <dir>` + `--export-passphrase-file <path>`, `--compact` (default true on `--apply`), `--no-to-device` / `--no-key-backup` (default both enabled).
@@ -132,7 +137,7 @@ Asserts:
    - `PkEncryption` backup payload round-trip against `vodozemac::pk_encryption::PkDecryption`.
    - Matrix room-key export (`BEGIN MEGOLM SESSION DATA`) encrypt/decrypt round-trip (PBKDF2-HMAC-SHA-512 + AES-256-CTR + HMAC-SHA-256) matching `matrix-nio`'s exact `import_keys()` binary layout.
    - Outer `m.room.encrypted` envelope construction (`m.relates_to`, `encryption_visible_metadata`, `m.new_content` kept inside ciphertext, `m.sticker` -> `m.image`).
-2. **End-to-end integration tests** (`tools/encrypt-rooms/tests/migration_e2e.rs`) using a real temporary Tuwunel RocksDB + `Services::build()`:
+2. **End-to-end integration tests** (`tools/encrypt-rooms/tests/migration_*.rs`) using a real temporary Tuwunel RocksDB + `Services::build()`:
    - Full room migration: plaintext messages, edits (`m.replace`), threads (verifying root `unsigned.m.relations.m.thread.latest_event` is rewritten!), reactions (untouched), state events (untouched), redacted events + `eventid_originalpdu` scrubbed, `tokenids` wiped to 0, `m.sticker` converted, media + thumbnails + `io.mindroom.long_text` v2 sidecars re-encrypted under new MXCs, shared media in another unconverted room preserved while unreferenced media deleted.
    - Visibility cohort segmentation (`history_visibility: joined`): member joining later only receives Megolm keys for events after join, verified via `try_user_can_see_event`.
    - Key delivery verification:

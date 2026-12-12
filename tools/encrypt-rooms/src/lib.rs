@@ -192,21 +192,6 @@ async fn prepare(
 		}
 		let plan = transform_room(services, room, history, &joined, !opts.apply, &mut device_ids)
 			.await?;
-		if !plan.sessions.is_empty() {
-			for user in &joined {
-				let ready = &readiness[user];
-				ensure!(
-					opts.delivery.export.is_some()
-						|| (opts.delivery.key_backup && ready.backup_version.is_some())
-						|| (opts.delivery.to_device
-							&& ready
-								.devices
-								.iter()
-								.any(|d| d.one_time_keys > 0 || d.fallback_key)),
-					"no enabled key delivery for {user} in {room}; supply --export-keys-dir"
-				);
-			}
-		}
 		summary.rooms.push(RoomPreflightReport {
 			room_id: room.clone(),
 			federating: services.state_accessor.is_federating(room).await,

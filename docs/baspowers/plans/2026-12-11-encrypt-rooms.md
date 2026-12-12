@@ -16,8 +16,8 @@
 
 - **Zero upstream diff:** Do NOT modify any file under root `src/`, root `Cargo.toml`, or root `Cargo.lock` unless a strictly necessary `pub` visibility tweak is proven unavoidable by `rustc` (if any is needed, keep it ≤5 lines).
 - **Public repo hygiene:** Use only generic `example.com`, `@alice:example.com`, `@bob:example.com` in code, docs, tests, and comments — zero personal/private domains, usernames, or hostnames.
-- **No Rust builds on pc or local container:** Run all `cargo build` / `cargo clippy` / `cargo test` on a remote Linux build host (Hetzner `cpx62` burst VM via `~/repos/dev/scripts/hetzner-burst/burst`, leaving it warm during its paid hour).
-- **Fail closed everywhere:** Refusal on missing/wrong `m.room.encryption` algorithm, any remote/federated server or historical remote member/sender, pending delayed events, PDU > 65,535 bytes after encryption, or unreachable member without `--export-keys-dir`.
+- **Remote Linux build host:** Run all `cargo build` / `cargo clippy` / `cargo test` inside the repository's `.#dynamic` Nix development shell on a Linux build host.
+- **Fail closed everywhere:** Refusal on missing/wrong `m.room.encryption` algorithm, any remote/federated server or historical remote member/sender, pending delayed events, PDU > 65,535 bytes after encryption, or unreachable historical session recipient without `--export-keys-dir`.
 - **Dry-run by default:** `migrate` performs zero mutations unless `--apply` is explicitly passed.
 - **Olm sender binding:** Create one ephemeral `vodozemac::olm::Account` (synthetic `device_id = "MIGRATE_<8-hex>"`) per `(room_id, original_sender)` so `m.room_key` to-device events use `sender = original_sender` (avoiding `MismatchedSender` shields in `matrix-sdk-crypto` and never colliding with verified devices in `matrix-nio`).
 
@@ -146,10 +146,10 @@
 
 ---
 
-### Task 5: End-to-End Integration Tests & `matrix-nio` Interop Test (`tests/migration_e2e.rs`)
+### Task 5: End-to-End Integration Tests & `matrix-nio` Interop Test
 
 **Files:**
-- Create: `tools/encrypt-rooms/tests/migration_e2e.rs`
+- Create: `tools/encrypt-rooms/tests/{common/mod.rs,migration_history.rs,migration_media.rs,migration_delivery.rs,migration_guards.rs,import_nio.py}`
 
 - [ ] **Step 1:** Write comprehensive integration tests against a real temporary Tuwunel `Services::build()` RocksDB:
   1. `test_full_room_migration_and_verify`: plaintext messages, `m.replace` edits, thread root + reply (asserting `unsigned.m.relations.m.thread.latest_event` on root has no plaintext!), `m.reaction` untouched, state events untouched, redacted event + `eventid_originalpdu` wiped, `tokenids` wiped to 0, `threadrootid_titlecounts` wiped to 0, `m.sticker` converted to `m.image`, image + thumbnail + `io.mindroom.long_text` v2 sidecar re-encrypted under new MXCs, shared MXC in an unconverted room preserved while unreferenced MXC deleted, `verify --decrypt-with-export` passes and decrypts every message and media blob with verified SHA-256.

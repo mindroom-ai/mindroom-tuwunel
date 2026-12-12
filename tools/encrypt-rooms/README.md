@@ -40,14 +40,16 @@ cargo build --release --locked
    adequate substitute when distributing historical keys.
 
    Pending delayed events in selected rooms must be sent or cancelled first.
-   If a finalised record still contains content that would need encryption,
-   let Tuwunel expire it before migrating (finalised records are normally
-   kept for about a week). The tool leaves delayed-event outcomes intact.
+   If a `delayid_finalised` record still contains content that would need
+   encryption, let Tuwunel expire it before migrating (finalised records are
+   normally kept for about a week). RocksDB normally removes TTL-expired rows
+   during compaction, so scans can still see them until compaction runs. The
+   tool leaves delayed-event outcomes intact.
 4. Apply using the same selection. Add export options to preflight/dry-run too
-   if any joined member needs exports. Use a nonempty ASCII passphrase so
-   exports work with matrix-nio's standard string-passphrase import. Trailing
-   line endings are removed. Protect the passphrase file separately from the
-   exports.
+   if any recipient of historical keys needs exports. Use a nonempty ASCII
+   passphrase so exports work with matrix-nio's standard string-passphrase
+   import. Trailing line endings are removed. Protect the passphrase file
+   separately from the exports.
 
    ```sh
    tuwunel-encrypt-rooms --config clone.toml --room '!room:example.com' migrate \
@@ -90,16 +92,24 @@ cargo build --release --locked
   RocksDB read-only. Configuration comes from the explicit `--config` file,
   without environment overrides. `--json` produces machine-readable reports.
 - `--no-to-device` and `--no-key-backup` disable individual delivery methods.
-  Reachability is checked with the enabled methods, including whether the
-  pre-key inventory is sufficient across distinct synthetic senders.
+  Reachability is checked for each historical session recipient with the
+  enabled methods, including whether the pre-key inventory is sufficient
+  across distinct synthetic senders. Olm to-device messages originate from
+  ephemeral `MIGRATE_*` device IDs. Server Key Backup and room-key export files
+  work across clients regardless of trust in that device. Clients configured
+  to drop keys from unknown devices rely on Key Backup or export files.
 - Only filesystem-backed media is supported. Local attachments and long-text
   JSON sidecars at recognized locations receive fresh encrypted MXCs. External
   or inline MXCs in custom fields are reported, not fetched or rewritten.
 - `--delete-unreferenced-media` is opt-in. The tool checks retained events,
   originals, pending and finalised delayed events, and plaintext sidecars
-  before removing old local media and its variants. It cannot see references
-  inside already encrypted events, remote caches, or arbitrary files. Review
-  warnings and shared references first.
+  before removing old local media and its variants. It also preserves media
+  referenced outside PDUs by user avatars and profiles, room account data, URL
+  previews, and the space hierarchy. It cannot see references inside already
+  encrypted events, remote caches, or arbitrary files. Review warnings and
+  shared references first. If Tuwunel's legacy `media.compat_file_link` option
+  was ever enabled, dangling compatibility symlinks may retain filename
+  metadata and should be audited separately.
 - Apply requests exhaustive compaction of touched RocksDB columns by default.
   Use `--compact=false` to skip that operation. Compaction isn't a guarantee of
   secure erasure: RocksDB WALs, snapshots, filesystem free space, backups,
