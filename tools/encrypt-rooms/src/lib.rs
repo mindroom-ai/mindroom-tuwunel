@@ -104,6 +104,7 @@ pub async fn open_offline(path: &Path, apply: bool) -> Result<Arc<Services>> {
 	config.rocksdb.never_drop_columns = true;
 	config.database_migrations = false;
 	config.federation.enable = false;
+	config.smtp.connection_uri = None; // This offline build has no email transport.
 	let runtime = Handle::current();
 	let logging = Logging {
 		subscriber: Arc::new(tracing::subscriber::NoSubscriber::new()),

@@ -19,12 +19,14 @@ use vodozemac::{Curve25519PublicKey, Ed25519PublicKey, Ed25519Signature};
 
 use crate::{
 	crypto::{BACKUP, MEGOLM},
-	transform::Inventory,
+	transform::{Inventory, plaintext},
 };
 
 pub(crate) const TIMELINE: &str = "pduid_pdu";
 pub(crate) const OUTLIERS: &str = "eventid_outlierpdu";
 pub(crate) const ORIGINALS: &str = "eventid_originalpdu";
+pub(crate) const PENDING_DELAYS: &str = "delayid_event";
+pub(crate) const FINALISED_DELAYS: &str = "delayid_finalised";
 
 #[derive(Serialize, Clone)]
 pub struct RoomPreflightReport {
@@ -243,11 +245,29 @@ pub(crate) async fn validate_rooms(
 			 after reviewing the risks"
 		);
 	}
-	let mut delays = pin!(services.db["delayid_event"].raw_stream());
-	while let Some((_, bytes)) = delays.try_next().await? {
-		let delay = json_row("delayid_event", bytes)?;
-		let room = room_id(&delay)?;
-		ensure!(!histories.contains_key(room), "pending delayed event in {room}");
+	validate_delayed_events(services, histories).await
+}
+
+pub(crate) async fn validate_delayed_events(
+	services: &Services,
+	histories: &BTreeMap<OwnedRoomId, History>,
+) -> Result<()> {
+	for column in [PENDING_DELAYS, FINALISED_DELAYS] {
+		let mut delays = pin!(services.db[column].raw_stream());
+		while let Some((_, bytes)) = delays.try_next().await? {
+			let delay = json_row(column, bytes)?;
+			let room = room_id(&delay)?;
+			if !histories.contains_key(room) {
+				continue;
+			}
+			ensure!(column != PENDING_DELAYS, "pending delayed event in {room}");
+			// The management API still returns the original content after a send.
+			ensure!(
+				!plaintext(&delay),
+				"finalised delayed event retains plaintext in {room}; wait for the record to \
+				 expire"
+			);
+		}
 	}
 	Ok(())
 }

@@ -15,6 +15,7 @@ use tuwunel_core::{
 	config::{Config, Figment, Sources},
 	log::{LogLevelReloadHandles, Logging, capture::State},
 	metrics::Metrics,
+	utils::time::now_millis,
 };
 use tuwunel_database::{Interfix, serialize_key};
 use tuwunel_encrypt_rooms::{
@@ -25,7 +26,10 @@ use tuwunel_encrypt_rooms::{
 	verify::verify_rooms,
 };
 use tuwunel_matrix::{PduBuilder, PduCount, PduId, RawPduId};
-use tuwunel_service::Services;
+use tuwunel_service::{
+	Services,
+	delayed_events::{DelayId, Event},
+};
 use vodozemac::{
 	Curve25519PublicKey,
 	megolm::{ExportedSessionKey, InboundGroupSession, MegolmMessage, SessionConfig},
@@ -161,6 +165,26 @@ impl Fixture {
 		.await
 	}
 
+	fn schedule_message(&self, room: &RoomId, content: &Value) -> Result<DelayId> {
+		let delay_ms = 60_000;
+		Ok(self.services.delayed_events.schedule(
+			&Event {
+				user_id: alice().to_owned(),
+				room_id: room.to_owned(),
+				event_type: "m.room.message".into(),
+				state_key: None,
+				content: to_raw_value(content)?.into(),
+				redacts: None,
+				timestamp: None,
+				delay_ms,
+				due_ms: now_millis() + delay_ms,
+				finalised: None,
+				sticky_duration_ms: None,
+			},
+			None,
+		))
+	}
+
 	async fn media(&self, id: &str, bytes: &[u8]) -> Result<String> {
 		let uri = OwnedMxcUri::from(format!("mxc://example.com/{id}"));
 		self.services
@@ -185,7 +209,9 @@ impl Fixture {
 		fs::write(
 			&config,
 			format!(
-				"[global]\nserver_name = 'example.com'\ndatabase_path = '{}'\n",
+				"[global]\nserver_name = 'example.com'\ndatabase_path = '{}'\n\
+				 [global.well_known]\nclient = 'https://example.com'\n\
+				 [global.smtp]\nconnection_uri = 'smtps://example.com:465'\nsender = 'alice@example.com'\n",
 				self.dir.path().display()
 			),
 		)?;
@@ -196,6 +222,22 @@ impl Fixture {
 			.args(["--room", room().as_str(), "--json"]);
 		Ok(cli)
 	}
+}
+
+#[tokio::test]
+async fn cli_opens_smtp_enabled_config_without_starting_email() -> Result<()> {
+	let f = Fixture::new().await?;
+	f.room(room(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	for command in ["preflight", "migrate", "verify"] {
+		let output = f.cli(command)?.output()?;
+		assert!(
+			output.status.success(),
+			"{command}: {}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+	}
+	Ok(())
 }
 
 fn exports(dir: &Path) -> DeliveryOptions<'_> {
@@ -825,6 +867,115 @@ async fn joined_visibility_and_three_way_key_delivery() -> Result<()> {
 			assert_eq!(megolm.decrypt(&message)?.message_index, 0);
 		}
 	}
+	Ok(())
+}
+
+#[tokio::test]
+async fn finalised_delayed_plaintext_blocks_migration_and_verification() -> Result<()> {
+	let f = Fixture::new().await?;
+	let s = &f.services;
+	let rooms = [room().to_owned()];
+	f.room(room(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let content = json!({"msgtype":"m.text", "body":"scheduled message"});
+	let delay = f.schedule_message(room(), &content)?;
+	let event = s
+		.delayed_events
+		.send(&delay, Some(alice()))
+		.await?;
+	let map = &s.db["delayid_finalised"];
+	let record = map.get(delay.as_str()).await?.to_vec();
+	let finalised: Value = serde_json::from_slice(&record)?;
+	assert_eq!(finalised["finalised"]["event_id"], event.as_str());
+	assert_eq!(finalised["content"], content);
+
+	let dir = f.dir.path().join("exports");
+	let mut opts = MigrationOptions {
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	};
+	let err = run_preflight(s, &rooms, &opts)
+		.await
+		.err()
+		.expect("preflight must refuse");
+	assert!(
+		err.to_string()
+			.contains("finalised delayed event retains plaintext")
+	);
+	opts.apply = true;
+	let err = migrate(s, &rooms, &opts)
+		.await
+		.err()
+		.expect("apply must refuse");
+	assert!(
+		err.to_string()
+			.contains("finalised delayed event retains plaintext")
+	);
+	assert_eq!(f.stored(&event).await?["content"], content);
+	assert!(!dir.exists());
+
+	// Model a prior migration that encrypted the timeline but missed this copy.
+	map.remove(delay.as_str());
+	migrate(s, &rooms, &opts).await?;
+	assert_eq!(
+		verify_rooms(s, &rooms, None)
+			.await?
+			.encrypted_events,
+		1
+	);
+	map.insert(delay.as_str(), &record);
+	let err = verify_rooms(s, &rooms, None)
+		.await
+		.err()
+		.expect("verification must refuse");
+	assert!(
+		err.to_string()
+			.contains("finalised delayed event retains plaintext")
+	);
+	Ok(())
+}
+
+#[tokio::test]
+async fn pending_delayed_sidecar_protects_media_in_another_room() -> Result<()> {
+	let f = Fixture::new().await?;
+	let s = &f.services;
+	f.room(room(), false).await?;
+	f.room(other(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let bytes = b"shared attachment";
+	let image = f.media("scheduled_image", bytes).await?;
+	let image_content = json!({"msgtype":"m.image", "body":"image", "url":image});
+	f.append(room(), alice(), "m.room.message", None, image_content.clone())
+		.await?;
+	let sidecar = f
+		.media("scheduled_sidecar", &serde_json::to_vec(&image_content)?)
+		.await?;
+	let content = json!({"msgtype":"m.notice", "body":"sidecar preview", "url":sidecar,
+		"io.mindroom.long_text":{"version":2,"encoding":"matrix_event_content_json"}});
+	let delay = f.schedule_message(other(), &content)?;
+
+	let dir = f.dir.path().join("exports");
+	let report = migrate(s, &[room().to_owned()], &MigrationOptions {
+		apply: true,
+		delete_unreferenced_media: true,
+		compact: false,
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	})
+	.await?;
+	assert_eq!(report.media.retained, std::slice::from_ref(&image));
+	let sent = s
+		.delayed_events
+		.send(&delay, Some(alice()))
+		.await?;
+	assert_eq!(f.stored(&sent).await?["content"], content);
+	assert_eq!(
+		s.media
+			.get_stored(&OwnedMxcUri::from(image).parts()?)
+			.await?
+			.content,
+		bytes
+	);
 	Ok(())
 }
 

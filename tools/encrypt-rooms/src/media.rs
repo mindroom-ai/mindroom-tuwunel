@@ -351,7 +351,9 @@ pub(crate) async fn plan_deletions(
 	overlay: Overlay<'_>,
 	mut protected: BTreeSet<String>,
 ) -> Result<MediaDeleteReport> {
-	use crate::preflight::{ORIGINALS, OUTLIERS, TIMELINE, json_row};
+	use crate::preflight::{
+		FINALISED_DELAYS, ORIGINALS, OUTLIERS, PENDING_DELAYS, TIMELINE, json_row,
+	};
 	let mut report = MediaDeleteReport::default();
 	if old_mxcs.is_empty() {
 		return Ok(report);
@@ -362,7 +364,7 @@ pub(crate) async fn plan_deletions(
 		found: &mut protected,
 		sidecars: BTreeSet::new(),
 	};
-	for column in [TIMELINE, ORIGINALS, OUTLIERS] {
+	for column in [TIMELINE, ORIGINALS, OUTLIERS, PENDING_DELAYS, FINALISED_DELAYS] {
 		let mut scan = pin!(services.db[column].raw_stream());
 		while let Some((key, bytes)) = scan.try_next().await? {
 			if let Some(bytes) = overlay

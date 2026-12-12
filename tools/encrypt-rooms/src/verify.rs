@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use crate::{
 	crypto::{EncryptedAttachment, MEGOLM, decrypt_media_bytes, decrypt_room_key_export},
 	media::{is_sidecar, read_local},
-	preflight::{TIMELINE, read_histories},
+	preflight::{TIMELINE, read_histories, validate_delayed_events},
 	scrub::verify_scrub,
 	transform::{ENCRYPTED, plaintext, redacted, verify_bundles},
 };
@@ -30,6 +30,7 @@ pub async fn verify_rooms(
 	decrypt_export: Option<(&Path, &str)>,
 ) -> Result<VerifyReport> {
 	let histories = read_histories(services, rooms).await?;
+	validate_delayed_events(services, &histories).await?;
 	verify_scrub(services, histories.values()).await?;
 	let mut sessions = BTreeMap::new();
 	if let Some((path, passphrase)) = decrypt_export {
