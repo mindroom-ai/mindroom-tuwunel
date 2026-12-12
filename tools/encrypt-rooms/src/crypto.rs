@@ -66,7 +66,7 @@ pub fn encrypt_media_bytes(
 			alg: "A256CTR".into(),
 			key_ops: vec!["encrypt".into(), "decrypt".into()],
 			ext: true,
-			k: Zeroizing::new(URL64.encode(&*key)),
+			k: Zeroizing::new(URL64.encode(key.as_slice())),
 		},
 		hashes: BTreeMap::from([("sha256".into(), B64.encode(Sha256::digest(&ciphertext)))]),
 	};

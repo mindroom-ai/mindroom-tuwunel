@@ -24,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1"
 tuwunel_core = { path = "../../src/core" }
 tuwunel_database = { path = "../../src/database" }
 tuwunel_matrix = { path = "../../src/matrix" }

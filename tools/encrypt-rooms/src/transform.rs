@@ -295,7 +295,7 @@ pub(crate) async fn transform_room(
 		ensure!(!recipients.is_empty(), "no joined member may decrypt {}", pdu.event_id);
 		if !result.identities.contains_key(&pdu.sender) {
 			let device_id: OwnedDeviceId =
-				format!("MIGRATE_{:08X}", rand::random::<u32>()).into();
+				format!("MIGRATE_{:08x}", rand::random::<u32>()).into();
 			ensure!(
 				device_ids.insert(device_id.clone())
 					&& !services

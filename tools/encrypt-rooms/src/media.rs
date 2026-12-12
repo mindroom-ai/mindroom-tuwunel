@@ -4,12 +4,15 @@ use std::{
 	sync::LazyLock,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use futures::TryStreamExt;
 use regex::Regex;
-use ruma::{OwnedMxcUri, OwnedRoomId, UserId};
+use ruma::{OwnedMxcUri, UserId};
 use serde_json::Value;
-use tuwunel_core::{config::StorageProvider, utils::random_string};
+use tuwunel_core::{
+	config::StorageProvider,
+	utils::{random_string, result::NotFound},
+};
 use tuwunel_database::Interfix;
 use tuwunel_service::{Services, media::MXC_LENGTH};
 use zeroize::Zeroizing;
@@ -228,88 +231,94 @@ impl Planner<'_> {
 
 #[derive(Default, serde::Serialize)]
 pub struct MediaDeleteReport {
+	pub eligible: Vec<String>,
 	pub deleted: Vec<String>,
 	pub retained: Vec<String>,
 }
 
-/// Scan retained rows before considering deletion. Include retained rows in migrated
-/// rooms too (e.g. state avatars). Also follow stored plaintext long-text sidecars.
-pub(crate) async fn protect_references(
-	services: &Services,
-	value: &Value,
-	protected: &mut BTreeSet<String>,
-	seen_sidecars: &mut BTreeSet<String>,
-) -> Result<()> {
-	referenced_mxcs(value, protected);
-	match value {
-		| Value::Object(fields) => {
-			if is_sidecar(value)
-				&& let Some(url) = value["url"].as_str()
-				&& local_mxc(services, url)
-				&& seen_sidecars.insert(url.to_owned())
-			{
-				let bytes = Zeroizing::new(read_local(services, url).await?);
-				let content: Value = serde_json::from_slice(&bytes).map_err(|_| {
-					anyhow::anyhow!("invalid retained long-text sidecar JSON: {url}")
-				})?;
-				Box::pin(protect_references(services, &content, protected, seen_sidecars))
-					.await?;
+/// An overlay for the reference scan: replacements and tombstones from the
+/// planned PDU/scrub batch, so a failed scan cannot cause a partial migration.
+pub(crate) type Overlay<'a> = BTreeMap<(&'static str, &'a [u8]), Option<&'a [u8]>>;
+
+struct ReferenceScan<'a> {
+	services: &'a Services,
+	candidates: &'a BTreeSet<String>,
+	protected: BTreeSet<String>,
+	sidecars: BTreeSet<String>,
+}
+
+impl ReferenceScan<'_> {
+	fn protect(&mut self, s: &str) {
+		for mxc in MXC.find_iter(s).map(|m| m.as_str()) {
+			if self.candidates.contains(mxc) {
+				self.protected.insert(mxc.to_owned());
 			}
-			for child in fields.values() {
-				if child.is_object() || child.is_array() {
-					Box::pin(protect_references(services, child, protected, seen_sidecars))
-						.await?;
+		}
+	}
+
+	async fn inspect(&mut self, value: &Value, depth: usize) -> Result<()> {
+		ensure!(depth <= 128, "retained media references are nested too deeply");
+		match value {
+			| Value::String(s) => self.protect(s),
+			| Value::Array(items) =>
+				for child in items {
+					Box::pin(self.inspect(child, depth + 1)).await?;
+				},
+			| Value::Object(fields) => {
+				if is_sidecar(value)
+					&& let Some(url) = value["url"].as_str()
+					&& local_mxc(self.services, url)
+					&& self.sidecars.insert(url.to_owned())
+				{
+					let bytes = Zeroizing::new(read_local(self.services, url).await?);
+					let content =
+						crate::preflight::json_row("retained long-text sidecar", &bytes)?;
+					Box::pin(self.inspect(&content, depth + 1)).await?;
 				}
-			}
-		},
-		| Value::Array(items) =>
-			for child in items {
-				if child.is_object() || child.is_array() {
-					Box::pin(protect_references(services, child, protected, seen_sidecars))
-						.await?;
+				for (key, child) in fields {
+					self.protect(key);
+					Box::pin(self.inspect(child, depth + 1)).await?;
 				}
 			},
-		| _ => {},
+			| _ => {},
+		}
+		Ok(())
 	}
-	Ok(())
 }
 
-pub async fn delete_unreferenced_media(
+pub(crate) async fn plan_deletions(
 	services: &Services,
-	migrated_rooms: &BTreeSet<OwnedRoomId>,
 	old_mxcs: &BTreeSet<String>,
+	overlay: Overlay<'_>,
+	protected: BTreeSet<String>,
 ) -> Result<MediaDeleteReport> {
-	delete_except(services, migrated_rooms, old_mxcs, BTreeSet::new()).await
-}
-
-pub(crate) async fn delete_except(
-	services: &Services,
-	migrated_rooms: &BTreeSet<OwnedRoomId>,
-	old_mxcs: &BTreeSet<String>,
-	mut protected: BTreeSet<String>,
-) -> Result<MediaDeleteReport> {
+	use crate::preflight::{ORIGINALS, OUTLIERS, TIMELINE, json_row};
 	let mut report = MediaDeleteReport::default();
 	if old_mxcs.is_empty() {
 		return Ok(report);
 	}
-	let mut sidecars = BTreeSet::new();
-	for column in ["pduid_pdu", "eventid_originalpdu", "eventid_outlierpdu"] {
+	let mut references = ReferenceScan {
+		services,
+		candidates: old_mxcs,
+		protected,
+		sidecars: BTreeSet::new(),
+	};
+	for column in [TIMELINE, ORIGINALS, OUTLIERS] {
 		let mut scan = pin!(services.db[column].raw_stream());
-		while let Some((_, bytes)) = scan.try_next().await? {
-			let value: Value = serde_json::from_slice(bytes).map_err(|_| {
-				anyhow::anyhow!("undecodable row while checking media references in {column}")
-			})?;
-			let room: OwnedRoomId = value["room_id"]
-				.as_str()
-				.context("missing room in media reference scan")?
-				.try_into()?;
-			if column != "eventid_originalpdu" || !migrated_rooms.contains(&room) {
-				protect_references(services, &value, &mut protected, &mut sidecars).await?;
+		while let Some((key, bytes)) = scan.try_next().await? {
+			if let Some(bytes) = overlay
+				.get(&(column, key))
+				.copied()
+				.unwrap_or(Some(bytes))
+			{
+				references
+					.inspect(&json_row(column, bytes)?, 0)
+					.await?;
 			}
 		}
 	}
 	for url in old_mxcs {
-		if protected.contains(url) {
+		if references.protected.contains(url) {
 			report.retained.push(url.clone());
 			continue;
 		}
@@ -320,13 +329,28 @@ pub(crate) async fn delete_except(
 			.try_next()
 			.await?
 			.is_some()
-			|| services.db["mediaid_lazy"].get(url).await.is_ok()
+			|| services.db["mediaid_lazy"]
+				.get(url)
+				.await
+				.present()?
+				.is_some()
 		{
-			services.media.delete(&parts).await?;
-			report.deleted.push(url.clone());
+			report.eligible.push(url.clone());
 		}
 	}
 	Ok(report)
+}
+
+pub(crate) async fn delete_unreferenced_media(
+	services: &Services,
+	report: &mut MediaDeleteReport,
+) -> Result<()> {
+	for url in &report.eligible {
+		let mxc = OwnedMxcUri::from(url.as_str());
+		services.media.delete(&mxc.parts()?).await?;
+		report.deleted.push(url.clone());
+	}
+	Ok(())
 }
 
 #[cfg(test)]
