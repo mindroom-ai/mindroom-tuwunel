@@ -21,6 +21,7 @@ use vodozemac::olm::{Session, SessionConfig};
 use crate::{
 	crypto::{
 		ExportedKeyEntry, encrypt_backup_session, encrypt_olm_room_key, encrypt_room_key_export,
+		validate_export_passphrase,
 	},
 	preflight::{DeviceReadiness, MemberReadiness, PreKey, json_row, prekey_curve},
 	transform::{ENCRYPTED, RoomMigrationResult},
@@ -80,6 +81,9 @@ pub(crate) fn plan_delivery<'a>(
 	readiness: &'a BTreeMap<OwnedUserId, MemberReadiness>,
 	opts: &DeliveryOptions<'_>,
 ) -> Result<DeliveryPlan<'a>> {
+	if let Some((_, passphrase)) = opts.export {
+		validate_export_passphrase(passphrase)?;
+	}
 	let mut plan = DeliveryPlan::default();
 	let mut used = BTreeMap::<Target<'_>, usize>::new();
 	let mut exports = BTreeMap::<&UserId, Vec<ExportedKeyEntry>>::new();
@@ -176,7 +180,6 @@ pub(crate) fn plan_delivery<'a>(
 		}
 	}
 	if let Some((dir, passphrase)) = opts.export {
-		ensure!(!passphrase.is_empty(), "empty export passphrase");
 		for (user, entries) in exports {
 			let path = export_path(dir, user);
 			ensure!(
@@ -192,6 +195,25 @@ pub(crate) fn plan_delivery<'a>(
 	Ok(plan)
 }
 
+fn create_export_dir(dir: &Path) -> Result<()> {
+	if dir.is_dir() {
+		return Ok(());
+	}
+	let parent = dir
+		.parent()
+		.context("missing export directory ancestor")?;
+	let parent = if parent.as_os_str().is_empty() {
+		Path::new(".")
+	} else {
+		parent
+	};
+	create_export_dir(parent)?;
+	DirBuilder::new().mode(0o700).create(dir)?;
+	// Persist the newly created directory's entry, not just its contents.
+	fs::File::open(parent)?.sync_all()?;
+	Ok(())
+}
+
 /// Commit delivery before exposing ciphertext PDUs. The caller holds exclusive
 /// access to the offline database from planning through commit.
 pub(crate) async fn deliver_keys(
@@ -202,11 +224,9 @@ pub(crate) async fn deliver_keys(
 	for (path, export) in plan.exports {
 		let dir = path
 			.parent()
-			.context("missing export parent directory")?;
-		DirBuilder::new()
-			.recursive(true)
-			.mode(0o700)
-			.create(dir)?;
+			.filter(|dir| !dir.as_os_str().is_empty())
+			.unwrap_or(Path::new("."));
+		create_export_dir(dir).context("creating durable export directory")?;
 		let mut file = OpenOptions::new()
 			.write(true)
 			.create_new(true)

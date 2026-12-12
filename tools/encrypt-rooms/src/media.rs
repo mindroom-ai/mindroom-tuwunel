@@ -1,10 +1,11 @@
 use std::{
 	collections::{BTreeMap, BTreeSet},
+	fs::File,
 	pin::pin,
 	sync::LazyLock,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
 use regex::Regex;
 use ruma::{OwnedMxcUri, UserId};
@@ -14,7 +15,7 @@ use tuwunel_core::{
 	utils::{random_string, result::NotFound},
 };
 use tuwunel_database::Interfix;
-use tuwunel_service::{Services, media::MXC_LENGTH};
+use tuwunel_service::{Services, media::MXC_LENGTH, storage::GetResultPayload};
 use zeroize::Zeroizing;
 
 use crate::crypto::{EncryptedAttachment, encrypt_media_bytes};
@@ -42,17 +43,49 @@ impl MediaMigrationState {
 	}
 
 	pub async fn store(&mut self, services: &Services) -> Result<()> {
+		if self.pending.is_empty() {
+			return Ok(());
+		}
+		// Use the same provider selection as media.create, including replicas.
+		let providers: Vec<_> = services
+			.storage
+			.providers()
+			.filter(|p| services.server.config.media.writes_to(&p.name))
+			.collect();
+		ensure!(!providers.is_empty(), "no media storage providers for writes");
+		let mut directories = BTreeSet::new();
 		for (url, uploader, bytes) in self.pending.drain(..) {
+			let mxc = url.parts()?;
 			services
 				.media
-				.create(
-					&url.parts()?,
-					Some(&uploader),
-					None,
-					Some("application/octet-stream"),
-					&bytes,
-				)
+				.create(&mxc, Some(&uploader), None, Some("application/octet-stream"), &bytes)
 				.await?;
+			// Resolve the actual object name from the metadata written by Tuwunel.
+			let mut keys = pin!(services.db["mediaid_file"].keys_prefix_raw(&(&mxc, Interfix)));
+			let key = keys
+				.try_next()
+				.await?
+				.context("missing ciphertext media metadata")?;
+			let name = services.media.get_media_name_sha256(key);
+			ensure!(keys.try_next().await?.is_none(), "ambiguous ciphertext media metadata");
+			for provider in &providers {
+				let GetResultPayload::File(file, path) = provider.load(&name).await?.payload
+				else {
+					anyhow::bail!("ciphertext media is not a filesystem object");
+				};
+				file.sync_all()
+					.context("syncing ciphertext media file")?;
+				directories.insert(
+					path.parent()
+						.context("missing ciphertext media parent")?
+						.to_owned(),
+				);
+			}
+		}
+		for dir in directories {
+			File::open(dir)
+				.and_then(|dir| dir.sync_all())
+				.context("syncing ciphertext media directory")?;
 		}
 		Ok(())
 	}
@@ -244,28 +277,36 @@ pub(crate) type Overlay<'a> = BTreeMap<(&'static str, &'a [u8]), Option<&'a [u8]
 
 struct ReferenceScan<'a> {
 	services: &'a Services,
-	candidates: &'a BTreeSet<String>,
-	protected: BTreeSet<String>,
+	// Without a candidate filter, collect plaintext local MXCs from removed rows.
+	candidates: Option<&'a BTreeSet<String>>,
+	found: &'a mut BTreeSet<String>,
 	sidecars: BTreeSet<String>,
 }
 
 impl ReferenceScan<'_> {
-	fn protect(&mut self, s: &str) {
+	fn record(&mut self, s: &str) {
 		for mxc in MXC.find_iter(s).map(|m| m.as_str()) {
-			if self.candidates.contains(mxc) {
-				self.protected.insert(mxc.to_owned());
+			if self
+				.candidates
+				.map_or_else(|| local_mxc(self.services, mxc), |set| set.contains(mxc))
+			{
+				self.found.insert(mxc.to_owned());
 			}
 		}
 	}
 
 	async fn inspect(&mut self, value: &Value, depth: usize) -> Result<()> {
-		ensure!(depth <= 128, "retained media references are nested too deeply");
+		ensure!(depth <= 128, "media references are nested too deeply");
 		match value {
-			| Value::String(s) => self.protect(s),
+			| Value::String(s) => self.record(s),
 			| Value::Array(items) =>
 				for child in items {
 					Box::pin(self.inspect(child, depth + 1)).await?;
 				},
+			| Value::Object(fields)
+				if self.candidates.is_none()
+					&& value["v"] == "v2"
+					&& fields.contains_key("key") => {},
 			| Value::Object(fields) => {
 				if is_sidecar(value)
 					&& let Some(url) = value["url"].as_str()
@@ -273,12 +314,11 @@ impl ReferenceScan<'_> {
 					&& self.sidecars.insert(url.to_owned())
 				{
 					let bytes = Zeroizing::new(read_local(self.services, url).await?);
-					let content =
-						crate::preflight::json_row("retained long-text sidecar", &bytes)?;
+					let content = crate::preflight::json_row("long-text sidecar", &bytes)?;
 					Box::pin(self.inspect(&content, depth + 1)).await?;
 				}
 				for (key, child) in fields {
-					self.protect(key);
+					self.record(key);
 					Box::pin(self.inspect(child, depth + 1)).await?;
 				}
 			},
@@ -288,11 +328,28 @@ impl ReferenceScan<'_> {
 	}
 }
 
+pub(crate) async fn inventory_removed_media<'a>(
+	services: &Services,
+	removed: impl IntoIterator<Item = &'a Value>,
+	old_mxcs: &mut BTreeSet<String>,
+) -> Result<()> {
+	let mut scan = ReferenceScan {
+		services,
+		candidates: None,
+		found: old_mxcs,
+		sidecars: BTreeSet::new(),
+	};
+	for value in removed {
+		scan.inspect(value, 0).await?;
+	}
+	Ok(())
+}
+
 pub(crate) async fn plan_deletions(
 	services: &Services,
 	old_mxcs: &BTreeSet<String>,
 	overlay: Overlay<'_>,
-	protected: BTreeSet<String>,
+	mut protected: BTreeSet<String>,
 ) -> Result<MediaDeleteReport> {
 	use crate::preflight::{ORIGINALS, OUTLIERS, TIMELINE, json_row};
 	let mut report = MediaDeleteReport::default();
@@ -301,8 +358,8 @@ pub(crate) async fn plan_deletions(
 	}
 	let mut references = ReferenceScan {
 		services,
-		candidates: old_mxcs,
-		protected,
+		candidates: Some(old_mxcs),
+		found: &mut protected,
 		sidecars: BTreeSet::new(),
 	};
 	for column in [TIMELINE, ORIGINALS, OUTLIERS] {
@@ -320,7 +377,7 @@ pub(crate) async fn plan_deletions(
 		}
 	}
 	for url in old_mxcs {
-		if references.protected.contains(url) {
+		if protected.contains(url) {
 			report.retained.push(url.clone());
 			continue;
 		}

@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::{
 	crypto::{MEGOLM, MigrationIdentity, MigrationSession},
-	media::{MediaMigrationState, referenced_mxcs, rewrite_content_media},
+	media::{MediaMigrationState, rewrite_content_media},
 	preflight::{History, TIMELINE, event_id},
 };
 
@@ -46,7 +46,7 @@ pub struct RoomMigrationResult {
 	pub events: Inventory,
 	pub sessions: Vec<CohortSession>,
 	pub media: MediaMigrationState,
-	pub(crate) removed_mxcs: BTreeSet<String>,
+	pub(crate) removed_contents: Vec<Value>,
 	pub(crate) identities: BTreeMap<OwnedUserId, MigrationIdentity>,
 	pub(crate) writes: Vec<Rewrite>,
 }
@@ -195,7 +195,7 @@ pub(crate) async fn transform_room(
 		identities: BTreeMap::new(),
 		media: MediaMigrationState::default(),
 		writes: Vec::new(),
-		removed_mxcs: BTreeSet::new(),
+		removed_contents: Vec::new(),
 	};
 	let mut cohorts = BTreeMap::new();
 	let mut timeline = BTreeMap::<&ruma::EventId, &crate::preflight::Row>::new();
@@ -352,17 +352,12 @@ pub(crate) async fn transform_room(
 			}
 		} else if plaintext(&value) {
 			ensure!(!auth.contains(id), "non-state outlier {id} is an authorization dependency");
-			if let Some(original) = timeline.get::<ruma::EventId>(id) {
+			let replacement = if let Some(original) = timeline.get::<ruma::EventId>(id) {
 				ensure!(
 					original.pdu.sender == row.pdu.sender && original.pdu.state_key.is_none(),
 					"ambiguous outlier/timeline pair {id}"
 				);
-				if let Some(replacement) = encrypted.get(id) {
-					value["type"] = json!(ENCRYPTED);
-					value["content"] = replacement["content"].clone();
-				} else {
-					value["content"] = json!({});
-				}
+				encrypted.get(id)
 			} else {
 				ensure!(
 					!dependencies.contains::<ruma::EventId>(id)
@@ -373,13 +368,15 @@ pub(crate) async fn transform_room(
 							.is_none(),
 					"ambiguous dependency on non-timeline outlier {id}"
 				);
-				value["content"] = json!({});
-			}
-			if value["content"]
-				.as_object()
-				.is_some_and(serde_json::Map::is_empty)
-			{
-				referenced_mxcs(&row.value["content"], &mut result.removed_mxcs);
+				None
+			};
+			if let Some(replacement) = replacement {
+				value["type"] = json!(ENCRYPTED);
+				value["content"] = replacement["content"].clone();
+			} else {
+				result
+					.removed_contents
+					.push(std::mem::replace(&mut value["content"], json!({})));
 			}
 			dirty = true;
 			result.events.outliers_scrubbed += 1;

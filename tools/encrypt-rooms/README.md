@@ -39,18 +39,20 @@ cargo build --release --locked
    historical state snapshots are also refused: current membership is not an
    adequate substitute when distributing historical keys.
 4. Apply using the same selection. Add export options to preflight/dry-run too
-   if any joined member needs exports. The passphrase file is read as UTF-8,
-   with trailing line endings removed; protect it separately from the exports.
+   if any joined member needs exports. Use a nonempty ASCII passphrase so
+   exports work with matrix-nio's standard string-passphrase import. Trailing
+   line endings are removed. Protect the passphrase file separately from the
+   exports.
 
    ```sh
    tuwunel-encrypt-rooms --config clone.toml --room '!room:example.com' migrate \
      --apply --export-keys-dir room-keys --export-passphrase-file passphrase.txt
    ```
 
-   The apply builds its complete plan before writing. It stores keys and new
-   media before committing the PDU and scrub batch, so the database does not
-   publish rewritten history without storage and keys. Files and key delivery
-   are not part of the PDU transaction. If apply is interrupted or fails,
+   The apply builds its complete plan before writing. It durably stores keys
+   and new media before committing the PDU and scrub batch, so the database
+   does not publish rewritten history without storage and keys. Files and key
+   delivery are not part of the PDU transaction. If apply is interrupted or fails,
    **restore the database and media from the same snapshot**, set aside any
    generated exports, and retry from the restored copy. Do not attempt to
    resume a failed run on production. Plan memory scales with selected history
@@ -90,8 +92,9 @@ cargo build --release --locked
   or inline MXCs in custom fields are reported, not fetched or rewritten.
 - `--delete-unreferenced-media` is opt-in. The tool checks retained events,
   originals and plaintext sidecars before removing old local media and its
-  variants. It cannot see references inside already encrypted events, remote
-  caches, or arbitrary files. Review warnings and shared references first.
+  variants, including media found in sidecars of scrubbed originals. It cannot
+  see references inside already encrypted events, remote caches, or arbitrary
+  files. Review warnings and shared references first.
 - Apply requests exhaustive compaction of touched RocksDB columns by default.
   Use `--compact=false` to skip that operation. Compaction isn't a guarantee of
   secure erasure: RocksDB WALs, snapshots, filesystem free space, backups,

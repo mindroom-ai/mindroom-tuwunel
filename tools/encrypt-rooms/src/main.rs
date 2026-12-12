@@ -65,6 +65,7 @@ struct PlanArgs {
 	no_key_backup: bool,
 	#[arg(long, requires = "export_passphrase_file")]
 	export_keys_dir: Option<PathBuf>,
+	/// File containing an ASCII export passphrase (trailing line endings ignored).
 	#[arg(long, requires = "export_keys_dir")]
 	export_passphrase_file: Option<PathBuf>,
 }

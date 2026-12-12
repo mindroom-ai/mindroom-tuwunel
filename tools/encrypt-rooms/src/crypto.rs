@@ -233,11 +233,22 @@ fn derive(passphrase: &str, salt: &[u8], rounds: u32) -> Result<Zeroizing<[u8; 6
 	Ok(key)
 }
 
+pub(crate) fn validate_export_passphrase(passphrase: &str) -> Result<()> {
+	ensure!(!passphrase.is_empty(), "empty export passphrase");
+	// matrix-nio encodes string passphrases as Latin-1, not UTF-8.
+	ensure!(
+		passphrase.is_ascii(),
+		"export passphrase must be ASCII for client compatibility"
+	);
+	Ok(())
+}
+
 pub fn encrypt_room_key_export(
 	sessions: &[ExportedKeyEntry],
 	passphrase: &str,
 	rounds: u32,
 ) -> Result<String> {
+	validate_export_passphrase(passphrase)?;
 	let salt = rand::random::<[u8; 16]>();
 	let mut iv = rand::random::<[u8; 16]>();
 	iv[8] &= 0x7F;
@@ -343,6 +354,14 @@ mod tests {
 		let tampered = format!("{HEADER}\n{}\n{FOOTER}", B64.encode(bytes));
 		assert!(decrypt_room_key_export(&tampered, "example passphrase").is_err());
 		Ok(())
+	}
+
+	#[test]
+	fn room_key_export_rejects_passphrases_incompatible_with_nio() {
+		for passphrase in ["café", "example 🌱"] {
+			let err = encrypt_room_key_export(&[], passphrase, 100).unwrap_err();
+			assert!(err.to_string().contains("must be ASCII"));
+		}
 	}
 
 	#[test]

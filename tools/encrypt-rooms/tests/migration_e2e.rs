@@ -47,15 +47,23 @@ struct Fixture {
 }
 
 impl Fixture {
-	async fn new() -> Result<Self> {
+	async fn new() -> Result<Self> { Self::with_media_replica(false).await }
+
+	async fn with_media_replica(replica: bool) -> Result<Self> {
 		let dir = tempfile::tempdir()?;
-		let config = Config::new(
-			&Figment::new()
-				.merge(("server_name", "example.com"))
-				.merge(("database_path", dir.path().to_str().unwrap()))
-				.merge(("federation.enable", false))
-				.merge(("database_migrations", false)),
-		)?;
+		let mut config = Figment::new()
+			.merge(("server_name", "example.com"))
+			.merge(("database_path", dir.path().to_str().unwrap()))
+			.merge(("federation.enable", false))
+			.merge(("database_migrations", false));
+		if replica {
+			let path = dir.path().join("replica");
+			fs::create_dir(&path)?;
+			config = config
+				.merge(("storage_provider.replica.local.base_path", path))
+				.merge(("media.storage_providers", ["media", "replica"]));
+		}
+		let config = Config::new(&config)?;
 		let runtime = Handle::current();
 		let logging = Logging {
 			subscriber: Arc::new(NoSubscriber::new()),
@@ -332,7 +340,27 @@ async fn full_room_migration_and_verify() -> Result<()> {
 	assert!(s.db["threadrootid_titlecounts"].count().await > 0);
 	assert!(s.db["tokenids"].count().await > 0);
 
-	let dir = f.dir.path().join("exports");
+	let dir = f.dir.path().join("private/exports");
+	// Reject passphrases stock matrix-nio would not be able to import, before
+	// changing history or producing files. The ASCII retry is imported below.
+	for passphrase in ["café", "example 🌱"] {
+		let err = migrate(s, &[room().to_owned()], &MigrationOptions {
+			apply: true,
+			delete_unreferenced_media: true,
+			delivery: DeliveryOptions {
+				export: Some((&dir, passphrase)),
+				..exports(&dir)
+			},
+			..MigrationOptions::default()
+		})
+		.await
+		.err()
+		.expect("must reject incompatible passphrase");
+		assert!(err.to_string().contains("must be ASCII"));
+		assert!(!dir.exists());
+		assert_eq!(f.stored(&root).await?, root_before);
+		assert!(variant_path.exists());
+	}
 	let report = migrate(s, &[room().to_owned()], &MigrationOptions {
 		apply: true,
 		delete_unreferenced_media: true,
@@ -450,6 +478,155 @@ async fn full_room_migration_and_verify() -> Result<()> {
 	let sidecar: Value = serde_json::from_slice(&bytes)?;
 	assert!(sidecar["custom"].get("url").is_none());
 	assert_eq!(decrypt_file(&f, sidecar["custom"]["file"].clone()).await?, b"nested object");
+	Ok(())
+}
+
+#[tokio::test]
+async fn removes_media_in_scrubbed_sidecars_unless_retained_elsewhere() -> Result<()> {
+	async fn sidecar(f: &Fixture, name: &str, content: Value) -> Result<Value> {
+		let url = f
+			.media(name, &serde_json::to_vec(&content)?)
+			.await?;
+		Ok(json!({"msgtype":"m.notice", "body":"sidecar preview", "url":url,
+			"io.mindroom.long_text":{"version":2,"encoding":"matrix_event_content_json"}}))
+	}
+
+	let f = Fixture::new().await?;
+	let s = &f.services;
+	f.room(room(), false).await?;
+	f.room(other(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let image = f
+		.media("unique", b"only in a redaction original")
+		.await?;
+	let shared = f
+		.media("shared", b"also in a retained sidecar")
+		.await?;
+	let nested =
+		sidecar(&f, "nested", json!({"url":image, "info":{"thumbnail_url":shared}})).await?;
+	let original = sidecar(&f, "original", json!({"nested":nested})).await?;
+	let id = f
+		.append(room(), alice(), "m.room.message", None, original.clone())
+		.await?;
+	let mut row = f.stored(&id).await?;
+	s.db["eventid_originalpdu"].insert(&id, serde_json::to_vec(&row)?);
+	row["content"] = json!({});
+	f.patch(&id, &row).await?;
+
+	let retained = sidecar(&f, "retained", json!({"url":shared})).await?;
+	f.append(other(), alice(), "m.room.message", None, retained)
+		.await?;
+	let orphan_image = f
+		.media("orphan_image", b"only in a scrubbed outlier")
+		.await?;
+	let orphan = sidecar(&f, "orphan", json!({"url":orphan_image})).await?;
+	row["event_id"] = json!("$orphan");
+	row["content"] = orphan.clone();
+	s.db["eventid_outlierpdu"].insert("$orphan", serde_json::to_vec(&row)?);
+
+	let mut opts = MigrationOptions {
+		delete_unreferenced_media: true,
+		compact: false,
+		..MigrationOptions::default()
+	};
+	let rooms = [room().to_owned()];
+	let dry_run = migrate(s, &rooms, &opts).await?;
+	assert!(dry_run.media.deleted.is_empty());
+	assert!(dry_run.media.eligible.contains(&image));
+	assert_eq!(dry_run.media.retained, std::slice::from_ref(&shared));
+	opts.apply = true;
+	let report = migrate(s, &rooms, &opts).await?;
+	for url in [
+		&image,
+		nested["url"].as_str().unwrap(),
+		original["url"].as_str().unwrap(),
+		&orphan_image,
+		orphan["url"].as_str().unwrap(),
+	] {
+		assert!(
+			report
+				.media
+				.deleted
+				.iter()
+				.any(|deleted| deleted == url),
+			"not deleted: {url}"
+		);
+		assert!(
+			s.media
+				.get_stored(&OwnedMxcUri::from(url).parts()?)
+				.await
+				.is_err()
+		);
+	}
+	assert_eq!(report.media.retained, std::slice::from_ref(&shared));
+	assert_eq!(
+		s.media
+			.get_stored(&OwnedMxcUri::from(shared).parts()?)
+			.await?
+			.content,
+		b"also in a retained sidecar"
+	);
+	Ok(())
+}
+
+#[tokio::test]
+async fn failed_directory_durability_leaves_pdus_and_plaintext_media_intact() -> Result<()> {
+	for block_export_parent in [true, false] {
+		let f = Fixture::with_media_replica(true).await?;
+		let s = &f.services;
+		f.room(room(), false).await?;
+		f.encryption(room(), MEGOLM).await?;
+		let plaintext = b"original attachment";
+		let image = f.media("image", plaintext).await?;
+		let event = f
+			.append(
+				room(),
+				alice(),
+				"m.room.message",
+				None,
+				json!({"msgtype":"m.image", "body":"image", "url":image}),
+			)
+			.await?;
+		let original = f.stored(&event).await?;
+		let export_parent = f.dir.path().join("private");
+		fs::create_dir(&export_parent)?;
+		let dir = export_parent.join("exports");
+		let (denied, expected) = if block_export_parent {
+			(export_parent, "creating durable export directory")
+		} else {
+			(f.dir.path().join("replica"), "syncing ciphertext media directory")
+		};
+
+		// Creating files still works, but opening the directory for fsync does
+		// not. Privileged test runners can bypass this permission check.
+		let permissions = fs::metadata(&denied)?.permissions();
+		fs::set_permissions(&denied, fs::Permissions::from_mode(0o300))?;
+		if fs::File::open(&denied).is_ok() {
+			fs::set_permissions(&denied, permissions)?;
+			return Ok(());
+		}
+		let result = migrate(s, &[room().to_owned()], &MigrationOptions {
+			apply: true,
+			compact: false,
+			delete_unreferenced_media: true,
+			delivery: exports(&dir),
+			..MigrationOptions::default()
+		})
+		.await;
+		fs::set_permissions(&denied, permissions)?;
+		let err = result
+			.err()
+			.unwrap_or_else(|| panic!("must fail at {expected}"));
+		assert!(err.to_string().contains(expected), "{err:#}");
+		assert_eq!(f.stored(&event).await?, original);
+		assert_eq!(
+			s.media
+				.get_stored(&OwnedMxcUri::from(image.as_str()).parts()?)
+				.await?
+				.content,
+			plaintext
+		);
+	}
 	Ok(())
 }
 

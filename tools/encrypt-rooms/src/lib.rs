@@ -29,8 +29,8 @@ pub mod verify;
 
 use delivery::{DeliveryOptions, DeliveryReport, deliver_keys, plan_delivery};
 use media::{
-	MediaDeleteReport, Overlay, delete_unreferenced_media, local_mxc, plan_deletions,
-	referenced_mxcs,
+	MediaDeleteReport, Overlay, delete_unreferenced_media, inventory_removed_media,
+	plan_deletions,
 };
 use preflight::{
 	History, MemberReadiness, PreflightSummary, RoomPreflightReport, joined_members,
@@ -262,29 +262,37 @@ pub async fn migrate(
 	scrub::scrub_room(services, histories.values(), &mut txn, &mut touched).await?;
 	let mut old_mxcs = BTreeSet::new();
 	let mut protected = BTreeSet::new();
-	for room in &mut rooms {
+	for room in &rooms {
 		for change in &room.writes {
 			txn.insert_raw(&services.db[change.column], &change.key, &change.bytes);
 			touched.insert(change.column);
 		}
 		old_mxcs.extend(room.media.replaced_mxcs());
-		old_mxcs.append(&mut room.removed_mxcs);
 		protected.extend(room.media.inline_mxc_warnings.iter().cloned());
 	}
 	let media = if opts.delete_unreferenced_media {
 		let mut overlay = Overlay::new();
-		for history in histories.values() {
-			for original in &history.originals {
-				overlay.insert((original.column, &original.key), None);
-				referenced_mxcs(&original.value, &mut old_mxcs);
-			}
+		let originals = histories
+			.values()
+			.flat_map(|history| &history.originals);
+		inventory_removed_media(
+			services,
+			originals.clone().map(|row| &row.value).chain(
+				rooms
+					.iter()
+					.flat_map(|room| &room.removed_contents),
+			),
+			&mut old_mxcs,
+		)
+		.await?;
+		for original in originals {
+			overlay.insert((original.column, &original.key), None);
 		}
 		for room in &rooms {
 			for change in &room.writes {
 				overlay.insert((change.column, &change.key), Some(&change.bytes));
 			}
 		}
-		old_mxcs.retain(|url| local_mxc(services, url));
 		plan_deletions(services, &old_mxcs, overlay, protected).await?
 	} else {
 		MediaDeleteReport::default()
@@ -301,7 +309,7 @@ pub async fn migrate(
 	}
 
 	// All validation and ciphertext construction finished before any write.
-	// Write blobs and keys first: a failure must not publish unreadable history.
+	// Write and sync blobs and keys first: a failure must not publish unreadable history.
 	// The history and auxiliary deletes are committed together, then old files
 	// can be removed without leaving a live event pointing at an absent blob.
 	deliver_keys(services, delivery, &mut touched).await?;
