@@ -1448,6 +1448,20 @@ Behavior:
   Turn the option on only after MindRoom backends with audience support (mindroom-ai/mindroom#2775) and MindRoom Chat clients that send audiences, including the iOS app (mindroom-ai/mindroom-chat#442), are live.
   Turning it off again restores upstream behavior, including for tokens issued bound.
 
+### Hourly cleanup removes unused expired OpenID tokens
+
+The retention worker sweeps unused expired OpenID rows hourly, independently
+of redaction retention and audience binding. Each tick bounds the scan and
+deletes in batches, resuming from an in-memory cursor. Rows expire only when
+their timestamp is strictly earlier than the sweep time; both the unbound and
+`0xFF` audience-bound formats are unchanged. Rows shorter than the timestamp
+are left untouched, and read-only databases are skipped. No config or schema
+change is needed. RocksDB reclaims disk space asynchronously through compaction.
+
+Files: `src/service/users/{mod.rs,openid_sweep.rs}` (including sweep tests),
+`src/service/rooms/retention/mod.rs`, `src/service/test_utils.rs`, and
+`src/database/map/watch.rs` (watcher traces no longer record storage keys).
+
 ### OpenID userinfo can confirm room membership
 
 Files: `src/api/federation/{openid.rs,routes.rs}`; test in

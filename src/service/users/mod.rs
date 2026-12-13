@@ -5,6 +5,7 @@ pub mod device;
 mod invite_filter;
 mod keys;
 mod ldap;
+mod openid_sweep;
 mod register;
 mod registration_invites;
 mod server_user;
@@ -15,6 +16,7 @@ mod tests;
 use std::{future::ready, sync::Arc};
 
 use futures::{Stream, StreamExt, TryFutureExt};
+pub(crate) use openid_sweep::OpenIdSweepCursor;
 use ruma::{
 	MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, UserId,
 	api::client::filter::FilterDefinition,

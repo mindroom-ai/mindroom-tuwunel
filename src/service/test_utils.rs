@@ -60,6 +60,18 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
+	/// Opens a read-only checkpoint with all the original columns and rows.
+	pub(crate) async fn read_only_checkpoint(&self) -> Result<Self> {
+		let path = self
+			.services
+			.server
+			.config
+			.database_path
+			.join("read-only");
+		self.services.db.engine.checkpoint(&path, 0)?;
+		build(Figment::new().merge(("rocksdb.read_only", true)), &path).await
+	}
+
 	/// Opens a checkpoint after dropping a column to model a pre-upgrade database.
 	pub(crate) async fn read_only_without_column(&self, column: &str) -> Result<Self> {
 		use rust_rocksdb::{DB, Options};

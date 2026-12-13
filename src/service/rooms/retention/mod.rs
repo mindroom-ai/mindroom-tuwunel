@@ -43,6 +43,7 @@ impl crate::Service for Service {
 	}
 
 	async fn worker(self: Arc<Self>) -> Result {
+		let mut openid_cursor = crate::users::OpenIdSweepCursor::default();
 		loop {
 			let retention_seconds = self
 				.services
@@ -76,6 +77,18 @@ impl crate::Service for Service {
 			let expired = self.services.sticky.sweep().await;
 
 			debug!(?expired, "Swept expired sticky event index rows");
+
+			let openid = self
+				.services
+				.users
+				.sweep_expired_openid_tokens(&mut openid_cursor)
+				.await;
+			debug!(
+				examined = openid.examined,
+				deleted = openid.deleted,
+				skipped_short = openid.skipped_short,
+				"Swept expired OpenID token rows"
+			);
 
 			tokio::select! {
 				() = tokio::time::sleep(Duration::from_hours(1)) => {},
