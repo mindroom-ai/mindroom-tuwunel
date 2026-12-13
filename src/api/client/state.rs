@@ -85,10 +85,11 @@ pub(crate) async fn get_state_events_route(
 		return Err!(Request(Forbidden("You don't have permission to view the room state.")));
 	}
 
-	let encrypted = services
-		.state_accessor
-		.is_encrypted_room(&body.room_id)
-		.await;
+	let encrypted = filter.is_none()
+		&& services
+			.state_accessor
+			.is_encrypted_room(&body.room_id)
+			.await;
 
 	let shortstatehash = services
 		.state_accessor
@@ -106,7 +107,6 @@ pub(crate) async fn get_state_events_route(
 			sender_user,
 			&body.room_id,
 			shortstatehash,
-			encrypted,
 			&filter,
 		)
 		.await

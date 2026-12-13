@@ -1497,7 +1497,9 @@ snapshot boundary is the single visible state hash selected for the request:
 classification and event selection use only that hash's reconstructed diff
 chain, even if the room advances. This is not a database-wide transaction or
 a freeze of read-time visibility and formatting lookups; in particular,
-`unsigned.membership` still uses the room's current encryption flag.
+`unsigned.membership` still uses the room's current encryption flag. That
+lookup uses checked reads for formatting and stays best effort; it is not
+needed for an empty response.
 
 For a non-empty filter, completeness checks cover the snapshot diff chain,
 all reverse state-key rows and conflicting slots, and the selected events'
@@ -1505,10 +1507,15 @@ reverse event-ID rows, timeline positions, PDU storage and full JSON, and
 PDU event ID, room ID, type and state key. A positioned event must have its
 accepted PDU; an outlier cannot mask a broken position or a missing accepted
 row. A failure in this scope returns HTTP 500 instead of a partial array.
-The `[]` case only checks the diff chain after choosing the visible snapshot.
-Classification does not cross-check forward state-key mappings, and PDU
-hydration only reads selected slots. Damage confined to unselected event-ID
-or PDU rows is outside the completeness guarantee.
+After choosing the visible snapshot, `[]` only checks the diff chain.
+Reconstruction detects malformed diff encoding, missing layers and cycles;
+it does not verify that structurally valid diffs describe the original
+snapshot. The offline integrity checker separately detects overlapping
+add/remove entries.
+
+Classification does not cross-check forward state-key mappings, and strict
+PDU hydration only reads selected slots. Damage confined to unselected
+event-ID or PDU rows is outside the completeness guarantee.
 
 ### Custom ephemeral room events reach the syncs that opt in
 

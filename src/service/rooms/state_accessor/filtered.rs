@@ -1,7 +1,7 @@
 use std::{collections::HashSet, str::from_utf8, sync::Arc};
 
 use futures::{TryStreamExt, stream};
-use ruma::{EventId, RoomId};
+use ruma::{EventId, RoomId, events::StateEventType};
 use tuwunel_core::{Err, Result, err, implement, utils::stream::BroadbandExt};
 use tuwunel_database::{Get, Handle, Map, SEP};
 use tuwunel_matrix::{Event, Pdu};
@@ -63,6 +63,23 @@ impl StateTypeFilter {
 				.iter()
 				.any(|pattern| type_matches(pattern, event_type))
 	}
+}
+
+/// Checks for a readable encryption event in current state, without trusting stored rows.
+///
+/// Like `is_encrypted_room`, this is best effort. It gates response formatting,
+/// including for departure snapshots, and does not replace selected PDU checks.
+#[implement(super::Service)]
+pub async fn is_encrypted_room_checked(&self, room_id: &RoomId) -> bool {
+	let Ok(Mapped::Event(id)) = self
+		.room_state_get_id_checked(room_id, &StateEventType::RoomEncryption, "")
+		.await
+	else {
+		return false;
+	};
+
+	let pdu = self.services.timeline.get_checked::<Pdu>(&id);
+	matches!(pdu.await, Ok(Mapped::Event(_)))
 }
 
 /// Reads every selected PDU from one checked state snapshot, or fails the entire read.

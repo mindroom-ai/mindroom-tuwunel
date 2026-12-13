@@ -15,6 +15,7 @@ mod support;
 use fixture::{Client, router, types_query};
 use support::Harness;
 
+const ENCRYPTION: &str = "m.room.encryption";
 const SELECTED: &str = "com.example.selected";
 const SKIPPED: &str = "com.example.skipped";
 const KEY: &str = "slot";
@@ -24,7 +25,7 @@ fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
 	Harness::new("filtered-state-faults", [])?.with_services(async |services| {
 		let (router, _guard) = router(&services);
 		let owner = Client::new(&router, &services, "owner").await?;
-		let room = owner.create_room(false).await?;
+		let room = owner.create_room(true).await?;
 		let selected = owner
 			.put_state(&room, SELECTED, KEY, json!({"value": 1}))
 			.await;
@@ -38,6 +39,7 @@ fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
 		let (status, baseline) = owner.get_state(&room, &skipped).await;
 		assert_eq!(status, StatusCode::OK, "{baseline}");
 		assert_eq!(baseline.as_array().expect("state array").len(), 1);
+		assert_eq!(baseline[0]["unsigned"]["membership"], "join");
 		let (status, selected_baseline) = owner.get_state(&room, &selected).await;
 		assert_eq!(status, StatusCode::OK, "{selected_baseline}");
 		assert_eq!(
@@ -55,12 +57,37 @@ fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
 		let snapshot =
 			Row::read(&services, "shortstatehash_statediff", statehash.to_be_bytes()).await?;
 		let request = (&owner, room.as_ref());
+		// Room creation and the healthy reads above can warm the unchecked state cache.
+		services
+			.state_compressor
+			.stateinfo_cache
+			.lock()
+			.expect("state cache lock")
+			.clear();
 		snapshot
-			.check(&services, request, &[None, Some(b"bad")], &[
-				(&selected, None),
-				(&empty, None),
-			])
+			.check(
+				&services,
+				request,
+				&[Some(b"bad"), None, Some(&statehash.to_be_bytes())],
+				&[(&empty, None), (&selected, None)],
+			)
 			.await;
+
+		let encryption = types_query(&[ENCRYPTION]);
+		let (status, body) = owner.get_state(&room, &encryption).await;
+		assert_eq!(status, StatusCode::OK, "{body}");
+		let encryption_id = body[0]["event_id"].as_str().expect("encryption event ID");
+		let encryption_id = EventId::parse(encryption_id)?;
+		let encryption_position =
+			Row::read(&services, "eventid_pduid", encryption_id.as_bytes()).await?;
+		encryption_position.write(&services, Some(b"bad"));
+		assert_read(request, &encryption, None, "selected encryption position").await;
+		assert_read(request, &empty, Some(&json!([])), "unselected encryption position").await;
+		let (status, body) = owner.get_state(&room, &skipped).await;
+		assert_eq!(status, StatusCode::OK, "{body}");
+		assert_eq!(body[0]["event_id"], baseline[0]["event_id"]);
+		assert!(body[0]["unsigned"].get("membership").is_none(), "{body}");
+		encryption_position.write(&services, Some(&encryption_position.original));
 
 		let state_key = services
 			.short
