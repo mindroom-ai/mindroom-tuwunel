@@ -2,19 +2,42 @@ mod common;
 
 use anyhow::Result;
 use common::{
-	Fixture, PASSPHRASE, alice, decrypt_event, decrypt_file, exports, room, verify_export_cli,
+	Fixture, PASSPHRASE, alice, decrypt_event, decrypt_file, exports, other, room,
+	verify_export_cli,
 };
 use ruma::OwnedMxcUri;
 use serde_json::{Value, json};
 use tuwunel_encrypt_rooms::{
 	MigrationOptions,
-	crypto::{MEGOLM, encrypt_media_bytes},
+	crypto::{EncryptedAttachment, MEGOLM, encrypt_media_bytes},
 	delivery::export_path,
 	migrate, run_preflight,
 	verify::verify_rooms,
 };
 use tuwunel_matrix::pdu::MAX_PDU_BYTES;
 use vodozemac::megolm::MegolmMessage;
+
+async fn encrypted_media(f: &Fixture, id: &str, plaintext: &[u8]) -> Result<EncryptedAttachment> {
+	let url = format!("mxc://example.com/{id}");
+	let (ciphertext, file) = encrypt_media_bytes(plaintext, &url);
+	let mxc = OwnedMxcUri::from(url);
+	f.services
+		.media
+		.create(
+			&mxc.parts()?,
+			Some(alice()),
+			None,
+			Some("application/octet-stream"),
+			&ciphertext,
+		)
+		.await?;
+	Ok(file)
+}
+
+fn encrypted_preview(body: &str, file: &EncryptedAttachment) -> Value {
+	json!({"msgtype":"m.file", "body":body, "file":file,
+		"io.mindroom.long_text":{"version":2,"encoding":"matrix_event_content_json"}})
+}
 
 #[tokio::test]
 async fn oversized_messages_migrate_losslessly_with_contiguous_ratchet() -> Result<()> {
@@ -272,20 +295,9 @@ async fn mirrored_encrypted_descriptors_survive_media_cleanup() -> Result<()> {
 		} else {
 			text
 		};
-		let url = format!("mxc://example.com/{id}");
 		let plaintext = serde_json::to_vec(&original)?;
-		let (ciphertext, file) = encrypt_media_bytes(&plaintext, &url);
-		let mxc = OwnedMxcUri::from(url.as_str());
-		f.services
-			.media
-			.create(
-				&mxc.parts()?,
-				Some(alice()),
-				None,
-				Some("application/octet-stream"),
-				&ciphertext,
-			)
-			.await?;
+		let file = encrypted_media(&f, id, &plaintext).await?;
+		let url = file.url.clone();
 		// A second event references the same blob as plaintext media, so the
 		// old URL becomes a deletion candidate independently of file/info.
 		f.append(
@@ -355,6 +367,89 @@ async fn mirrored_encrypted_descriptors_survive_media_cleanup() -> Result<()> {
 		let bytes = decrypt_file(&f, preview["file"].clone()).await?;
 		assert_eq!(serde_json::from_slice::<Value>(&bytes)?, original);
 	}
+	Ok(())
+}
+
+#[tokio::test]
+async fn retained_encrypted_sidecar_payloads_protect_media_from_cleanup() -> Result<()> {
+	let f = Fixture::new().await?;
+	f.room(room(), false).await?;
+	f.room(other(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let image = f.media("inline_image", b"inline image").await?;
+	let shared = f.media("shared_image", b"shared image").await?;
+	let unused = f.media("unused_image", b"unused image").await?;
+	let descriptor = encrypted_media(&f, "attachment", b"ordinary attachment").await?;
+	let body = "x".repeat(52_000);
+	let payload = json!({"msgtype":"m.text", "body":body, "format":"org.matrix.custom.html",
+		"formatted_body":format!("<p>{body}</p><img src=\"{image}\">"),
+		"file":descriptor, "info":descriptor});
+	let sidecar = encrypted_media(&f, "sidecar", &serde_json::to_vec(&payload)?).await?;
+	let preview = encrypted_preview(&body, &sidecar);
+	let event = f
+		.append(room(), alice(), "m.room.message", None, preview)
+		.await?;
+
+	// The other room's compact preview only exposes the outer descriptor.
+	let nested = json!({"msgtype":"m.image", "body":"shared", "url":shared});
+	let nested = encrypted_media(&f, "nested_sidecar", &serde_json::to_vec(&nested)?).await?;
+	let other_payload = json!({"msgtype":"m.text", "body":"other",
+		"nested":[encrypted_preview("nested", &nested)]});
+	let outer =
+		encrypted_media(&f, "other_sidecar", &serde_json::to_vec(&other_payload)?).await?;
+	let preview = encrypted_preview("other preview", &outer);
+	let untouched = f
+		.append(other(), alice(), "m.room.message", None, preview)
+		.await?;
+
+	// Make even the existing ciphertext blobs deletion candidates via
+	// independent plaintext references in the room selected for migration.
+	for url in [&image, &shared, &unused, &descriptor.url, &sidecar.url] {
+		let content = json!({"msgtype":"m.image", "body":"image", "url":url});
+		f.append(room(), alice(), "m.room.message", None, content)
+			.await?;
+	}
+	let dir = f.dir.path().join("exports");
+	let report = migrate(&f.services, &[room().to_owned()], &MigrationOptions {
+		apply: true,
+		compact: false,
+		delete_unreferenced_media: true,
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	})
+	.await?;
+	assert_eq!(report.media.deleted, std::slice::from_ref(&unused));
+	for url in [&image, &shared, &descriptor.url, &sidecar.url] {
+		assert!(report.media.retained.contains(url), "did not retain {url}");
+	}
+	for (url, bytes) in [(image, b"inline image".as_slice()), (shared, b"shared image")] {
+		let mxc = OwnedMxcUri::from(url);
+		assert_eq!(
+			f.services
+				.media
+				.get_stored(&mxc.parts()?)
+				.await?
+				.content,
+			bytes
+		);
+	}
+	let mxc = OwnedMxcUri::from(unused);
+	assert!(
+		f.services
+			.media
+			.get_stored(&mxc.parts()?)
+			.await
+			.is_err()
+	);
+	assert_eq!(f.stored(&untouched).await?["type"], "m.room.message");
+
+	let event = decrypt_event(&f, &event, &dir).await?;
+	let preview = &event["content"];
+	assert!(preview["body"].as_str().unwrap().len() < 5000);
+	assert_eq!(preview["file"], serde_json::to_value(sidecar)?);
+	let plaintext = decrypt_file(&f, preview["file"].clone()).await?;
+	assert_eq!(serde_json::from_slice::<Value>(&plaintext)?, payload);
+	assert_eq!(decrypt_file(&f, payload["file"].clone()).await?, b"ordinary attachment");
 	Ok(())
 }
 
@@ -436,5 +531,46 @@ async fn unreadable_encrypted_sidecar_blocks_preview_shrinking() -> Result<()> {
 		assert_eq!(f.stored(&event).await?, row);
 		assert!(!dir.exists());
 	}
+	Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_short_encrypted_sidecar_blocks_only_cleanup() -> Result<()> {
+	let f = Fixture::new().await?;
+	f.room(room(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let image = f.media("image", b"image").await?;
+	let content = json!({"msgtype":"m.image", "body":"image", "url":image});
+	let image_event = f
+		.append(room(), alice(), "m.room.message", None, content)
+		.await?;
+	let (_, file) = encrypt_media_bytes(b"{}", "mxc://example.com/missing");
+	let preview = encrypted_preview("short preview", &file);
+	let event = f
+		.append(room(), alice(), "m.room.message", None, preview.clone())
+		.await?;
+	let dir = f.dir.path().join("exports");
+	let rooms = [room().to_owned()];
+	let mut opts = MigrationOptions {
+		compact: false,
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	};
+	run_preflight(&f.services, &rooms, &opts).await?;
+	opts.delete_unreferenced_media = true;
+	for apply in [false, true] {
+		opts.apply = apply;
+		let err = migrate(&f.services, &rooms, &opts)
+			.await
+			.err()
+			.expect("cleanup must fail closed");
+		assert!(format!("{err:#}").contains("no stored local original"), "{err:#}");
+		assert_eq!(f.stored(&image_event).await?["content"]["url"], image);
+		assert_eq!(f.stored(&event).await?["content"], preview);
+		assert!(!dir.exists());
+	}
+	opts.delete_unreferenced_media = false;
+	migrate(&f.services, &rooms, &opts).await?;
+	assert_eq!(decrypt_event(&f, &event, &dir).await?["content"], preview);
 	Ok(())
 }

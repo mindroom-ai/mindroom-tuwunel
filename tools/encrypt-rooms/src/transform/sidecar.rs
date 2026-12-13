@@ -2,15 +2,14 @@ use anyhow::{Context, Result, ensure};
 use ruma::{EventId, OwnedMxcUri};
 use serde_json::{Value, json};
 use tuwunel_service::Services;
-use zeroize::Zeroizing;
 
 use super::{
 	NEW_CONTENT, RELATION, mindroom_key,
 	pdu::{VISIBLE_FLAGS, VISIBLE_STRINGS},
 };
 use crate::{
-	crypto::{EncryptedAttachment, decrypt_media_bytes},
-	media::{LONG_TEXT, MediaMigrationState, is_sidecar, parse_sidecar, read_local},
+	crypto::EncryptedAttachment,
+	media::{LONG_TEXT, MediaMigrationState, is_sidecar, read_encrypted_sidecar},
 };
 
 const CONTINUATION: &str = "\n\n[Message continues in attached file]";
@@ -167,10 +166,7 @@ impl SidecarRef {
 		// A replacement from a plaintext MXC was already parsed during media
 		// planning. Its new MXC does not exist on disk yet, even during apply.
 		if !media.new_mxcs().contains(&attachment.url) {
-			let ciphertext = read_local(services, &attachment.url).await?;
-			let plaintext = Zeroizing::new(decrypt_media_bytes(&ciphertext, attachment)?);
-			drop(ciphertext);
-			parse_sidecar(&plaintext, &attachment.url)?;
+			read_encrypted_sidecar(services, attachment).await?;
 		}
 		Ok(())
 	}

@@ -276,7 +276,10 @@ pub async fn migrate(
 			protected.extend(room.media.inline_mxc_warnings.iter().cloned());
 			protected.extend(room.media.retained_encrypted_mxcs.iter().cloned());
 		}
-		plan_deletions(services, &old_mxcs, overlay, protected).await?
+		let retained_sidecars = rooms
+			.iter()
+			.flat_map(|room| room.media.retained_encrypted_sidecars());
+		plan_deletions(services, &old_mxcs, overlay, protected, retained_sidecars).await?
 	} else {
 		MediaDeleteReport::default()
 	};

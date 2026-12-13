@@ -112,10 +112,11 @@ cargo build --release --locked
   Existing encrypted file descriptors are preserved, including copies under
   `info`; their local MXCs are protected from media deletion.
 - `--delete-unreferenced-media` is opt-in. The tool checks retained events,
-  originals, pending and finalised delayed events, and plaintext sidecars
-  before removing old local media and its variants. It also preserves media
-  referenced outside PDUs by user avatars and profiles, room account data, URL
-  previews, the space hierarchy, and cached membership state
+  originals, pending and finalised delayed events, and local plaintext and
+  encrypted long-text sidecars before removing old local media and its variants.
+  An unreadable retained local sidecar blocks cleanup. The tool also preserves
+  media referenced outside PDUs by user avatars and profiles, room account
+  data, URL previews, the space hierarchy, and cached membership state
   (`userroomid_invitestate`, `userroomid_knockedstate`, and
   `userroomid_leftstate`). It cannot see references inside already encrypted
   events, remote caches, or arbitrary files. Review warnings and shared

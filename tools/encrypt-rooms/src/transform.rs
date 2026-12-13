@@ -112,7 +112,7 @@ pub(crate) async fn transform_room(
 		events: Inventory::default(),
 		sessions: Vec::new(),
 		identities: BTreeMap::new(),
-		media: MediaMigrationState::default(),
+		media: MediaMigrationState::new(opts.delete_unreferenced_media),
 		writes: Vec::new(),
 		removed_outlier_keys: Vec::new(),
 	};

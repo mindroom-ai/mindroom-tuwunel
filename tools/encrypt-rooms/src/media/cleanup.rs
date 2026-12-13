@@ -3,7 +3,7 @@ use std::{
 	pin::pin,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
 use ruma::OwnedMxcUri;
 use serde_json::Value;
@@ -11,9 +11,15 @@ use tuwunel_core::utils::result::NotFound;
 use tuwunel_service::Services;
 use zeroize::Zeroizing;
 
-use super::{MXC, has_media_file, is_encrypted_file_object, is_sidecar, local_mxc, read_local};
-use crate::preflight::{
-	FINALISED_DELAYS, ORIGINALS, OUTLIERS, PENDING_DELAYS, TIMELINE, json_row, load_row,
+use super::{
+	MAX_REFERENCE_DEPTH, MXC, encrypted_sidecar_file, has_media_file, is_encrypted_file_object,
+	is_sidecar, local_mxc, parse_sidecar_file, read_encrypted_sidecar, read_local,
+};
+use crate::{
+	crypto::EncryptedAttachment,
+	preflight::{
+		FINALISED_DELAYS, ORIGINALS, OUTLIERS, PENDING_DELAYS, TIMELINE, json_row, load_row,
+	},
 };
 
 #[derive(Default, serde::Serialize)]
@@ -27,12 +33,19 @@ pub struct MediaDeleteReport {
 /// planned PDU/scrub batch, so a failed scan cannot cause a partial migration.
 pub(crate) type Overlay<'a> = BTreeMap<(&'static str, &'a [u8]), Option<&'a [u8]>>;
 
+enum Sidecar {
+	Plain(String),
+	Encrypted(EncryptedAttachment),
+}
+
 struct ReferenceScan<'a> {
 	services: &'a Services,
 	// Without a candidate filter, collect plaintext local MXCs from removed rows.
 	candidates: Option<&'a BTreeSet<String>>,
 	found: &'a mut BTreeSet<String>,
-	sidecars: BTreeSet<String>,
+	// An MXC used as both plaintext and ciphertext needs both interpretations.
+	sidecars: BTreeSet<(String, bool)>,
+	pending_sidecars: Vec<(Sidecar, usize)>,
 }
 
 impl ReferenceScan<'_> {
@@ -47,13 +60,17 @@ impl ReferenceScan<'_> {
 		}
 	}
 
-	async fn inspect(&mut self, value: &Value, depth: usize) -> Result<()> {
-		ensure!(depth <= 128, "media references are nested too deeply");
+	fn visit_sidecar(&mut self, url: &str, encrypted: bool) -> bool {
+		local_mxc(self.services, url) && self.sidecars.insert((url.to_owned(), encrypted))
+	}
+
+	fn inspect(&mut self, value: &Value, depth: usize) -> Result<()> {
+		ensure!(depth <= MAX_REFERENCE_DEPTH, "media references are nested too deeply");
 		match value {
 			| Value::String(s) => self.record(s),
 			| Value::Array(items) =>
 				for child in items {
-					Box::pin(self.inspect(child, depth + 1)).await?;
+					self.inspect(child, depth + 1)?;
 				},
 			| Value::Object(_) if is_encrypted_file_object(value) => {
 				if self.candidates.is_some()
@@ -65,19 +82,45 @@ impl ReferenceScan<'_> {
 			| Value::Object(fields) => {
 				if is_sidecar(value)
 					&& let Some(url) = value["url"].as_str()
-					&& local_mxc(self.services, url)
-					&& self.sidecars.insert(url.to_owned())
+					&& self.visit_sidecar(url, false)
 				{
-					let bytes = Zeroizing::new(read_local(self.services, url).await?);
-					let content = json_row("long-text sidecar", &bytes)?;
-					Box::pin(self.inspect(&content, depth + 1)).await?;
+					self.pending_sidecars
+						.push((Sidecar::Plain(url.to_owned()), depth + 1));
+				}
+				if self.candidates.is_some()
+					&& let Some((url, file)) = encrypted_sidecar_file(value)
+					&& self.visit_sidecar(url, true)
+				{
+					let file = parse_sidecar_file(url, file)?;
+					self.pending_sidecars
+						.push((Sidecar::Encrypted(file), depth + 1));
 				}
 				for (key, child) in fields {
 					self.record(key);
-					Box::pin(self.inspect(child, depth + 1)).await?;
+					self.inspect(child, depth + 1)?;
 				}
 			},
 			| _ => {},
+		}
+		Ok(())
+	}
+
+	async fn follow_sidecars(&mut self) -> Result<()> {
+		// Queue only descriptors, not ancestor payloads. Drop each parsed
+		// sidecar before reading the next, even if sidecars point to each other.
+		while let Some((sidecar, depth)) = self.pending_sidecars.pop() {
+			let content = match sidecar {
+				| Sidecar::Plain(url) => {
+					let bytes = Zeroizing::new(read_local(self.services, &url).await?);
+					json_row("long-text sidecar", &bytes)?
+				},
+				| Sidecar::Encrypted(file) => read_encrypted_sidecar(self.services, &file)
+					.await
+					.with_context(|| {
+						format!("reading encrypted long-text sidecar {}", file.url)
+					})?,
+			};
+			self.inspect(&content, depth)?;
 		}
 		Ok(())
 	}
@@ -93,6 +136,7 @@ pub(crate) async fn inventory_removed_media<'a>(
 		candidates: None,
 		found: old_mxcs,
 		sidecars: BTreeSet::new(),
+		pending_sidecars: Vec::new(),
 	};
 	for (column, key) in removed {
 		let row = load_row(services, column, key).await?;
@@ -103,17 +147,18 @@ pub(crate) async fn inventory_removed_media<'a>(
 				&row.value
 			},
 			0,
-		)
-		.await?;
+		)?;
+		scan.follow_sidecars().await?;
 	}
 	Ok(())
 }
 
-pub(crate) async fn plan_deletions(
+pub(crate) async fn plan_deletions<'a>(
 	services: &Services,
 	old_mxcs: &BTreeSet<String>,
 	overlay: Overlay<'_>,
 	mut protected: BTreeSet<String>,
+	retained_sidecars: impl IntoIterator<Item = &'a EncryptedAttachment>,
 ) -> Result<MediaDeleteReport> {
 	let mut report = MediaDeleteReport::default();
 	if old_mxcs.is_empty() {
@@ -124,7 +169,16 @@ pub(crate) async fn plan_deletions(
 		candidates: Some(old_mxcs),
 		found: &mut protected,
 		sidecars: BTreeSet::new(),
+		pending_sidecars: Vec::new(),
 	};
+	for file in retained_sidecars {
+		if references.visit_sidecar(&file.url, true) {
+			references
+				.pending_sidecars
+				.push((Sidecar::Encrypted(file.clone()), 0));
+			references.follow_sidecars().await?;
+		}
+	}
 	for column in [TIMELINE, ORIGINALS, OUTLIERS, PENDING_DELAYS, FINALISED_DELAYS] {
 		let mut scan = pin!(services.db[column].raw_stream());
 		while let Some((key, bytes)) = scan.try_next().await? {
@@ -133,9 +187,8 @@ pub(crate) async fn plan_deletions(
 				.copied()
 				.unwrap_or(Some(bytes))
 			{
-				references
-					.inspect(&json_row(column, bytes)?, 0)
-					.await?;
+				references.inspect(&json_row(column, bytes)?, 0)?;
+				references.follow_sidecars().await?;
 			}
 		}
 	}

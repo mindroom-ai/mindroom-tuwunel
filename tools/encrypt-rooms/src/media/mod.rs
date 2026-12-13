@@ -15,7 +15,9 @@ use tuwunel_database::Interfix;
 use tuwunel_service::{Services, media::MXC_LENGTH, storage::GetResultPayload};
 use zeroize::Zeroizing;
 
-use crate::crypto::{EncryptedAttachment, encrypt_media_bytes_with_key_iv, media_key_iv};
+use crate::crypto::{
+	EncryptedAttachment, decrypt_media_bytes, encrypt_media_bytes_with_key_iv, media_key_iv,
+};
 
 mod cleanup;
 
@@ -26,6 +28,7 @@ pub(crate) use cleanup::{
 
 pub(crate) const LONG_TEXT: &str = "io.mindroom.long_text";
 const MAX_DEPTH: usize = 32;
+const MAX_REFERENCE_DEPTH: usize = 128;
 static MXC: LazyLock<Regex> = LazyLock::new(|| {
 	Regex::new(r"mxc://[A-Za-z0-9.\-:\[\]]+/[A-Za-z0-9_\-]+").expect("valid MXC pattern")
 });
@@ -60,9 +63,17 @@ pub struct MediaMigrationState {
 	pub skipped_external_mxcs: BTreeSet<String>,
 	pub inline_mxc_warnings: BTreeSet<String>,
 	pub(crate) retained_encrypted_mxcs: BTreeSet<String>,
+	retained_encrypted_sidecars: Option<BTreeMap<String, EncryptedAttachment>>,
 }
 
 impl MediaMigrationState {
+	pub(crate) fn new(delete_unreferenced_media: bool) -> Self {
+		Self {
+			retained_encrypted_sidecars: delete_unreferenced_media.then(BTreeMap::new),
+			..Self::default()
+		}
+	}
+
 	pub fn replaced_mxcs(&self) -> BTreeSet<String> {
 		self.replaced
 			.keys()
@@ -73,6 +84,14 @@ impl MediaMigrationState {
 	pub fn has_pending(&self) -> bool { !self.pending.is_empty() }
 
 	pub(crate) fn new_mxcs(&self) -> &BTreeSet<String> { &self.new_mxcs }
+
+	pub(crate) fn retained_encrypted_sidecars(
+		&self,
+	) -> impl Iterator<Item = &EncryptedAttachment> {
+		self.retained_encrypted_sidecars
+			.iter()
+			.flat_map(BTreeMap::values)
+	}
 
 	async fn plan_bytes(
 		&mut self,
@@ -253,6 +272,20 @@ pub(crate) fn is_encrypted_file_object(value: &Value) -> bool {
 		.is_some_and(|map| value["v"] == "v2" && map.contains_key("key"))
 }
 
+fn encrypted_sidecar_file(value: &Value) -> Option<(&str, &Value)> {
+	let file = value.get("file")?;
+	if is_sidecar(value) && is_encrypted_file_object(file) {
+		Some((file["url"].as_str()?, file))
+	} else {
+		None
+	}
+}
+
+fn parse_sidecar_file(url: &str, file: &Value) -> Result<EncryptedAttachment> {
+	serde::Deserialize::deserialize(file)
+		.map_err(|_| anyhow::anyhow!("invalid encrypted long-text sidecar descriptor: {url}"))
+}
+
 /// Finds plaintext MXCs (including in HTML) without logging surrounding text.
 /// A Matrix v2 encrypted file is not a candidate for plaintext cleanup.
 pub(crate) fn referenced_mxcs(value: &Value, out: &mut BTreeSet<String>) {
@@ -298,7 +331,8 @@ pub async fn rewrite_content_media(
 	state: &mut MediaMigrationState,
 ) -> Result<()> {
 	let mut planner = MediaRewriter::Plan { services, state, uploader, dry_run };
-	planner.rewrite(content, false, 0).await
+	planner.rewrite(content, false, 0).await?;
+	planner.record_sidecars(content, 0)
 }
 
 pub(crate) fn parse_sidecar(bytes: &[u8], old: &str) -> Result<Value> {
@@ -306,6 +340,16 @@ pub(crate) fn parse_sidecar(bytes: &[u8], old: &str) -> Result<Value> {
 		.map_err(|_| anyhow::anyhow!("invalid long-text sidecar JSON: {old}"))?;
 	ensure!(content.is_object(), "expected a long-text sidecar content object: {old}");
 	Ok(content)
+}
+
+pub(crate) async fn read_encrypted_sidecar(
+	services: &Services,
+	attachment: &EncryptedAttachment,
+) -> Result<Value> {
+	let ciphertext = read_local(services, &attachment.url).await?;
+	let plaintext = Zeroizing::new(decrypt_media_bytes(&ciphertext, attachment)?);
+	drop(ciphertext);
+	parse_sidecar(&plaintext, &attachment.url)
 }
 
 enum MediaRewriter<'a> {
@@ -340,12 +384,39 @@ impl MediaRewriter<'_> {
 		}
 	}
 
+	fn record_sidecars(&mut self, value: &Value, depth: usize) -> Result<()> {
+		let Self::Plan { services, state, .. } = self else { return Ok(()) };
+		let Some(sidecars) = &mut state.retained_encrypted_sidecars else {
+			return Ok(());
+		};
+		ensure!(depth <= MAX_REFERENCE_DEPTH, "media references are nested too deeply");
+		// After rewriting, keep only descriptors for existing ciphertext. The
+		// event (or rewritten plaintext sidecar) will be opaque to cleanup.
+		if let Some((url, file)) = encrypted_sidecar_file(value)
+			&& local_mxc(services, url)
+			&& !state.new_mxcs.contains(url)
+			&& !sidecars.contains_key(url)
+		{
+			sidecars.insert(url.to_owned(), parse_sidecar_file(url, file)?);
+		}
+		match value {
+			| Value::Object(fields) if !is_encrypted_file_object(value) => fields
+				.values()
+				.try_for_each(|v| self.record_sidecars(v, depth + 1)),
+			| Value::Array(items) => items
+				.iter()
+				.try_for_each(|v| self.record_sidecars(v, depth + 1)),
+			| _ => Ok(()),
+		}
+	}
+
 	async fn rewrite_sidecar(
 		&mut self,
 		mut content: Value,
 		depth: usize,
 	) -> Result<Zeroizing<Vec<u8>>> {
 		self.rewrite(&mut content, true, depth).await?;
+		self.record_sidecars(&content, depth)?;
 		Ok(Zeroizing::new(serde_json::to_vec(&content)?))
 	}
 
