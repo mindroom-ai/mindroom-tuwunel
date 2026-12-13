@@ -5,6 +5,7 @@ pub mod device;
 mod invite_filter;
 mod keys;
 mod ldap;
+mod openid_sweep;
 mod register;
 mod registration_invites;
 mod server_user;
