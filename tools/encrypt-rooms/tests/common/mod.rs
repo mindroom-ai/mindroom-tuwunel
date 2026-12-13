@@ -17,12 +17,16 @@ use tuwunel_core::{
 	metrics::Metrics,
 	utils::time::now_millis,
 };
-use tuwunel_encrypt_rooms::delivery::DeliveryOptions;
+use tuwunel_encrypt_rooms::{
+	crypto::{EncryptedAttachment, decrypt_media_bytes, decrypt_room_key_export},
+	delivery::{DeliveryOptions, export_path},
+};
 use tuwunel_matrix::PduBuilder;
 use tuwunel_service::{
 	Services,
 	delayed_events::{DelayId, Event},
 };
+use vodozemac::megolm::{ExportedSessionKey, InboundGroupSession, MegolmMessage, SessionConfig};
 
 pub fn alice() -> &'static UserId { user_id!("@alice:example.com") }
 pub fn bob() -> &'static UserId { user_id!("@bob:example.com") }
@@ -216,4 +220,44 @@ pub fn exports(dir: &Path) -> DeliveryOptions<'_> {
 		key_backup: false,
 		export: Some((dir, PASSPHRASE)),
 	}
+}
+
+pub async fn decrypt_event(f: &Fixture, id: &EventId, dir: &Path) -> Result<Value> {
+	let event = f.stored(id).await?;
+	let keys =
+		decrypt_room_key_export(&fs::read_to_string(export_path(dir, alice()))?, PASSPHRASE)?;
+	let content = &event["content"];
+	let key = keys
+		.iter()
+		.find(|k| content["session_id"] == k.session_id)
+		.unwrap();
+	let mut session = InboundGroupSession::import(
+		&ExportedSessionKey::from_base64(&key.session_key)?,
+		SessionConfig::version_1(),
+	);
+	let message = MegolmMessage::from_base64(content["ciphertext"].as_str().unwrap())?;
+	Ok(serde_json::from_slice(&session.decrypt(&message)?.plaintext)?)
+}
+
+pub async fn decrypt_file(f: &Fixture, value: Value) -> Result<Vec<u8>> {
+	let file: EncryptedAttachment = serde_json::from_value(value)?;
+	let uri = OwnedMxcUri::from(file.url.as_str());
+	let stored = f.services.media.get_stored(&uri.parts()?).await?;
+	assert_eq!(stored.content_type.as_deref(), Some("application/octet-stream"));
+	assert!(stored.content_disposition.is_none());
+	decrypt_media_bytes(&stored.content, &file)
+}
+
+pub fn verify_export_cli(f: &Fixture, exported: &Path) -> Result<Value> {
+	let pass = f.dir.path().join("passphrase.txt");
+	fs::write(&pass, PASSPHRASE)?;
+	let verify = f
+		.cli("verify")?
+		.arg("--decrypt-with-export")
+		.arg(exported)
+		.arg("--passphrase-file")
+		.arg(&pass)
+		.output()?;
+	assert!(verify.status.success(), "{}", String::from_utf8_lossy(&verify.stderr));
+	Ok(serde_json::from_slice(&verify.stdout)?)
 }

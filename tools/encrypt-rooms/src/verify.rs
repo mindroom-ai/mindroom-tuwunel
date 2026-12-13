@@ -10,8 +10,8 @@ use zeroize::Zeroizing;
 
 use crate::{
 	crypto::{EncryptedAttachment, MEGOLM, decrypt_media_bytes, decrypt_room_key_export},
-	media::{is_sidecar, read_local},
-	preflight::{TIMELINE, read_histories, validate_delayed_events},
+	media::{is_encrypted_file_object, is_sidecar, read_local},
+	preflight::{OUTLIERS, TIMELINE, load_row, read_histories, validate_delayed_events},
 	scrub::verify_scrub,
 	transform::{ENCRYPTED, plaintext, redacted, verify_bundles},
 };
@@ -52,11 +52,22 @@ pub async fn verify_rooms(
 		..VerifyReport::default()
 	};
 	for (room, history) in histories {
-		for row in history.rows {
+		let keys = history
+			.timeline_keys
+			.into_iter()
+			.map(|key| (TIMELINE, key))
+			.chain(
+				history
+					.outlier_keys
+					.into_iter()
+					.map(|key| (OUTLIERS, key)),
+			);
+		for (column, key) in keys {
+			let row = load_row(services, column, &key).await?;
 			let id = &row.pdu.event_id;
-			ensure!(!plaintext(&row.value), "retained plaintext event {id} in {}", row.column);
+			ensure!(!plaintext(&row.value), "retained plaintext event {id} in {column}");
 			verify_bundles(&row.value).with_context(|| format!("event {id}"))?;
-			if row.column != TIMELINE || row.value["type"] != ENCRYPTED || redacted(&row.value) {
+			if column != TIMELINE || row.value["type"] != ENCRYPTED || redacted(&row.value) {
 				continue;
 			}
 			report.encrypted_events += 1;
@@ -100,6 +111,9 @@ async fn verify_media(services: &Services, value: &Value, depth: usize) -> Resul
 	ensure!(depth <= 64, "encrypted media nesting limit exceeded");
 	let mut count = 0;
 	match value {
+		// Some writers mirror the descriptor in info. Validate the actual
+		// attachment at file/thumbnail_file; the duplicate is opaque metadata.
+		| Value::Object(_) if is_encrypted_file_object(value) => {},
 		| Value::Object(fields) =>
 			for (name, child) in fields {
 				if matches!(name.as_str(), "file" | "thumbnail_file")

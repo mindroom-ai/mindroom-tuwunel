@@ -57,16 +57,21 @@ cargo build --release --locked
    ```
 
    The apply builds its complete plan before writing. It durably stores keys
-   and new media before committing the PDU and scrub batch, so the database
-   does not publish rewritten history without storage and keys. Files and key
-   delivery are not part of the PDU transaction. If apply is interrupted or fails,
+   and new media before committing the PDU, redaction-original and expiry
+   changes atomically. It then scrubs the derived search and thread-title
+   indexes in bounded batches. Files, key delivery and index scrubbing are
+   not part of the PDU transaction. If apply is interrupted or fails,
    **restore the database and media from the same snapshot**, set aside any
    generated exports, and retry from the restored copy. Do not attempt to
    resume a failed run on production. Plan memory scales with selected
-   history, media descriptors, and the plaintext bytes of newly generated
-   sidecars. Existing blobs and sidecars are processed one at a time; their
-   payloads are not buffered across the plan. Apply re-reads them and checks
-   the resulting ciphertext hash against the plan before writing.
+   history keys and metadata, media descriptors, and the bytes of retained
+   writes and newly generated sidecars. Preflight and dry runs without media
+   deletion do not retain PDU write bytes. Existing blobs and sidecars are
+   processed one at a time; apply re-reads them and checks the resulting
+   ciphertext hash against the plan before writing. The number of search
+   keys does not grow the scrub batch beyond its fixed byte budget. Allow
+   additional memory for RocksDB; tune `rocksdb.cache_capacity_mb` and
+   `cache.capacity_modifier` in the offline configuration if needed.
 5. Audit the resulting clone and verify decryption with an export for a user
    authorized to see all the selected messages (shown here for
    `@alice:example.com`). Export filenames are base64url of the full Matrix
@@ -104,6 +109,8 @@ cargo build --release --locked
 - Only filesystem-backed media is supported. Local attachments and long-text
   JSON sidecars at recognized locations receive fresh encrypted MXCs. External
   or inline MXCs in custom fields are reported, not fetched or rewritten.
+  Existing encrypted file descriptors are preserved, including copies under
+  `info`; their local MXCs are protected from media deletion.
 - `--delete-unreferenced-media` is opt-in. The tool checks retained events,
   originals, pending and finalised delayed events, and plaintext sidecars
   before removing old local media and its variants. It also preserves media

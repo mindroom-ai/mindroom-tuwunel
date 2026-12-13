@@ -54,8 +54,39 @@ fn preview_metadata(key: &str) -> bool {
 					| "io.mindroom.inline_media"
 					| "io.mindroom.call_transcript"
 					| "io.mindroom.todo_poke"
-					| "io.mindroom.stream_visible_body"
+					| "io.mindroom.visible_body"
 			))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetadataTier {
+	Required,
+	Priority,
+	Other,
+}
+
+fn metadata_tier(key: &str, attachment_fields: bool) -> Option<MetadataTier> {
+	if matches!(
+		key,
+		RELATION
+			| "m.mentions"
+			| "io.mindroom.route_revision"
+			| "io.mindroom.thread_model"
+			| "com.mindroom.acting_requester"
+			| "com.mindroom.turn_restrictions"
+			| "io.mindroom.agent_authored"
+			| "io.mindroom.member_notification"
+	) || VISIBLE_STRINGS.contains(&key)
+		|| VISIBLE_FLAGS.contains(&key)
+	{
+		Some(MetadataTier::Required)
+	} else if key == "io.mindroom.ai_run"
+		|| (attachment_fields && matches!(key, "filename" | "info"))
+	{
+		Some(MetadataTier::Priority)
+	} else {
+		preview_metadata(key).then_some(MetadataTier::Other)
+	}
 }
 
 pub(super) struct SidecarRef {
@@ -141,7 +172,11 @@ impl SidecarRef {
 fn set_preview_body(preview: &mut Value, body: &str, budget: usize, edit: bool) {
 	let prefix = body.strip_suffix(CONTINUATION).unwrap_or(body);
 	let end = prefix.floor_char_boundary(budget);
-	let suffix = if end < body.len() { CONTINUATION } else { "" };
+	let suffix = if budget > 0 && end < body.len() {
+		CONTINUATION
+	} else {
+		""
+	};
 	let body = format!("{}{suffix}", &prefix[..end]);
 	if edit {
 		preview["body"] = json!(edit_fallback(&body));
@@ -170,41 +205,35 @@ pub(super) fn sidecar_preview(
 			preview["file"] = file.clone();
 		}
 	}
-	if let Some(relation) = content.get(RELATION) {
-		preview[RELATION] = relation.clone();
-	}
 	let body = original["body"]
 		.as_str()
 		.context("missing long-text preview body")?;
 	set_preview_body(&mut preview, body, 0, edit);
 	ensure!(fits(&preview)?, "PDU exceeds 65,535 bytes even with a minimal sidecar preview");
 
-	// Reserve space for routing/push fields before spending the remainder on
-	// body text. Some of these fields also appear in the Megolm envelope.
-	for priority in [true, false] {
+	// Routing, provenance and push rules can depend on the wire preview. Fit
+	// them before optional metadata or body text, keeping each source layer.
+	for tier in [MetadataTier::Required, MetadataTier::Priority, MetadataTier::Other] {
 		for (source, nested) in [(content, false), (original, true)]
 			.into_iter()
 			.take(1 + usize::from(edit))
 		{
+			let attachment_fields =
+				sidecar.reused && (nested || !edit || msgtype(source) == Some("m.file"));
 			for (key, value) in source
 				.as_object()
 				.expect("validated message content")
 			{
-				let routing = matches!(key.as_str(), RELATION | "m.mentions")
-					|| VISIBLE_STRINGS.contains(&key.as_str())
-					|| VISIBLE_FLAGS.contains(&key.as_str());
-				let attachment_field = sidecar.reused
-					&& (nested || !edit || msgtype(source) == Some("m.file"))
-					&& matches!(key.as_str(), "filename" | "info");
-				if (!attachment_field && !preview_metadata(key))
-					|| routing != priority
-					|| (!nested && key == RELATION)
-					|| key.len() + serde_json::to_vec(value)?.len() > 1024
-				{
+				if metadata_tier(key, attachment_fields) != Some(tier) {
 					continue;
 				}
 				message_part(&mut preview, nested)[key] = value.clone();
 				if !fits(&preview)? {
+					ensure!(
+						tier != MetadataTier::Required,
+						"required preview metadata {key} does not fit on {}",
+						if nested { NEW_CONTENT } else { "outer content" }
+					);
 					message_part(&mut preview, nested)
 						.as_object_mut()
 						.expect("preview object")
@@ -286,6 +315,54 @@ mod tests {
 	}
 
 	#[test]
+	fn authoritative_metadata_stays_on_its_layer_and_cannot_be_dropped() -> Result<()> {
+		let metadata = json!({
+			"m.mentions":{"user_ids": (0..80).map(|i| format!("@member{i}:example.com")).collect::<Vec<_>>()},
+			"io.mindroom.ai_run":{"example":"x".repeat(1400)},
+			"io.mindroom.route_revision":4, "io.mindroom.thread_model":"example-model",
+			"com.mindroom.acting_requester":"@alice:example.com", "com.mindroom.turn_restrictions":{"example":true},
+			"io.mindroom.agent_authored":true, "io.mindroom.member_notification":{"example":true},
+		});
+		let generated = || {
+			SidecarRef::generated(
+				crate::crypto::encrypt_media_bytes(b"example", "mxc://example.com/generated").1,
+				54_000,
+			)
+		};
+		for edit in [false, true] {
+			let mut source = json!({"msgtype":"m.text", "body":"x".repeat(54_000),
+				"io.mindroom.visible_body":"sidecar only"});
+			source
+				.as_object_mut()
+				.unwrap()
+				.extend(metadata.as_object().unwrap().clone());
+			let mut content = if edit {
+				json!({"msgtype":"m.text", "body":"* edit", (RELATION):{"rel_type":REPLACE,"event_id":"$original"}, (NEW_CONTENT):source})
+			} else {
+				source
+			};
+			let fits = |preview: &Value| Ok(serde_json::to_vec(preview)?.len() <= 4500);
+			let preview = sidecar_preview(&content, edit, generated()?, fits)?;
+			let part = if edit { &preview[NEW_CONTENT] } else { &preview };
+			for (key, value) in metadata.as_object().unwrap() {
+				assert_eq!(&part[key], value);
+				if edit {
+					assert!(preview.get(key).is_none());
+				}
+			}
+			assert!(part.get("io.mindroom.visible_body").is_none());
+			message_part(&mut content, edit)["com.mindroom.turn_restrictions"] =
+				json!("x".repeat(5000));
+			let err = sidecar_preview(&content, edit, generated()?, fits).unwrap_err();
+			assert!(
+				err.to_string()
+					.contains("required preview metadata com.mindroom.turn_restrictions")
+			);
+		}
+		Ok(())
+	}
+
+	#[test]
 	fn sidecar_previews_shrink_to_fit_as_messages_and_edits() -> Result<()> {
 		let session = session();
 		let pdu = json!({"event_id":"$event", "unsigned":{"example":"x".repeat(62_000)}});
@@ -294,7 +371,7 @@ mod tests {
 			encrypted_pdu_fits(&pdu, content, &session, len)
 		};
 		let original = json!({"msgtype":"m.notice", "body":"界".repeat(17_334),
-			"io.mindroom.suppress_push":true, "io.mindroom.reasoning":"example", "com.mindroom.large":"x".repeat(2000)});
+			"io.mindroom.suppress_push":true, "io.mindroom.reasoning":"example", "com.mindroom.large":"x".repeat(6000)});
 		let size = serde_json::to_vec(&original)?.len();
 		let relation = json!({"rel_type":REPLACE, "event_id":"$original"});
 		for edit in [false, true] {

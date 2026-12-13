@@ -10,15 +10,19 @@ use futures::TryStreamExt;
 use regex::Regex;
 use ruma::{Mxc, OwnedMxcUri, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
-use tuwunel_core::{
-	config::StorageProvider,
-	utils::{random_string, result::NotFound},
-};
+use tuwunel_core::{config::StorageProvider, utils::random_string};
 use tuwunel_database::Interfix;
 use tuwunel_service::{Services, media::MXC_LENGTH, storage::GetResultPayload};
 use zeroize::Zeroizing;
 
 use crate::crypto::{EncryptedAttachment, encrypt_media_bytes_with_key_iv, media_key_iv};
+
+mod cleanup;
+
+pub use cleanup::MediaDeleteReport;
+pub(crate) use cleanup::{
+	Overlay, delete_unreferenced_media, inventory_removed_media, plan_deletions,
+};
 
 pub(crate) const LONG_TEXT: &str = "io.mindroom.long_text";
 const MAX_DEPTH: usize = 32;
@@ -55,6 +59,7 @@ pub struct MediaMigrationState {
 	pending: Vec<PendingMedia>,
 	pub skipped_external_mxcs: BTreeSet<String>,
 	pub inline_mxc_warnings: BTreeSet<String>,
+	pub(crate) retained_encrypted_mxcs: BTreeSet<String>,
 }
 
 impl MediaMigrationState {
@@ -242,6 +247,12 @@ pub(crate) fn is_sidecar(content: &Value) -> bool {
 		&& content[LONG_TEXT]["encoding"] == "matrix_event_content_json"
 }
 
+pub(crate) fn is_encrypted_file_object(value: &Value) -> bool {
+	value
+		.as_object()
+		.is_some_and(|map| value["v"] == "v2" && map.contains_key("key"))
+}
+
 /// Finds plaintext MXCs (including in HTML) without logging surrounding text.
 /// A Matrix v2 encrypted file is not a candidate for plaintext cleanup.
 pub(crate) fn referenced_mxcs(value: &Value, out: &mut BTreeSet<String>) {
@@ -251,11 +262,30 @@ pub(crate) fn referenced_mxcs(value: &Value, out: &mut BTreeSet<String>) {
 	match value {
 		| Value::String(s) => scan(s, out),
 		| Value::Array(items) => items.iter().for_each(|v| referenced_mxcs(v, out)),
-		| Value::Object(map) if value["v"] == "v2" && map.contains_key("key") => {},
+		| Value::Object(_) if is_encrypted_file_object(value) => {},
 		| Value::Object(map) => map.iter().for_each(|(k, v)| {
 			scan(k, out);
 			referenced_mxcs(v, out);
 		}),
+		| _ => {},
+	}
+}
+
+fn collect_encrypted_mxcs(value: &Value, server: &ServerName, out: &mut BTreeSet<String>) {
+	match value {
+		| Value::Object(_) if is_encrypted_file_object(value) => {
+			if let Some(url) = value["url"].as_str()
+				&& is_local_mxc(server, url)
+			{
+				out.insert(url.to_owned());
+			}
+		},
+		| Value::Object(fields) => fields
+			.values()
+			.for_each(|v| collect_encrypted_mxcs(v, server, out)),
+		| Value::Array(items) => items
+			.iter()
+			.for_each(|v| collect_encrypted_mxcs(v, server, out)),
 		| _ => {},
 	}
 }
@@ -300,8 +330,13 @@ impl MediaRewriter<'_> {
 	}
 
 	fn record_refs(&mut self, value: &Value) {
-		if let Self::Plan { state, .. } = self {
+		if let Self::Plan { state, services, .. } = self {
 			referenced_mxcs(value, &mut state.inline_mxc_warnings);
+			collect_encrypted_mxcs(
+				value,
+				services.globals.server_name(),
+				&mut state.retained_encrypted_mxcs,
+			);
 		}
 	}
 
@@ -318,6 +353,10 @@ impl MediaRewriter<'_> {
 	// including at each nested sidecar boundary.
 	async fn rewrite(&mut self, value: &mut Value, recursive: bool, depth: usize) -> Result<()> {
 		ensure!(depth <= MAX_DEPTH, "media sidecar nesting limit exceeded (possibly cyclic)");
+		if is_encrypted_file_object(value) {
+			self.record_refs(value);
+			return Ok(());
+		}
 		let sidecar = is_sidecar(value);
 		match value {
 			| Value::Object(fields) => {
@@ -343,12 +382,9 @@ impl MediaRewriter<'_> {
 					}
 				}
 				for (name, child) in fields {
-					if matches!(name.as_str(), "file" | "thumbnail_file")
-						&& child.get("v").is_some()
+					if !is_encrypted_file_object(child)
+						&& (recursive || matches!(name.as_str(), "m.new_content" | "info"))
 					{
-						continue;
-					}
-					if recursive || matches!(name.as_str(), "m.new_content" | "info") {
 						Box::pin(self.rewrite(child, recursive, depth + 1)).await?;
 					} else {
 						self.record_refs(child);
@@ -407,186 +443,6 @@ impl MediaRewriter<'_> {
 	}
 }
 
-#[derive(Default, serde::Serialize)]
-pub struct MediaDeleteReport {
-	pub eligible: Vec<String>,
-	pub deleted: Vec<String>,
-	pub retained: Vec<String>,
-}
-
-/// An overlay for the reference scan: replacements and tombstones from the
-/// planned PDU/scrub batch, so a failed scan cannot cause a partial migration.
-pub(crate) type Overlay<'a> = BTreeMap<(&'static str, &'a [u8]), Option<&'a [u8]>>;
-
-struct ReferenceScan<'a> {
-	services: &'a Services,
-	// Without a candidate filter, collect plaintext local MXCs from removed rows.
-	candidates: Option<&'a BTreeSet<String>>,
-	found: &'a mut BTreeSet<String>,
-	sidecars: BTreeSet<String>,
-}
-
-impl ReferenceScan<'_> {
-	fn record(&mut self, s: &str) {
-		for mxc in MXC.find_iter(s).map(|m| m.as_str()) {
-			if self
-				.candidates
-				.map_or_else(|| local_mxc(self.services, mxc), |set| set.contains(mxc))
-			{
-				self.found.insert(mxc.to_owned());
-			}
-		}
-	}
-
-	async fn inspect(&mut self, value: &Value, depth: usize) -> Result<()> {
-		ensure!(depth <= 128, "media references are nested too deeply");
-		match value {
-			| Value::String(s) => self.record(s),
-			| Value::Array(items) =>
-				for child in items {
-					Box::pin(self.inspect(child, depth + 1)).await?;
-				},
-			| Value::Object(fields)
-				if self.candidates.is_none()
-					&& value["v"] == "v2"
-					&& fields.contains_key("key") => {},
-			| Value::Object(fields) => {
-				if is_sidecar(value)
-					&& let Some(url) = value["url"].as_str()
-					&& local_mxc(self.services, url)
-					&& self.sidecars.insert(url.to_owned())
-				{
-					let bytes = Zeroizing::new(read_local(self.services, url).await?);
-					let content = crate::preflight::json_row("long-text sidecar", &bytes)?;
-					Box::pin(self.inspect(&content, depth + 1)).await?;
-				}
-				for (key, child) in fields {
-					self.record(key);
-					Box::pin(self.inspect(child, depth + 1)).await?;
-				}
-			},
-			| _ => {},
-		}
-		Ok(())
-	}
-}
-
-pub(crate) async fn inventory_removed_media<'a>(
-	services: &Services,
-	removed: impl IntoIterator<Item = &'a Value>,
-	old_mxcs: &mut BTreeSet<String>,
-) -> Result<()> {
-	let mut scan = ReferenceScan {
-		services,
-		candidates: None,
-		found: old_mxcs,
-		sidecars: BTreeSet::new(),
-	};
-	for value in removed {
-		scan.inspect(value, 0).await?;
-	}
-	Ok(())
-}
-
-pub(crate) async fn plan_deletions(
-	services: &Services,
-	old_mxcs: &BTreeSet<String>,
-	overlay: Overlay<'_>,
-	mut protected: BTreeSet<String>,
-) -> Result<MediaDeleteReport> {
-	use crate::preflight::{
-		FINALISED_DELAYS, ORIGINALS, OUTLIERS, PENDING_DELAYS, TIMELINE, json_row,
-	};
-	let mut report = MediaDeleteReport::default();
-	if old_mxcs.is_empty() {
-		return Ok(report);
-	}
-	let mut references = ReferenceScan {
-		services,
-		candidates: Some(old_mxcs),
-		found: &mut protected,
-		sidecars: BTreeSet::new(),
-	};
-	for column in [TIMELINE, ORIGINALS, OUTLIERS, PENDING_DELAYS, FINALISED_DELAYS] {
-		let mut scan = pin!(services.db[column].raw_stream());
-		while let Some((key, bytes)) = scan.try_next().await? {
-			if let Some(bytes) = overlay
-				.get(&(column, key))
-				.copied()
-				.unwrap_or(Some(bytes))
-			{
-				references
-					.inspect(&json_row(column, bytes)?, 0)
-					.await?;
-			}
-		}
-	}
-	// Non-PDU values may be plain text or binary; neither requires valid JSON.
-	// Match literal candidates even when a binary field has no text delimiter.
-	// Some families (notably the legacy url_previews) may not exist.
-	let candidate_lengths: BTreeSet<_> = old_mxcs.iter().map(String::len).collect();
-	for column in [
-		"userid_avatarurl",
-		"useridprofilekey_value",
-		"roomuserdataid_accountdata",
-		"url_preview",
-		"url_previews",
-		"roomid_spacehierarchy",
-		"userroomid_invitestate",
-		"userroomid_knockedstate",
-		"userroomid_leftstate",
-	] {
-		let Some(map) = services.db.open_cf(column)? else {
-			continue;
-		};
-		let mut scan = pin!(map.raw_stream());
-		while let Some((_, bytes)) = scan.try_next().await? {
-			let text = String::from_utf8_lossy(bytes);
-			for (start, _) in text.match_indices("mxc://") {
-				let suffix = &text[start..];
-				for &len in candidate_lengths.range(..=suffix.len()) {
-					if let Some(url) = suffix.get(..len)
-						&& old_mxcs.contains(url)
-					{
-						protected.insert(url.to_owned());
-					}
-				}
-			}
-		}
-	}
-	for url in old_mxcs {
-		if protected.contains(url) {
-			report.retained.push(url.clone());
-			continue;
-		}
-		ensure!(local_mxc(services, url), "refusing to delete a non-local MXC");
-		let mxc = OwnedMxcUri::from(url.as_str());
-		let parts = mxc.parts()?;
-		if has_media_file(services, &parts).await?
-			|| services.db["mediaid_lazy"]
-				.get(url)
-				.await
-				.present()?
-				.is_some()
-		{
-			report.eligible.push(url.clone());
-		}
-	}
-	Ok(report)
-}
-
-pub(crate) async fn delete_unreferenced_media(
-	services: &Services,
-	report: &mut MediaDeleteReport,
-) -> Result<()> {
-	for url in &report.eligible {
-		let mxc = OwnedMxcUri::from(url.as_str());
-		services.media.delete(&mxc.parts()?).await?;
-		report.deleted.push(url.clone());
-	}
-	Ok(())
-}
-
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
@@ -603,6 +459,31 @@ mod tests {
 			mxcs,
 			["mxc://example.com/inline".into(), "mxc://example.com/thumbnail".into()].into()
 		);
+	}
+
+	#[tokio::test]
+	async fn sidecar_replay_keeps_mirrored_encrypted_file_objects_opaque() -> Result<()> {
+		let server_name = ruma::server_name!("example.com");
+		let url = "mxc://example.com/encrypted";
+		let descriptor = json!({"v":"v2", "url":url, "key":{"kty":"oct"},
+			"iv":"example", "hashes":{"sha256":"example"}});
+		let content = json!({"file":descriptor, "info":descriptor,
+			"m.new_content":{"info":{"thumbnail_file":descriptor}}, "custom":[{"info":descriptor}]});
+		let mut retained = BTreeSet::new();
+		collect_encrypted_mxcs(&content, server_name, &mut retained);
+		assert_eq!(retained, BTreeSet::from([url.to_owned()]));
+		let mut plaintext = BTreeSet::new();
+		referenced_mxcs(&content, &mut plaintext);
+		assert!(plaintext.is_empty());
+		let mut replay = MediaRewriter::Replay {
+			server_name,
+			replaced: &Replacements::new(),
+		};
+		assert_eq!(
+			*replay.rewrite_sidecar(content.clone(), 0).await?,
+			serde_json::to_vec(&content)?
+		);
+		Ok(())
 	}
 
 	#[tokio::test]

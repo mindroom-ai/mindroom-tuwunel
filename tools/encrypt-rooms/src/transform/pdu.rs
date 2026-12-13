@@ -73,6 +73,19 @@ fn update_copy(
 	true
 }
 
+pub(super) fn has_bundles(value: &Value) -> bool {
+	value
+		.pointer(BUNDLES)
+		.is_some_and(Value::is_object)
+}
+
+pub(super) fn bundled_event_ids(value: &Value) -> impl Iterator<Item = &ruma::EventId> {
+	let bundles = &value["unsigned"][RELATIONS];
+	[&bundles[THREAD]["latest_event"], &bundles[REPLACE]]
+		.into_iter()
+		.filter_map(|copy| event_id(&copy["event_id"]).ok())
+}
+
 pub(super) fn rewrite_bundles(
 	value: &mut Value,
 	encrypted: &BTreeMap<OwnedEventId, Value>,

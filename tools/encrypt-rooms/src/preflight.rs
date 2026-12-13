@@ -1,4 +1,5 @@
 use std::{
+	borrow::Cow,
 	collections::{BTreeMap, VecDeque},
 	pin::pin,
 };
@@ -9,7 +10,7 @@ use ruma::{
 	CanonicalJsonObject, EventId, OneTimeKeyAlgorithm, OneTimeKeyId, OwnedDeviceId, OwnedRoomId,
 	OwnedUserId, RoomId, ServerName, UserId, events::StateEventType,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tuwunel_core::utils::result::NotFound;
 use tuwunel_database::{Ignore, Interfix};
@@ -77,8 +78,6 @@ pub struct PreflightSummary {
 }
 
 pub(crate) struct Row {
-	pub column: &'static str,
-	pub key: Vec<u8>,
 	pub value: Value,
 	pub pdu: Pdu,
 }
@@ -92,10 +91,10 @@ impl Row {
 		if column != TIMELINE {
 			ensure!(key == pdu.event_id.as_bytes(), "mismatched event ID in {column}");
 		}
-		Ok(Self { column, key: key.to_vec(), value, pdu })
+		Ok(Self { value, pdu })
 	}
 
-	fn check_local(&self, room: &RoomId, server: &ServerName) -> Result<()> {
+	pub(crate) fn check_local(&self, room: &RoomId, server: &ServerName) -> Result<()> {
 		let pdu = &self.pdu;
 		ensure!(pdu.room_id == room, "timeline room ID mismatch in {room}");
 		ensure!(
@@ -125,8 +124,17 @@ impl Row {
 
 pub(crate) struct History {
 	pub prefix: [u8; 8],
-	pub rows: Vec<Row>,
-	pub originals: Vec<Row>,
+	pub timeline_keys: Vec<Vec<u8>>,
+	pub outlier_keys: Vec<Vec<u8>>,
+	pub original_keys: Vec<Vec<u8>>,
+}
+
+pub(crate) async fn load_row(
+	services: &Services,
+	column: &'static str,
+	key: &[u8],
+) -> Result<Row> {
+	Row::parse(column, key, &services.db[column].get(key).await?)
 }
 
 pub(crate) async fn read_histories(
@@ -142,9 +150,9 @@ pub(crate) async fn read_histories(
 			.await
 			.with_context(|| format!("missing short room ID for {room}"))?
 			.to_be_bytes();
-		let mut scan = pin!(services.db[TIMELINE].raw_stream_prefix(&prefix));
+		let mut scan = pin!(services.db[TIMELINE].raw_keys_prefix(&prefix));
 		let mut timeline = Vec::new();
-		while let Some((key, bytes)) = scan.try_next().await? {
+		while let Some(key) = scan.try_next().await? {
 			let id = RawPduId::try_from_bytes(key).context("invalid timeline key length")?;
 			let count = id.pdu_count();
 			ensure!(
@@ -154,27 +162,38 @@ pub(crate) async fn read_histories(
 				},
 				"invalid timeline key count"
 			);
-			timeline.push((count, Row::parse(TIMELINE, key, bytes)?));
+			timeline.push((count, key.to_vec()));
 		}
 		timeline.sort_unstable_by_key(|(count, _)| *count);
 		histories.insert(room.clone(), History {
 			prefix,
-			rows: timeline.into_iter().map(|(_, row)| row).collect(),
-			originals: Vec::new(),
+			timeline_keys: timeline.into_iter().map(|(_, key)| key).collect(),
+			outlier_keys: Vec::new(),
+			original_keys: Vec::new(),
 		});
 	}
+	#[derive(Deserialize)]
+	struct Owner<'a> {
+		#[serde(borrow)]
+		room_id: Option<Cow<'a, str>>,
+	}
 	for column in [OUTLIERS, ORIGINALS] {
-		let mut scan = pin!(services.db[column].raw_stream());
+		let mut scan = pin!(services.db[column].raw_scan());
 		while let Some((key, bytes)) = scan.try_next().await? {
-			let owner = json_row(column, bytes)?;
-			let owner = room_id(&owner)?;
+			let owner: Owner<'_> = serde_json::from_slice(bytes)
+				.map_err(|_| anyhow::anyhow!("undecodable JSON in {column}"))?;
+			let owner: &RoomId = owner
+				.room_id
+				.as_deref()
+				.context("stored row has no room ID")?
+				.try_into()?;
 			if let Some(history) = histories.get_mut(owner) {
-				let row = Row::parse(column, key, bytes)?;
-				if column == OUTLIERS {
-					history.rows.push(row);
+				let keys = if column == OUTLIERS {
+					&mut history.outlier_keys
 				} else {
-					history.originals.push(row);
-				}
+					&mut history.original_keys
+				};
+				keys.push(key.to_vec());
 			}
 		}
 	}
@@ -217,7 +236,7 @@ pub(crate) async fn validate_rooms(
 	histories: &BTreeMap<OwnedRoomId, History>,
 	allow_federating: bool,
 ) -> Result<()> {
-	for (room, history) in histories {
+	for room in histories.keys() {
 		let encryption: Value = services
 			.state_accessor
 			.room_state_get_content(room, &StateEventType::RoomEncryption, "")
@@ -230,9 +249,6 @@ pub(crate) async fn validate_rooms(
 			pin!(services.db["roomserverids"].keys_prefix::<(Ignore, &ServerName), _>(&prefix));
 		while let Some((_, name)) = servers.try_next().await? {
 			ensure!(name == server, "remote server recorded in {room}");
-		}
-		for row in history.rows.iter().chain(&history.originals) {
-			row.check_local(room, server)?;
 		}
 		let create: Value = services
 			.state_accessor

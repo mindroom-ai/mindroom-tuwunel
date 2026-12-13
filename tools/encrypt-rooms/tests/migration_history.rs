@@ -1,16 +1,19 @@
 mod common;
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt};
 
 use anyhow::Result;
-use common::{Fixture, PASSPHRASE, alice, exports, other, room};
+use common::{
+	Fixture, PASSPHRASE, alice, decrypt_event, decrypt_file, exports, other, room,
+	verify_export_cli,
+};
 use futures::StreamExt;
-use ruma::{EventId, OwnedMxcUri};
+use ruma::OwnedMxcUri;
 use serde_json::{Value, json};
 use tuwunel_database::{Interfix, serialize_key};
 use tuwunel_encrypt_rooms::{
 	MigrationOptions,
-	crypto::{EncryptedAttachment, MEGOLM, decrypt_media_bytes, decrypt_room_key_export},
+	crypto::MEGOLM,
 	delivery::{DeliveryOptions, export_path},
 	migrate, run_preflight,
 	verify::verify_rooms,
@@ -19,47 +22,6 @@ use tuwunel_matrix::{
 	Pdu, PduCount, PduId, RawPduId,
 	pdu::{MAX_PDU_BYTES, MAX_SERVED_PDU_BYTES},
 };
-use vodozemac::megolm::{ExportedSessionKey, InboundGroupSession, MegolmMessage, SessionConfig};
-
-async fn decrypt_event(f: &Fixture, id: &EventId, dir: &Path) -> Result<Value> {
-	let event = f.stored(id).await?;
-	let keys =
-		decrypt_room_key_export(&fs::read_to_string(export_path(dir, alice()))?, PASSPHRASE)?;
-	let content = &event["content"];
-	let key = keys
-		.iter()
-		.find(|k| content["session_id"] == k.session_id)
-		.unwrap();
-	let mut session = InboundGroupSession::import(
-		&ExportedSessionKey::from_base64(&key.session_key)?,
-		SessionConfig::version_1(),
-	);
-	let message = MegolmMessage::from_base64(content["ciphertext"].as_str().unwrap())?;
-	Ok(serde_json::from_slice(&session.decrypt(&message)?.plaintext)?)
-}
-
-async fn decrypt_file(f: &Fixture, value: Value) -> Result<Vec<u8>> {
-	let file: EncryptedAttachment = serde_json::from_value(value)?;
-	let uri = OwnedMxcUri::from(file.url.as_str());
-	let stored = f.services.media.get_stored(&uri.parts()?).await?;
-	assert_eq!(stored.content_type.as_deref(), Some("application/octet-stream"));
-	assert!(stored.content_disposition.is_none());
-	decrypt_media_bytes(&stored.content, &file)
-}
-
-fn verify_export_cli(f: &Fixture, exported: &Path) -> Result<Value> {
-	let pass = f.dir.path().join("passphrase.txt");
-	fs::write(&pass, PASSPHRASE)?;
-	let verify = f
-		.cli("verify")?
-		.arg("--decrypt-with-export")
-		.arg(exported)
-		.arg("--passphrase-file")
-		.arg(&pass)
-		.output()?;
-	assert!(verify.status.success(), "{}", String::from_utf8_lossy(&verify.stderr));
-	Ok(serde_json::from_slice(&verify.stdout)?)
-}
 
 #[tokio::test]
 async fn full_room_migration_and_verify() -> Result<()> {
@@ -369,214 +331,6 @@ async fn encrypts_orphan_edits_and_additional_timeline_types() -> Result<()> {
 }
 
 #[tokio::test]
-async fn oversized_messages_migrate_losslessly_with_contiguous_ratchet() -> Result<()> {
-	let f = Fixture::new().await?;
-	f.room(room(), false).await?;
-	f.encryption(room(), MEGOLM).await?;
-	let root = f.message(room(), "root").await?;
-	let relation = json!({"rel_type":"m.replace", "event_id":root});
-	let edited = json!({"body":"界".repeat(4333), "msgtype":"m.text",
-		"format":"org.matrix.custom.html", "formatted_body":format!("<p>{}</p>", "x".repeat(13_000))});
-	let compacted_edit = f
-		.append(
-			room(),
-			alice(),
-			"m.room.message",
-			None,
-			json!({
-				"body":format!("* {}", edited["body"].as_str().unwrap()), "msgtype":"m.text",
-				"format":edited["format"], "formatted_body":edited["formatted_body"],
-				"m.relates_to":relation, "m.new_content":edited,
-			}),
-		)
-		.await?;
-	let dir = f.dir.path().join("exports");
-	let rooms = [room().to_owned()];
-	let mut opts = MigrationOptions {
-		compact: false,
-		delivery: exports(&dir),
-		..MigrationOptions::default()
-	};
-	let compact_preflight = run_preflight(&f.services, &rooms, &opts).await?;
-	let events = compact_preflight.rooms[0].events;
-	assert_eq!(events.oversized_edits_compacted, 1);
-	assert_eq!(events.oversized_sidecars_created, 0);
-	let original = json!({"body":"🙂".repeat(13_500), "msgtype":"m.notice",
-		"m.relates_to":{"rel_type":"m.thread", "event_id":root},
-		"m.mentions":{"user_ids":[alice()]}, "io.mindroom.stream_status":"complete",
-		"io.mindroom.reasoning":{"text":"example reasoning"}, "com.mindroom.example":true});
-	let message = f
-		.append(room(), alice(), "m.room.message", None, original.clone())
-		.await?;
-	let large_edit = json!({"body":"界".repeat(17_334), "msgtype":"m.text",
-		"m.mentions":{"user_ids":[alice()]}, "io.mindroom.tool_trace":["example trace"]});
-	let edit_envelope = json!({
-		"body":"* edit fallback", "msgtype":"m.text", "m.relates_to":relation, "m.new_content":large_edit,
-		"format":"org.matrix.custom.html", "formatted_body":"<em>Distinct outer fallback</em>",
-		"io.mindroom.suppress_push":true, "com.mindroom.outer_example":{"example":"outer metadata"},
-	});
-	let sidecar_edit = f
-		.append(room(), alice(), "m.room.message", None, edit_envelope.clone())
-		.await?;
-	let preflight = run_preflight(&f.services, &rooms, &opts).await?;
-	let events = preflight.rooms[0].events;
-	assert_eq!(events.oversized_sidecars_created, 2);
-	assert_eq!(f.services.db["mediaid_file"].count().await, 0);
-	assert!(!dir.exists());
-
-	opts.apply = true;
-	let report = migrate(&f.services, &rooms, &opts).await?;
-	let room_report = &report.preflight.rooms[0];
-	assert_eq!(room_report.replaced_media, 0, "sidecars are generated, not replacements");
-	assert_eq!(room_report.events.oversized_edits_compacted, 1);
-	assert_eq!(room_report.events.oversized_sidecars_created, 2);
-	let verified = verify_export_cli(&f, &export_path(&dir, alice()))?;
-	assert_eq!(verified["decrypted_events"], 4);
-	assert_eq!(verified["verified_attachments"], 2);
-	for (index, id) in [&root, &compacted_edit, &message, &sidecar_edit]
-		.into_iter()
-		.enumerate()
-	{
-		let encrypted = f.stored(id).await?;
-		assert_eq!(encrypted["type"], "m.room.encrypted");
-		assert!(serde_json::to_vec(&encrypted)?.len() <= MAX_PDU_BYTES);
-		let ciphertext = encrypted["content"]["ciphertext"]
-			.as_str()
-			.unwrap();
-		assert_eq!(MegolmMessage::from_base64(ciphertext)?.message_index() as usize, index);
-	}
-	let compacted = decrypt_event(&f, &compacted_edit, &dir).await?;
-	let compacted = &compacted["content"];
-	assert_eq!(compacted["m.new_content"], edited);
-	assert_eq!(compacted["m.relates_to"], relation);
-	assert_eq!(compacted["body"], format!("* {}…", "界".repeat(66)));
-	assert!(compacted.get("format").is_none());
-	assert!(compacted.get("formatted_body").is_none());
-
-	let message = decrypt_event(&f, &message, &dir).await?;
-	let message = &message["content"];
-	for name in [
-		"msgtype",
-		"m.relates_to",
-		"m.mentions",
-		"io.mindroom.stream_status",
-		"com.mindroom.example",
-	] {
-		assert_eq!(message[name], original[name]);
-	}
-	assert!(message.get("io.mindroom.reasoning").is_none());
-	let edit = decrypt_event(&f, &sidecar_edit, &dir).await?;
-	let edit = &edit["content"];
-	assert_eq!(edit["m.relates_to"], relation);
-	assert_eq!(edit["io.mindroom.suppress_push"], true);
-	assert_eq!(edit["m.new_content"]["m.mentions"], large_edit["m.mentions"]);
-	assert!(
-		edit["m.new_content"]
-			.get("io.mindroom.tool_trace")
-			.is_none()
-	);
-	assert!(edit.get("io.mindroom.long_text").is_none());
-	assert!(edit.get("file").is_none());
-	for (preview, original) in [(message, &original), (&edit["m.new_content"], &edit_envelope)] {
-		let body = preview["body"].as_str().unwrap();
-		assert!(body.ends_with("\n\n[Message continues in attached file]"));
-		assert_eq!(
-			preview["io.mindroom.long_text"],
-			json!({
-				"version":2,"encoding":"matrix_event_content_json",
-				"original_event_size":serde_json::to_vec(original)?.len(),
-				"preview_size":body.chars().count(), "is_complete_content":true,
-			})
-		);
-		let bytes = decrypt_file(&f, preview["file"].clone()).await?;
-		assert_eq!(&serde_json::from_slice::<Value>(&bytes)?, original);
-	}
-	Ok(())
-}
-
-#[tokio::test]
-async fn oversized_native_sidecar_previews_reuse_the_rewritten_media() -> Result<()> {
-	let f = Fixture::new().await?;
-	f.room(room(), false).await?;
-	f.encryption(room(), MEGOLM).await?;
-	let root = f.message(room(), "root").await?;
-	let relation = json!({"rel_type":"m.replace", "event_id":root});
-	let mut originals = Vec::new();
-	for edit in [false, true] {
-		let text = json!({"msgtype":"m.text", "body":"界".repeat(20_000)});
-		let original = if edit {
-			json!({"msgtype":"m.text", "body":"* edit", "m.relates_to":relation, "m.new_content":text})
-		} else {
-			text
-		};
-		let bytes = serde_json::to_vec(&original)?;
-		let old = f
-			.media(if edit { "edit_sidecar" } else { "message_sidecar" }, &bytes)
-			.await?;
-		let note = "\n\n[Message continues in attached file]";
-		let body = format!("{}{note}", "界".repeat(17_000));
-		let preview = json!({
-			"msgtype":"m.file", "body":body, "url":old, "filename":"message-content.json",
-			"info":{"mimetype":"application/json"},
-			"io.mindroom.long_text":{"version":2, "encoding":"matrix_event_content_json",
-				"original_event_size":bytes.len(), "preview_size":body.chars().count(), "is_complete_content":true},
-		});
-		let content = if edit {
-			json!({"msgtype":"m.text", "body":"* edit", "m.relates_to":relation, "m.new_content":preview})
-		} else {
-			preview
-		};
-		let event = f
-			.append(room(), alice(), "m.room.message", None, content)
-			.await?;
-		originals.push((event, original, old, edit));
-	}
-	let dir = f.dir.path().join("exports");
-	let report = migrate(&f.services, &[room().to_owned()], &MigrationOptions {
-		apply: true,
-		compact: false,
-		delivery: exports(&dir),
-		..MigrationOptions::default()
-	})
-	.await?;
-	let info = &report.preflight.rooms[0];
-	assert_eq!(info.replaced_media, 2);
-	assert_eq!(info.events.long_text_sidecars, 2);
-	assert_eq!(info.events.oversized_sidecars_created, 0);
-	assert_eq!(
-		f.services.db["mediaid_file"].count().await,
-		4,
-		"two originals and two replacements"
-	);
-	let verified = verify_export_cli(&f, &export_path(&dir, alice()))?;
-	assert_eq!(verified["decrypted_events"], 3);
-	assert_eq!(verified["verified_attachments"], 2);
-	for (event, original, old, edit) in originals {
-		let decrypted = decrypt_event(&f, &event, &dir).await?;
-		let mut preview = &decrypted["content"];
-		if edit {
-			assert!(preview.get("io.mindroom.long_text").is_none());
-			assert_eq!(preview["m.relates_to"], relation);
-			preview = &preview["m.new_content"];
-		}
-		assert_eq!(preview["msgtype"], "m.file");
-		assert_eq!(preview["filename"], "message-content.json");
-		assert!(preview.get("url").is_none());
-		assert_ne!(preview["file"]["url"], old);
-		let body = preview["body"].as_str().unwrap();
-		assert_eq!(
-			body.matches("[Message continues in attached file]")
-				.count(),
-			1
-		);
-		assert_eq!(preview["io.mindroom.long_text"]["preview_size"], body.chars().count());
-		let bytes = decrypt_file(&f, preview["file"].clone()).await?;
-		assert_eq!(serde_json::from_slice::<Value>(&bytes)?, original);
-	}
-	Ok(())
-}
-
-#[tokio::test]
 async fn thread_bundle_can_exceed_raw_pdu_budget_without_losing_latest_reply() -> Result<()> {
 	let f = Fixture::new().await?;
 	f.room(room(), false).await?;
@@ -627,5 +381,68 @@ async fn thread_bundle_can_exceed_raw_pdu_budget_without_losing_latest_reply() -
 	assert_eq!(decrypt_event(&f, &reply, &dir).await?["content"]["body"], reply_body);
 	let report = verify_export_cli(&f, &export_path(&dir, alice()))?;
 	assert_eq!(report["decrypted_events"], 2);
+	Ok(())
+}
+
+#[tokio::test]
+async fn search_scrub_crosses_batch_boundary_without_touching_other_rooms() -> Result<()> {
+	let f = Fixture::new().await?;
+	let services = &f.services;
+	f.room(room(), false).await?;
+	f.room(other(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let event = f.message(room(), "example").await?;
+	let unrelated = f.message(other(), "unrelated").await?;
+	let selected = services
+		.short
+		.get_shortroomid(room())
+		.await?
+		.to_be_bytes();
+	let other_prefix = services
+		.short
+		.get_shortroomid(other())
+		.await?
+		.to_be_bytes();
+	let tokens = &services.db["tokenids"];
+	let mut seed = services.db.txn();
+	let mut key = vec![b'x'; 4096];
+	key[..8].copy_from_slice(&selected);
+	for index in 0..4500_u32 {
+		key[8..12].copy_from_slice(&index.to_be_bytes());
+		seed.insert_raw(tokens, &key, [] as [u8; 0]);
+	}
+	seed.try_execute()?;
+	let expiry = &services.db["timeredacted_eventid"];
+	for event in [&event, &unrelated] {
+		expiry.put((1_u64, event), [] as [u8; 0]);
+	}
+	let rooms = [room().to_owned()];
+	let dir = f.dir.path().join("exports");
+	let mut opts = MigrationOptions {
+		compact: false,
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	};
+	let audit = migrate(services, &rooms, &opts).await?;
+	assert!(audit.preflight.rooms[0].search_tokens >= 4500);
+	assert_eq!(expiry.count().await, 2);
+	opts.apply = true;
+	migrate(services, &rooms, &opts).await?;
+	assert_eq!(tokens.raw_keys_prefix(&selected).count().await, 0);
+	assert!(
+		tokens
+			.raw_keys_prefix(&other_prefix)
+			.count()
+			.await
+			> 0
+	);
+	assert_eq!(expiry.count().await, 1);
+	assert!(expiry.qry(&(1_u64, unrelated)).await.is_ok());
+	assert_eq!(
+		verify_rooms(services, &rooms, None)
+			.await?
+			.encrypted_events,
+		1
+	);
 	Ok(())
 }

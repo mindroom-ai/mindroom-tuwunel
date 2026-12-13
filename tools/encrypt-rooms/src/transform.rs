@@ -4,22 +4,24 @@ use anyhow::{Context, Result, ensure};
 use ruma::{OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tuwunel_core::utils::result::NotFound;
 use tuwunel_service::Services;
 use zeroize::Zeroizing;
 
 use crate::{
 	crypto::{MigrationIdentity, MigrationSession},
 	media::{MediaMigrationState, is_sidecar, rewrite_content_media},
-	preflight::{History, TIMELINE, event_id},
+	preflight::{History, TIMELINE, event_id, load_row},
 };
 
+mod history;
 mod pdu;
 mod sidecar;
 
+use history::{HistoryIndex, rewrite_outliers};
 pub(crate) use pdu::verify_bundles;
 use pdu::{
-	client_event, encode, encrypted_pdu, encrypted_pdu_fits, plaintext_bytes, rewrite_bundles,
+	client_event, encode, encrypted_pdu, encrypted_pdu_fits, has_bundles, plaintext_bytes,
+	rewrite_bundles,
 };
 use sidecar::{SidecarRef, compact_edit, require_text_message, sidecar_preview};
 
@@ -56,7 +58,7 @@ pub struct RoomMigrationResult {
 	pub events: Inventory,
 	pub sessions: Vec<CohortSession>,
 	pub media: MediaMigrationState,
-	pub(crate) removed_contents: Vec<Value>,
+	pub(crate) removed_outlier_keys: Vec<Vec<u8>>,
 	pub(crate) identities: BTreeMap<OwnedUserId, MigrationIdentity>,
 	pub(crate) writes: Vec<Rewrite>,
 }
@@ -100,9 +102,11 @@ pub(crate) async fn transform_room(
 	room: &RoomId,
 	history: &History,
 	joined: &[OwnedUserId],
-	dry_run: bool,
+	opts: &crate::MigrationOptions<'_>,
 	device_ids: &mut BTreeSet<OwnedDeviceId>,
 ) -> Result<RoomMigrationResult> {
+	let dry_run = !opts.apply;
+	let retain_writes = opts.apply || opts.delete_unreferenced_media;
 	let mut result = RoomMigrationResult {
 		room_id: room.to_owned(),
 		events: Inventory::default(),
@@ -110,61 +114,42 @@ pub(crate) async fn transform_room(
 		identities: BTreeMap::new(),
 		media: MediaMigrationState::default(),
 		writes: Vec::new(),
-		removed_contents: Vec::new(),
+		removed_outlier_keys: Vec::new(),
 	};
 	let mut cohorts = BTreeMap::new();
-	let mut timeline = BTreeMap::<&ruma::EventId, &crate::preflight::Row>::new();
-	let mut dependencies = BTreeSet::new();
-	let mut auth = BTreeSet::new();
-	for row in &history.rows {
-		let pdu = &row.pdu;
-		if row.column == TIMELINE {
-			ensure!(
-				timeline
-					.insert(pdu.event_id.as_ref(), row)
-					.is_none(),
-				"duplicate timeline event {}",
-				pdu.event_id
-			);
-		}
-		auth.extend(pdu.auth_events.iter());
-		dependencies.extend(pdu.prev_events.iter().map(|id| &**id));
-		dependencies.extend(pdu.redacts.as_deref());
-		dependencies.extend(event_id(&row.value["content"]["redacts"]).ok());
-		dependencies.extend(event_id(&row.value["content"][RELATION]["event_id"]).ok());
-	}
+	let index = HistoryIndex::read(services, room, history).await?;
 	let mut encrypted = BTreeMap::new();
-	for (id, row) in &timeline {
-		if row.value["type"] == ENCRYPTED {
-			encrypted.insert((*id).to_owned(), client_event(&row.value));
-		}
-	}
-	let mut changed = BTreeMap::new();
+	let mut deferred = Vec::new();
 	// Walk in timeline order so each ratchet begins with the oldest event in its cohort.
-	for row in history
-		.rows
-		.iter()
-		.filter(|row| row.column == TIMELINE)
-	{
+	for key in &history.timeline_keys {
+		let row = load_row(services, TIMELINE, key).await?;
 		let pdu = &row.pdu;
-		if !plaintext(&row.value) {
+		let mut value = row.value;
+		if !plaintext(&value) {
 			result.events.skipped_events += 1;
-			result.events.redacted += usize::from(redacted(&row.value));
-			result.events.already_encrypted += usize::from(row.value["type"] == ENCRYPTED);
+			result.events.redacted += usize::from(redacted(&value));
+			let is_encrypted = value["type"] == ENCRYPTED;
+			result.events.already_encrypted += usize::from(is_encrypted);
+			if is_encrypted && index.needed_encrypted.contains(&pdu.event_id) {
+				encrypted.insert(pdu.event_id.clone(), client_event(&value));
+			}
+			if has_bundles(&value) {
+				deferred.push((key, value, false));
+			}
 			continue;
 		}
 		ensure!(
-			!auth.contains(&pdu.event_id),
+			!index.auth.contains(&pdu.event_id),
 			"timeline event {} is an authorization dependency",
 			pdu.event_id
 		);
-		let mut value = row.value.clone();
-		let original_kind = row.value["type"]
+		let original_kind = value["type"]
 			.as_str()
 			.context("missing PDU type")?;
-		let kind = payload_type(original_kind).with_context(|| {
-			format!("unsupported plaintext timeline type at {}", pdu.event_id)
-		})?;
+		let kind = payload_type(original_kind)
+			.with_context(|| format!("unsupported plaintext timeline type at {}", pdu.event_id))?
+			.to_owned();
+		let is_message = original_kind == MESSAGE;
 		if original_kind == "m.sticker" {
 			result.events.stickers_converted += 1;
 			value["content"]["msgtype"] = json!("m.image");
@@ -172,13 +157,13 @@ pub(crate) async fn transform_room(
 		let edit = value["content"][RELATION]["rel_type"] == REPLACE;
 		if edit {
 			let target = event_id(&value["content"][RELATION]["event_id"])?;
-			let target_row = timeline.get(target);
-			if let Some(target) = target_row {
+			let target_row = index.timeline.get(target);
+			if let Some(meta) = target_row {
 				ensure!(
-					target.pdu.event_id != pdu.event_id
-						&& target.pdu.sender == pdu.sender
-						&& target.pdu.state_key.is_none()
-						&& (target.value["type"] == ENCRYPTED || target.pdu.kind == pdu.kind),
+					target != &*pdu.event_id
+						&& meta.sender == pdu.sender
+						&& !meta.is_state
+						&& (meta.is_encrypted || meta.kind == pdu.kind),
 					"edit target doesn't match its sender or type at {}",
 					pdu.event_id
 				);
@@ -186,7 +171,7 @@ pub(crate) async fn transform_room(
 			let edited = &value["content"][NEW_CONTENT];
 			ensure!(
 				edited.is_object()
-					&& (original_kind != MESSAGE
+					&& (!is_message
 						|| (edited["body"].is_string() && edited["msgtype"].is_string())),
 				"invalid m.new_content on edit {}",
 				pdu.event_id
@@ -233,7 +218,7 @@ pub(crate) async fn transform_room(
 				.identities
 				.insert(pdu.sender.clone(), MigrationIdentity::new(device_id));
 		}
-		let index = *cohorts
+		let session_index = *cohorts
 			.entry((pdu.sender.clone(), recipients.clone()))
 			.or_insert_with(|| {
 				let index = result.sessions.len();
@@ -249,8 +234,8 @@ pub(crate) async fn transform_room(
 			usize::from(is_sidecar(&content)) + usize::from(is_sidecar(&content[NEW_CONTENT]));
 		rewrite_content_media(services, &mut content, &pdu.sender, dry_run, &mut result.media)
 			.await?;
-		let session = &mut result.sessions[index].session;
-		let mut plaintext = plaintext_bytes(room, kind, &content)?;
+		let session = &mut result.sessions[session_index].session;
+		let mut plaintext = plaintext_bytes(room, &kind, &content)?;
 		if !encrypted_pdu_fits(&value, &content, session, plaintext.len())? {
 			ensure!(
 				kind == MESSAGE && content.is_object(),
@@ -262,7 +247,7 @@ pub(crate) async fn transform_room(
 					&value,
 					content,
 					session,
-					plaintext_bytes(room, kind, content)?.len(),
+					plaintext_bytes(room, &kind, content)?.len(),
 				)
 			};
 			let existing = SidecarRef::existing(&content, edit)
@@ -297,64 +282,44 @@ pub(crate) async fn transform_room(
 				content = sidecar_preview(&content, edit, sidecar, fits)
 					.with_context(|| format!("sizing sidecar preview at {}", pdu.event_id))?;
 			}
-			plaintext = plaintext_bytes(room, kind, &content)?;
+			plaintext = plaintext_bytes(room, &kind, &content)?;
 		}
 		let ciphertext = session.outbound.encrypt(&*plaintext).to_base64();
 		let value = encrypted_pdu(value, &content, session, ciphertext);
-		encrypted.insert(pdu.event_id.clone(), client_event(&value));
-		changed.insert(pdu.event_id.clone(), value);
+		if index.needed_encrypted.contains(&pdu.event_id) {
+			encrypted.insert(pdu.event_id.clone(), client_event(&value));
+		}
 		result.events.encrypted_events += 1;
-	}
-	for row in &history.rows {
-		let id = &row.pdu.event_id;
-		let mut value = row.value.clone();
-		let mut dirty = false;
-		if row.column == TIMELINE {
-			if let Some(new) = changed.remove(id) {
-				value = new;
-				dirty = true;
-			}
-		} else if plaintext(&value) {
-			ensure!(!auth.contains(id), "non-state outlier {id} is an authorization dependency");
-			let replacement = if let Some(original) = timeline.get::<ruma::EventId>(id) {
-				ensure!(
-					original.pdu.sender == row.pdu.sender && original.pdu.state_key.is_none(),
-					"ambiguous outlier/timeline pair {id}"
-				);
-				encrypted.get(id)
-			} else {
-				ensure!(
-					!dependencies.contains::<ruma::EventId>(id)
-						&& services.db["eventid_pduid"]
-							.get(id)
-							.await
-							.present()?
-							.is_none(),
-					"ambiguous dependency on non-timeline outlier {id}"
-				);
-				None
-			};
-			if let Some(replacement) = replacement {
-				value["type"] = json!(ENCRYPTED);
-				value["content"] = replacement["content"].clone();
-			} else {
-				result
-					.removed_contents
-					.push(std::mem::replace(&mut value["content"], json!({})));
-			}
-			dirty = true;
-			result.events.outliers_scrubbed += 1;
-		}
-		dirty |= rewrite_bundles(&mut value, &encrypted, &mut result.events);
-		if dirty {
-			result.writes.push(Rewrite {
-				column: row.column,
-				key: row.key.clone(),
-				bytes: encode(value)?,
-			});
+		if has_bundles(&value) {
+			deferred.push((key, value, true));
+		} else {
+			result.stage(TIMELINE, key, value, retain_writes)?;
 		}
 	}
+	for (key, mut value, was_encrypted) in deferred {
+		if rewrite_bundles(&mut value, &encrypted, &mut result.events) || was_encrypted {
+			result.stage(TIMELINE, key, value, retain_writes)?;
+		}
+	}
+	rewrite_outliers(services, history, &index, &encrypted, &mut result, opts).await?;
 	Ok(result)
+}
+
+impl RoomMigrationResult {
+	fn stage(
+		&mut self,
+		column: &'static str,
+		key: &[u8],
+		value: Value,
+		retain: bool,
+	) -> Result<()> {
+		let bytes = encode(value)?;
+		if retain {
+			self.writes
+				.push(Rewrite { column, key: key.to_vec(), bytes });
+		}
+		Ok(())
+	}
 }
 
 #[cfg(test)]

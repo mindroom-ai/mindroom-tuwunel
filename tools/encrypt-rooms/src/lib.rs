@@ -33,8 +33,8 @@ use media::{
 	plan_deletions,
 };
 use preflight::{
-	History, MemberReadiness, PreflightSummary, RoomPreflightReport, joined_members,
-	member_readiness, prefix_count, read_histories, validate_rooms,
+	History, MemberReadiness, ORIGINALS, OUTLIERS, PreflightSummary, RoomPreflightReport,
+	joined_members, member_readiness, prefix_count, read_histories, validate_rooms,
 };
 use transform::{RoomMigrationResult, transform_room};
 
@@ -191,8 +191,8 @@ async fn prepare(
 				readiness.insert(user.clone(), ready);
 			}
 		}
-		let plan = transform_room(services, room, history, &joined, !opts.apply, &mut device_ids)
-			.await?;
+		let plan =
+			transform_room(services, room, history, &joined, opts, &mut device_ids).await?;
 		for mxc in plan.media.new_mxcs() {
 			ensure!(media_ids.insert(mxc.clone()), "generated media identifier collision");
 		}
@@ -205,7 +205,7 @@ async fn prepare(
 				.collect(),
 			events: plan.events,
 			search_tokens: prefix_count(services, "tokenids", &history.prefix).await?,
-			retained_originals: history.originals.len(),
+			retained_originals: history.original_keys.len(),
 			replaced_media: plan.media.replaced_mxcs().len(),
 			inline_mxc_warnings: plan
 				.media
@@ -247,34 +247,25 @@ pub async fn migrate(
 	);
 	let Plan { histories, readiness, mut rooms, summary } =
 		prepare(services, room_ids, opts).await?;
-	let mut txn = services.db.txn();
-	let mut touched = BTreeSet::new();
-	scrub::scrub_room(services, histories.values(), &mut txn, &mut touched).await?;
-	for room in &rooms {
-		for change in &room.writes {
-			txn.insert_raw(&services.db[change.column], &change.key, &change.bytes);
-			touched.insert(change.column);
-		}
-	}
 	let media = if opts.delete_unreferenced_media {
 		let mut overlay = Overlay::new();
 		let mut old_mxcs = BTreeSet::new();
 		let mut protected = BTreeSet::new();
 		let originals = histories
 			.values()
-			.flat_map(|history| &history.originals);
-		inventory_removed_media(
-			services,
-			originals.clone().map(|row| &row.value).chain(
+			.flat_map(|history| &history.original_keys);
+		let removed = originals
+			.clone()
+			.map(|key| (ORIGINALS, key.as_slice()))
+			.chain(
 				rooms
 					.iter()
-					.flat_map(|room| &room.removed_contents),
-			),
-			&mut old_mxcs,
-		)
-		.await?;
-		for original in originals {
-			overlay.insert((original.column, &original.key), None);
+					.flat_map(|room| &room.removed_outlier_keys)
+					.map(|key| (OUTLIERS, key.as_slice())),
+			);
+		inventory_removed_media(services, removed, &mut old_mxcs).await?;
+		for key in originals {
+			overlay.insert((ORIGINALS, key.as_slice()), None);
 		}
 		for room in &rooms {
 			for change in &room.writes {
@@ -282,6 +273,7 @@ pub async fn migrate(
 			}
 			old_mxcs.extend(room.media.replaced_mxcs());
 			protected.extend(room.media.inline_mxc_warnings.iter().cloned());
+			protected.extend(room.media.retained_encrypted_mxcs.iter().cloned());
 		}
 		plan_deletions(services, &old_mxcs, overlay, protected).await?
 	} else {
@@ -300,8 +292,7 @@ pub async fn migrate(
 
 	// Validation and ciphertext planning finished before any write.
 	// Write and sync blobs and keys first: a failure must not publish unreadable history.
-	// The history and auxiliary deletes are committed together, then old files
-	// can be removed without leaving a live event pointing at an absent blob.
+	let mut touched = BTreeSet::new();
 	deliver_keys(services, delivery, &mut touched).await?;
 	for room in &mut rooms {
 		if room.media.has_pending() {
@@ -310,7 +301,16 @@ pub async fn migrate(
 		room.media.store(services).await?;
 	}
 	services.db.engine.sync()?;
+	let mut txn = services.db.txn();
+	for room in &mut rooms {
+		for change in room.writes.drain(..) {
+			txn.insert_raw(&services.db[change.column], change.key, change.bytes);
+			touched.insert(change.column);
+		}
+	}
+	scrub::scrub_events(services, histories.values(), &mut txn, &mut touched).await?;
 	txn.try_execute()?;
+	scrub::scrub_search_indexes(services, histories.values(), &mut touched).await?;
 	for history in histories.values() {
 		ensure!(
 			prefix_count(services, "tokenids", &history.prefix).await? == 0,
