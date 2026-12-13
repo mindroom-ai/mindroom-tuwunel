@@ -43,7 +43,11 @@ pub(in crate::rooms) async fn load_shortstatehash_info_checked(
 	};
 	let mut frames = Vec::with_capacity(chain.len());
 	for (hash, Diff { parent, added, removed }) in chain.into_iter().rev() {
-		let diff = StateDiff { parent, added: Arc::new(added), removed: Arc::new(removed) };
+		let diff = StateDiff {
+			parent,
+			added: Arc::new(added),
+			removed: Arc::new(removed),
+		};
 		frames.push(materialize_frame(hash, diff, frames.last()));
 	}
 	Ok(frames)

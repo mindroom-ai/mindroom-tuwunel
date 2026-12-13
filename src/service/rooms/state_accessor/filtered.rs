@@ -7,8 +7,10 @@ use tuwunel_database::{Get, Handle, Map, SEP};
 use tuwunel_matrix::{Event, Pdu};
 
 use crate::rooms::{
-	ephemeral::type_matches, short::ShortStateHash,
-	state_compressor::parse_compressed_state_event, timeline::Mapped,
+	ephemeral::type_matches,
+	short::ShortStateHash,
+	state_compressor::{CompressedState, parse_compressed_state_event},
+	timeline::Mapped,
 };
 
 /// Compiled MSC4497 event-type patterns.
@@ -70,26 +72,40 @@ impl StateTypeFilter {
 /// Like `is_encrypted_room`, this is best effort. It gates response formatting,
 /// including for departure snapshots, and does not replace selected PDU checks.
 #[implement(super::Service)]
-pub async fn is_encrypted_room_checked(&self, room_id: &RoomId) -> bool {
-	let Ok(Mapped::Event(id)) = self
-		.room_state_get_id_checked(room_id, &StateEventType::RoomEncryption, "")
-		.await
-	else {
+async fn is_encrypted_room_checked(
+	&self,
+	room_id: &RoomId,
+	shortstatehash: ShortStateHash,
+	state: &CompressedState,
+) -> bool {
+	let Ok(Mapped::Event(current_hash)) = self.room_shortstatehash_checked(room_id).await else {
 		return false;
 	};
 
-	let pdu = self.services.timeline.get_checked::<Pdu>(&id);
-	matches!(pdu.await, Ok(Mapped::Event(_)))
+	let current;
+	let state = if current_hash == shortstatehash {
+		state
+	} else {
+		let Ok(Mapped::Event(rebuilt)) = self.full_state_checked(current_hash).await else {
+			return false;
+		};
+		current = rebuilt;
+		&current
+	};
+	self.pdu_from_state_checked(state, &StateEventType::RoomEncryption, "")
+		.await
+		.is_ok()
 }
 
 /// Reads every selected PDU from one checked state snapshot, or fails the entire read.
+/// For a nonempty result, also reports current encryption for response formatting.
 #[implement(super::Service)]
 pub async fn state_filtered_pdus_strict(
 	&self,
 	room_id: &RoomId,
 	shortstatehash: ShortStateHash,
 	filter: &StateTypeFilter,
-) -> Result<Vec<Pdu>> {
+) -> Result<(Vec<Pdu>, bool)> {
 	let Mapped::Event(state) = self
 		.full_state_checked(shortstatehash)
 		.await
@@ -98,12 +114,13 @@ pub async fn state_filtered_pdus_strict(
 		return Err!(Database("Damaged state snapshot {shortstatehash}"));
 	};
 	if filter.is_empty() {
-		return Ok(Vec::new());
+		return Ok((Vec::new(), false));
 	}
 
 	let db = &self.services.db;
 	let entries: Vec<_> = state
-		.into_iter()
+		.iter()
+		.copied()
 		.map(parse_compressed_state_event)
 		.collect();
 	let selected = {
@@ -127,7 +144,7 @@ pub async fn state_filtered_pdus_strict(
 		selected
 	};
 	if selected.is_empty() {
-		return Ok(Vec::new());
+		return Ok((Vec::new(), false));
 	}
 
 	let rows = batch(
@@ -137,7 +154,7 @@ pub async fn state_filtered_pdus_strict(
 			.map(|(_, _, event)| event.to_be_bytes()),
 	)
 	.await?;
-	stream::iter(selected.iter().zip(rows))
+	let pdus = stream::iter(selected.iter().zip(rows))
 		.broad_then(async |((kind, state_key, event), row)| {
 			let event_id = from_utf8(&row)
 				.ok()
@@ -168,7 +185,11 @@ pub async fn state_filtered_pdus_strict(
 			Ok(pdu)
 		})
 		.try_collect()
-		.await
+		.await?;
+	let encrypted = self
+		.is_encrypted_room_checked(room_id, shortstatehash, &state)
+		.await;
+	Ok((pdus, encrypted))
 }
 
 async fn batch<'a>(

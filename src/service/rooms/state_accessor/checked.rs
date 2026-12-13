@@ -60,16 +60,23 @@ pub(crate) async fn room_state_checked(
 	&self,
 	room_id: &RoomId,
 ) -> Result<Mapped<CompressedState>> {
-	let shortstatehash = self.services.db["roomid_shortstatehash"]
-		.get(room_id)
-		.map_ok(|value| u64_from_bytes(&value).ok())
-		.await?;
-
-	let Some(shortstatehash) = shortstatehash else {
+	let Mapped::Event(shortstatehash) = self.room_shortstatehash_checked(room_id).await? else {
 		return Ok(Mapped::Damaged);
 	};
 
 	self.full_state_checked(shortstatehash).await
+}
+
+/// Reads the current state hash without accepting a malformed room pointer.
+#[implement(Service)]
+pub(super) async fn room_shortstatehash_checked(
+	&self,
+	room_id: &RoomId,
+) -> Result<Mapped<ShortStateHash>> {
+	let value = self.services.db["roomid_shortstatehash"]
+		.get(room_id)
+		.await?;
+	Ok(u64_from_bytes(&value).map_or(Mapped::Damaged, Mapped::Event))
 }
 
 /// Rebuilds one state from its diff chain as `load_shortstatehash_info` does.
@@ -114,7 +121,12 @@ pub(super) async fn pdu_from_state_checked(
 		return Err!(Database("Damaged state slot {event_type}/{state_key}"));
 	};
 
-	match self.services.timeline.get_checked(&event_id).await? {
+	match self
+		.services
+		.timeline
+		.get_checked(&event_id)
+		.await?
+	{
 		| Mapped::Event(pdu) => Ok(pdu),
 		| Mapped::Damaged => Err!(Database("The timeline position of {event_id} is damaged.")),
 	}

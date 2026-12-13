@@ -66,18 +66,11 @@ pub(super) async fn room_state(
 			err!(Request(Forbidden("You don't have permission to view the room state.")))
 		})?;
 
-	let pdus = services
+	let (pdus, encrypted) = services
 		.state_accessor
 		.state_filtered_pdus_strict(room_id, shortstatehash, filter)
 		.await?;
-	if pdus.is_empty() {
-		return Ok(Vec::new());
-	}
 
-	let encrypted = services
-		.state_accessor
-		.is_encrypted_room_checked(room_id)
-		.await;
 	Ok(stream::iter(pdus)
 		.map(|pdu| pdu.served_unfolded_to(Some(sender_user)))
 		.broad_then(async |pdu| with_membership(services, pdu, sender_user, encrypted).await)

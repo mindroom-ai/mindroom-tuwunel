@@ -1487,7 +1487,8 @@ Patterns are case-sensitive and match the whole type; each `*` matches zero
 or more characters anywhere in the type, including Unicode. Omitting the
 parameter keeps the original unfiltered path. `[]` selects no events but
 still checks room access and reconstructs the visible snapshot. Malformed
-or repeated filters return `400 M_INVALID_PARAM` after authentication.
+query parameter names and malformed or repeated filters return
+`400 M_INVALID_PARAM` after authentication.
 `/_matrix/client/versions` advertises `cc.koja.types` for the query and
 `io.mindroom.strict_filtered_state.v1` for the fail-closed behavior.
 
@@ -1500,8 +1501,8 @@ classification and event selection use only that hash's reconstructed diff
 chain, even if the room advances. This is not a database-wide transaction or
 a freeze of read-time visibility and formatting lookups; in particular,
 `unsigned.membership` still uses the room's current encryption flag. That
-lookup uses checked reads for formatting and stays best effort; it is not
-needed for an empty response.
+best-effort lookup uses checked reads. It reuses the rebuilt snapshot if it
+is still current and is skipped for an empty response.
 
 For a non-empty filter, completeness checks cover the snapshot diff chain,
 all reverse state-key rows and conflicting slots, and the selected events'

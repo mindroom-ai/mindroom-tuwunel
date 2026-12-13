@@ -60,18 +60,18 @@ fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
 		let request = (&owner, room.as_ref());
 		clear_state_cache(&services);
 		snapshot
-			.check(
-				&services,
-				request,
-				&[Some(b"bad"), None, Some(&statehash.to_be_bytes())],
-				&[(&empty, None), (&selected, None)],
-			)
+			.check(&services, request, &[Some(b"bad"), None, Some(&statehash.to_be_bytes())], &[
+				(&empty, None),
+				(&selected, None),
+			])
 			.await;
 
 		let encryption = types_query(&[ENCRYPTION]);
 		let (status, body) = owner.get_state(&room, &encryption).await;
 		assert_eq!(status, StatusCode::OK, "{body}");
-		let encryption_id = body[0]["event_id"].as_str().expect("encryption event ID");
+		let encryption_id = body[0]["event_id"]
+			.as_str()
+			.expect("encryption event ID");
 		let encryption_id = EventId::parse(encryption_id)?;
 		let encryption_position =
 			Row::read(&services, "eventid_pduid", encryption_id.as_bytes()).await?;
@@ -202,8 +202,7 @@ async fn check_visibility_faults(services: &Services, owner: &Client<'_>) -> Res
 		.state
 		.get_room_shortstatehash(&room)
 		.await?;
-	let snapshot =
-		Row::read(services, "shortstatehash_statediff", current.to_be_bytes()).await?;
+	let snapshot = Row::read(services, "shortstatehash_statediff", current.to_be_bytes()).await?;
 	let cycle = current.to_be_bytes();
 	for replacement in [Some(b"bad".as_slice()), None, Some(cycle.as_slice())] {
 		snapshot.write(services, replacement);

@@ -4,6 +4,8 @@
 //! fixed-width record. Reconstructed parent chains are cached to make repeated
 //! state resolution inexpensive while bounding persistent diff depth.
 
+mod checked;
+
 use std::{
 	collections::{BTreeSet, HashMap},
 	fmt::{Debug, Write},
@@ -250,7 +252,12 @@ fn materialize_frame(
 		},
 	};
 
-	ShortStateInfo { shortstatehash, added, removed, full_state }
+	ShortStateInfo {
+		shortstatehash,
+		full_state,
+		added,
+		removed,
+	}
 }
 
 /// Compresses a stream of state-key and event-ID pairs.

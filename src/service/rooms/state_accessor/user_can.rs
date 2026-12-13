@@ -22,7 +22,7 @@ use tuwunel_core::{
 		BoolExt, FutureBoolExt, OptionExt, future::TryExtExt, result::NotFound, time::now_millis,
 	},
 };
-use tuwunel_matrix::{Event, Pdu, PduCount, RawPduId, StateKey, pdu::PduBuilder};
+use tuwunel_matrix::{Event, PduCount, RawPduId, StateKey, pdu::PduBuilder};
 
 use crate::rooms::{short::ShortStateHash, state::RoomMutexGuard, timeline::Mapped};
 
@@ -655,7 +655,8 @@ async fn departure_event_count(&self, user_id: &UserId, room_id: &RoomId) -> Res
 		let Mapped::Event(state) = self.room_state_checked(room_id).await? else {
 			return Err!(Database("Damaged current state for {room_id}"));
 		};
-		self.pdu_from_state_checked(&state, &kind, key).await?
+		self.pdu_from_state_checked(&state, &kind, key)
+			.await?
 	};
 
 	for _ in 0..MEMBERSHIP_STEPS {
@@ -667,7 +668,9 @@ async fn departure_event_count(&self, user_id: &UserId, room_id: &RoomId) -> Res
 		let Mapped::Event(state) = self.full_state_checked(before).await? else {
 			return Err!(Database("Damaged state snapshot {before}"));
 		};
-		let previous = self.pdu_from_state_checked(&state, &kind, key).await?;
+		let previous = self
+			.pdu_from_state_checked(&state, &kind, key)
+			.await?;
 		if previous.membership_for(user_id) == Some(MembershipState::Join) {
 			let content: RoomMemberEventContent = member.get_content()?;
 			if !matches!(content.membership, MembershipState::Leave | MembershipState::Ban) {
