@@ -25,6 +25,7 @@ fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
 	Harness::new("filtered-state-faults", [])?.with_services(async |services| {
 		let (router, _guard) = router(&services);
 		let owner = Client::new(&router, &services, "owner").await?;
+		check_visibility_faults(&services, &owner).await?;
 		let room = owner.create_room(true).await?;
 		let selected = owner
 			.put_state(&room, SELECTED, KEY, json!({"value": 1}))
@@ -57,13 +58,7 @@ fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
 		let snapshot =
 			Row::read(&services, "shortstatehash_statediff", statehash.to_be_bytes()).await?;
 		let request = (&owner, room.as_ref());
-		// Room creation and the healthy reads above can warm the unchecked state cache.
-		services
-			.state_compressor
-			.stateinfo_cache
-			.lock()
-			.expect("state cache lock")
-			.clear();
+		clear_state_cache(&services);
 		snapshot
 			.check(
 				&services,
@@ -173,6 +168,70 @@ fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
 		outlier.write(&services, None);
 		Ok(())
 	})
+}
+
+async fn check_visibility_faults(services: &Services, owner: &Client<'_>) -> Result {
+	let outsider = Client::new(owner.router, services, "outsider").await?;
+	let departed = Client::new(owner.router, services, "departed").await?;
+	let room = owner.create_room(false).await?;
+	owner
+		.action(&room, "invite", json!({"user_id": departed.user}))
+		.await;
+	departed.action(&room, "join", json!({})).await;
+	let before_leave = services
+		.state
+		.get_room_shortstatehash(&room)
+		.await?;
+	departed.action(&room, "leave", json!({})).await;
+	owner
+		.put_state(
+			&room,
+			"m.room.history_visibility",
+			"",
+			json!({"history_visibility": "world_readable"}),
+		)
+		.await;
+
+	let empty = types_query(&[]);
+	let selected = types_query(&["m.room.create"]);
+	let empty_state = json!([]);
+	assert_read((&outsider, &room), &empty, Some(&empty_state), "world-readable").await;
+	assert_read((&departed, &room), &empty, Some(&empty_state), "departure").await;
+
+	let current = services
+		.state
+		.get_room_shortstatehash(&room)
+		.await?;
+	let snapshot =
+		Row::read(services, "shortstatehash_statediff", current.to_be_bytes()).await?;
+	let cycle = current.to_be_bytes();
+	for replacement in [Some(b"bad".as_slice()), None, Some(cycle.as_slice())] {
+		snapshot.write(services, replacement);
+		for client in [&outsider, &departed] {
+			clear_state_cache(services);
+			assert_read((client, &room), &empty, None, "current visibility snapshot").await;
+			assert_read((client, &room), &selected, None, "current visibility snapshot").await;
+		}
+	}
+	snapshot.write(services, Some(&snapshot.original));
+
+	let predecessor =
+		Row::read(services, "shortstatehash_statediff", before_leave.to_be_bytes()).await?;
+	clear_state_cache(services);
+	predecessor
+		.check(services, (&departed, &room), &[Some(b"bad"), None], &[(&empty, None)])
+		.await;
+	assert_read((&departed, &room), &empty, Some(&empty_state), "restored departure").await;
+	Ok(())
+}
+
+fn clear_state_cache(services: &Services) {
+	services
+		.state_compressor
+		.stateinfo_cache
+		.lock()
+		.expect("state cache lock")
+		.clear();
 }
 
 struct Row {

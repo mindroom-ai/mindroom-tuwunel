@@ -223,37 +223,34 @@ async fn new_shortstatehash_info(
 	&self,
 	shortstatehash: ShortStateHash,
 ) -> Result<ShortStateInfoVec> {
-	let StateDiff { parent, added, removed } = self.get_statediff(shortstatehash).await?;
-
-	let Some(parent) = parent else {
-		return Ok(vec![ShortStateInfo {
-			shortstatehash,
-			full_state: added.clone(),
-			added,
-			removed,
-		}]);
+	let diff = self.get_statediff(shortstatehash).await?;
+	let mut stack = match diff.parent {
+		| Some(parent) => Box::pin(self.load_shortstatehash_info(parent)).await?,
+		| None => Vec::new(),
 	};
-
-	let mut stack = Box::pin(self.load_shortstatehash_info(parent)).await?; // recursion cycle
-
-	let top = stack.last().expect("at least one frame");
-
-	let mut full_state = (*top.full_state).clone();
-	full_state.extend(added.iter().copied());
-
-	let removed = (*removed).clone();
-	for r in &removed {
-		full_state.remove(r);
-	}
-
-	stack.push(ShortStateInfo {
-		shortstatehash,
-		added,
-		removed: Arc::new(removed),
-		full_state: Arc::new(full_state),
-	});
+	stack.push(materialize_frame(shortstatehash, diff, stack.last()));
 
 	Ok(stack)
+}
+
+fn materialize_frame(
+	shortstatehash: ShortStateHash,
+	StateDiff { added, removed, .. }: StateDiff,
+	parent: Option<&ShortStateInfo>,
+) -> ShortStateInfo {
+	let full_state = match parent {
+		| None => added.clone(),
+		| Some(parent) => {
+			let mut state = (*parent.full_state).clone();
+			state.extend(added.iter().copied());
+			for entry in removed.iter() {
+				state.remove(entry);
+			}
+			Arc::new(state)
+		},
+	};
+
+	ShortStateInfo { shortstatehash, added, removed, full_state }
 }
 
 /// Compresses a stream of state-key and event-ID pairs.

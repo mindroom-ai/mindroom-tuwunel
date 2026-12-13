@@ -1,19 +1,18 @@
-//! Check-only reads of room state.
+//! Reads room state without trusting stored rows or the live snapshot cache.
 //!
-//! The live readers rebuild a room's state through typed decoders, an unchecked
-//! slice and a cache of rebuilt chains, so a damaged row there panics, fails, or
-//! hides behind a warm cache. Integrity checks resolve state through here
-//! instead, from storage alone, where a damaged row is `Mapped::Damaged`.
+//! Integrity checks and state access decisions use these readers so damaged
+//! diffs return `Mapped::Damaged` rather than panicking or recursing indefinitely.
 
-use std::{collections::BTreeSet, str::from_utf8};
+use std::str::from_utf8;
 
-use futures::{TryFutureExt, TryStreamExt, stream::unfold};
+use futures::TryFutureExt;
 use ruma::{EventId, OwnedEventId, RoomId, events::StateEventType};
 use tuwunel_core::{Err, Result, implement, result::NotFound, utils::u64_from_bytes};
+use tuwunel_matrix::Pdu;
 
 use super::Service;
 use crate::{
-	integrity::short_ids::state::{apply, layer, visit},
+	integrity::short_ids::state::apply,
 	rooms::{
 		short::ShortStateHash,
 		state_compressor::{CompressedState, compress_state_event, parse_compressed_state_event},
@@ -83,31 +82,42 @@ pub(super) async fn full_state_checked(
 	&self,
 	shortstatehash: ShortStateHash,
 ) -> Result<Mapped<CompressedState>> {
-	let db = &self.services.db;
-	let chain = unfold((Some(shortstatehash), BTreeSet::new()), async |(next, visited)| {
-		let next = next?;
-		let diff = match visited.contains(&next) {
-			| true => Ok(None),
-			| false => layer(db, next).await,
-		};
-
-		let parent = diff
-			.as_ref()
-			.ok()
-			.and_then(Option::as_ref)
-			.and_then(|diff| diff.parent);
-
-		Some((diff, (parent, visit(visited, next))))
-	})
-	.try_collect::<Vec<_>>()
-	.await?;
+	let Some(chain) = self
+		.services
+		.state_compressor
+		.checked_diff_chain(shortstatehash)
+		.await?
+	else {
+		return Ok(Mapped::Damaged);
+	};
 
 	let state = chain
 		.into_iter()
 		.rev()
-		.try_fold(CompressedState::new(), |state, diff| diff.map(|diff| apply(state, diff)));
+		.fold(CompressedState::new(), |state, (_, diff)| apply(state, diff));
 
-	Ok(state.map_or(Mapped::Damaged, Mapped::Event))
+	Ok(Mapped::Event(state))
+}
+
+/// Loads a state PDU for an access decision, without following unchecked stored IDs.
+#[implement(Service)]
+pub(super) async fn pdu_from_state_checked(
+	&self,
+	state: &CompressedState,
+	event_type: &StateEventType,
+	state_key: &str,
+) -> Result<Pdu> {
+	let Mapped::Event(event_id) = self
+		.state_get_id_checked(state, event_type, state_key)
+		.await?
+	else {
+		return Err!(Database("Damaged state slot {event_type}/{state_key}"));
+	};
+
+	match self.services.timeline.get_checked(&event_id).await? {
+		| Mapped::Event(pdu) => Ok(pdu),
+		| Mapped::Damaged => Err!(Database("The timeline position of {event_id} is damaged.")),
+	}
 }
 
 /// Finds the event one tuple holds in a rebuilt state, as `state_get_id` does,

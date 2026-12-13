@@ -77,6 +77,12 @@ pub(crate) async fn get_state_events_route(
 	let sender_user = body.sender_user();
 	let filter = filtered::parse_state_type_filter(raw_query.as_deref())?;
 
+	if let Some(filter) = filter {
+		return filtered::room_state(&services, sender_user, &body.room_id, &filter)
+			.await
+			.map(|room_state| get_state_events::v3::Response { room_state });
+	}
+
 	if !services
 		.state_accessor
 		.user_can_see_state_events(sender_user, &body.room_id)
@@ -85,11 +91,10 @@ pub(crate) async fn get_state_events_route(
 		return Err!(Request(Forbidden("You don't have permission to view the room state.")));
 	}
 
-	let encrypted = filter.is_none()
-		&& services
-			.state_accessor
-			.is_encrypted_room(&body.room_id)
-			.await;
+	let encrypted = services
+		.state_accessor
+		.is_encrypted_room(&body.room_id)
+		.await;
 
 	let shortstatehash = services
 		.state_accessor
@@ -100,18 +105,6 @@ pub(crate) async fn get_state_events_route(
 			})
 		})
 		.await?;
-
-	if let Some(filter) = filter {
-		return filtered::room_state(
-			&services,
-			sender_user,
-			&body.room_id,
-			shortstatehash,
-			&filter,
-		)
-		.await
-		.map(|room_state| get_state_events::v3::Response { room_state });
-	}
 
 	let room_state = services
 		.state_accessor

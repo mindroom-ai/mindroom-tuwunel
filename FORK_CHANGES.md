@@ -1492,8 +1492,10 @@ or repeated filters return `400 M_INVALID_PARAM` after authentication.
 `io.mindroom.strict_filtered_state.v1` for the fail-closed behavior.
 
 Filtered reads use the same authorization, current or departure snapshot,
-and event JSON as unfiltered reads, including all membership statuses. The
-snapshot boundary is the single visible state hash selected for the request:
+and event JSON as unfiltered reads, including all membership statuses.
+The visibility and departure lookups check the stored diff chains they need,
+returning HTTP 500 on a broken chain even for `[]`. The snapshot boundary is
+the single visible state hash selected for the request:
 classification and event selection use only that hash's reconstructed diff
 chain, even if the room advances. This is not a database-wide transaction or
 a freeze of read-time visibility and formatting lookups; in particular,
