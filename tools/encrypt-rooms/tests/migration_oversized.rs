@@ -388,3 +388,53 @@ async fn preflight_refuses_to_drop_required_metadata_that_cannot_fit() -> Result
 	assert!(!dir.exists());
 	Ok(())
 }
+
+#[tokio::test]
+async fn unreadable_encrypted_sidecar_blocks_preview_shrinking() -> Result<()> {
+	let f = Fixture::new().await?;
+	let s = &f.services;
+	f.room(room(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let event = f.message(room(), "example").await?;
+	let mut row = f.stored(&event).await?;
+	let dir = f.dir.path().join("exports");
+	let rooms = [room().to_owned()];
+	let mut opts = MigrationOptions {
+		compact: false,
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	};
+	for (name, payload, expected) in [
+		("missing", r#"{"body":"example"}"#, "no stored local original"),
+		("tampered", r#"{"body":"example"}"#, "attachment hash mismatch"),
+		("not_object", "[]", "expected a long-text sidecar content object"),
+	] {
+		let url = format!("mxc://example.com/{name}");
+		let (mut ciphertext, file) = encrypt_media_bytes(payload.as_bytes(), &url);
+		if name != "missing" {
+			if name == "tampered" {
+				ciphertext[0] ^= 1;
+			}
+			f.media(name, &ciphertext).await?;
+		}
+		row["content"] = json!({"msgtype":"m.file", "body":"x".repeat(52_000), "file":file,
+			"io.mindroom.long_text":{"version":2,"encoding":"matrix_event_content_json"}});
+		f.patch(&event, &row).await?;
+		opts.apply = false;
+		let preflight = run_preflight(s, &rooms, &opts)
+			.await
+			.err()
+			.expect("preflight must fail");
+		opts.apply = true;
+		let apply = migrate(s, &rooms, &opts)
+			.await
+			.err()
+			.expect("apply must fail");
+		for err in [preflight, apply] {
+			assert!(format!("{err:#}").contains(expected), "{err:#}");
+		}
+		assert_eq!(f.stored(&event).await?, row);
+		assert!(!dir.exists());
+	}
+	Ok(())
+}

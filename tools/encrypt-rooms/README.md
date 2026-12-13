@@ -57,10 +57,10 @@ cargo build --release --locked
    ```
 
    The apply builds its complete plan before writing. It durably stores keys
-   and new media before committing the PDU, redaction-original and expiry
-   changes atomically. It then scrubs the derived search and thread-title
-   indexes in bounded batches. Files, key delivery and index scrubbing are
-   not part of the PDU transaction. If apply is interrupted or fails,
+   and new media, then scrubs and syncs the search and thread-title indexes
+   in bounded batches before atomically committing the PDU, redaction-original
+   and expiry changes. Files, key delivery and index scrubbing are not part
+   of the PDU transaction. If apply is interrupted or fails,
    **restore the database and media from the same snapshot**, set aside any
    generated exports, and retry from the restored copy. Do not attempt to
    resume a failed run on production. Plan memory scales with selected

@@ -1,14 +1,16 @@
 use anyhow::{Context, Result, ensure};
 use ruma::{EventId, OwnedMxcUri};
 use serde_json::{Value, json};
+use tuwunel_service::Services;
+use zeroize::Zeroizing;
 
 use super::{
 	NEW_CONTENT, RELATION, mindroom_key,
 	pdu::{VISIBLE_FLAGS, VISIBLE_STRINGS},
 };
 use crate::{
-	crypto::EncryptedAttachment,
-	media::{LONG_TEXT, is_sidecar},
+	crypto::{EncryptedAttachment, decrypt_media_bytes},
+	media::{LONG_TEXT, MediaMigrationState, is_sidecar, parse_sidecar, read_local},
 };
 
 const CONTINUATION: &str = "\n\n[Message continues in attached file]";
@@ -92,7 +94,7 @@ fn metadata_tier(key: &str, attachment_fields: bool) -> Option<MetadataTier> {
 pub(super) struct SidecarRef {
 	file: Value,
 	metadata: Value,
-	reused: bool,
+	existing_attachment: Option<EncryptedAttachment>,
 }
 
 fn msgtype(content: &Value) -> Option<&str> { content["msgtype"].as_str() }
@@ -152,8 +154,25 @@ impl SidecarRef {
 		Ok(Some(Self {
 			file: file.clone(),
 			metadata: metadata.clone(),
-			reused: true,
+			existing_attachment: Some(attachment),
 		}))
+	}
+
+	pub(super) async fn validate_payload(
+		&self,
+		services: &Services,
+		media: &MediaMigrationState,
+	) -> Result<()> {
+		let Some(attachment) = &self.existing_attachment else { return Ok(()) };
+		// A replacement from a plaintext MXC was already parsed during media
+		// planning. Its new MXC does not exist on disk yet, even during apply.
+		if !media.new_mxcs().contains(&attachment.url) {
+			let ciphertext = read_local(services, &attachment.url).await?;
+			let plaintext = Zeroizing::new(decrypt_media_bytes(&ciphertext, attachment)?);
+			drop(ciphertext);
+			parse_sidecar(&plaintext, &attachment.url)?;
+		}
+		Ok(())
 	}
 
 	pub(super) fn generated(
@@ -164,7 +183,7 @@ impl SidecarRef {
 			file: serde_json::to_value(attachment)?,
 			metadata: json!({"version": 2, "encoding": "matrix_event_content_json",
 				"original_event_size": original_size, "is_complete_content": true}),
-			reused: false,
+			existing_attachment: None,
 		})
 	}
 }
@@ -193,12 +212,13 @@ pub(super) fn sidecar_preview(
 	fits: impl Fn(&Value) -> Result<bool>,
 ) -> Result<Value> {
 	let original = if edit { &content[NEW_CONTENT] } else { content };
+	let reused = sidecar.existing_attachment.is_some();
 	let mut preview = json!({"msgtype": msgtype(original), "file": sidecar.file, (LONG_TEXT): sidecar.metadata});
 	if edit {
 		preview = json!({"msgtype": msgtype(content), (NEW_CONTENT): preview});
 		// Keep an existing m.file edit's independent attachment fallback,
 		// but never copy the long-text marker to the wrapper.
-		if sidecar.reused
+		if reused
 			&& msgtype(content) == Some("m.file")
 			&& let Some(file) = content.get("file")
 		{
@@ -219,7 +239,7 @@ pub(super) fn sidecar_preview(
 			.take(1 + usize::from(edit))
 		{
 			let attachment_fields =
-				sidecar.reused && (nested || !edit || msgtype(source) == Some("m.file"));
+				reused && (nested || !edit || msgtype(source) == Some("m.file"));
 			for (key, value) in source
 				.as_object()
 				.expect("validated message content")

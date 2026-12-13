@@ -306,13 +306,8 @@ pub async fn migrate(
 		room.media.store(services).await?;
 	}
 	services.db.engine.sync()?;
-	for room in &mut rooms {
-		for change in room.writes.drain(..) {
-			txn.insert_raw(&services.db[change.column], change.key, change.bytes);
-			touched.insert(change.column);
-		}
-	}
-	txn.try_execute()?;
+	// Search counts can reveal matches without reading the event. Durably scrub
+	// indexed plaintext before publishing any encrypted PDU.
 	scrub::scrub_search_indexes(services, histories.values(), &mut touched).await?;
 	for history in histories.values() {
 		ensure!(
@@ -320,6 +315,13 @@ pub async fn migrate(
 			"search rows still present after scrub"
 		);
 	}
+	for room in &mut rooms {
+		for change in room.writes.drain(..) {
+			txn.insert_raw(&services.db[change.column], change.key, change.bytes);
+			touched.insert(change.column);
+		}
+	}
+	txn.try_execute()?;
 	if opts.delete_unreferenced_media {
 		delete_unreferenced_media(services, &mut report.media).await?;
 		if !report.media.deleted.is_empty() {

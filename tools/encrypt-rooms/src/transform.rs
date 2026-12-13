@@ -268,6 +268,12 @@ pub(crate) async fn transform_room(
 			} else {
 				let sidecar = if let Some(existing) = existing {
 					existing
+						.validate_payload(services, &result.media)
+						.await
+						.with_context(|| {
+							format!("cannot shrink existing sidecar at {}", pdu.event_id)
+						})?;
+					existing
 				} else {
 					// Both first-party readers hydrate the entire edit event content,
 					// then extract m.new_content. Keep the original fallback too.

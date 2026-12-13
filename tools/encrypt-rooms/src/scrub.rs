@@ -88,7 +88,7 @@ pub(crate) async fn scrub_events<'a>(
 }
 
 /// Derived search indexes can contain hundreds of keys per event. Scrub them
-/// after the history commit, bounding the write batch without collecting keys.
+/// and sync them before the history commit, without collecting their keys.
 pub(crate) async fn scrub_search_indexes<'a>(
 	services: &Services,
 	histories: impl Iterator<Item = &'a History>,

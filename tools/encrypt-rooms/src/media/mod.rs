@@ -301,7 +301,7 @@ pub async fn rewrite_content_media(
 	planner.rewrite(content, false, 0).await
 }
 
-fn parse_sidecar(bytes: &[u8], old: &str) -> Result<Value> {
+pub(crate) fn parse_sidecar(bytes: &[u8], old: &str) -> Result<Value> {
 	let content: Value = serde_json::from_slice(bytes)
 		.map_err(|_| anyhow::anyhow!("invalid long-text sidecar JSON: {old}"))?;
 	ensure!(content.is_object(), "expected a long-text sidecar content object: {old}");
