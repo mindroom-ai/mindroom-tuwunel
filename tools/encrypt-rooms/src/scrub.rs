@@ -3,7 +3,7 @@ use std::{
 	pin::pin,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
 use ruma::{EventId, OwnedEventId};
 use tuwunel_database::{Deserialized, Txn, compact::Options};
@@ -18,13 +18,17 @@ const SEARCH_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Inventory the expiry column first. If populated, match only IDs in that
 /// column instead of collecting every event ID in the selected rooms.
-async fn expiry_in_rooms<'a>(
+pub(crate) async fn expiry_in_rooms<'a>(
 	services: &Services,
 	histories: impl Iterator<Item = &'a History>,
 ) -> Result<Vec<(u64, OwnedEventId)>> {
 	let mut expiry = pin!(services.db[EXPIRY].keys::<(u64, &EventId)>());
 	let mut pending = BTreeMap::<OwnedEventId, Vec<u64>>::new();
-	while let Some((ts, id)) = expiry.try_next().await? {
+	while let Some((ts, id)) = expiry
+		.try_next()
+		.await
+		.context("reading timeredacted_eventid keys")?
+	{
 		if let Some(times) = pending.get_mut(id) {
 			times.push(ts);
 		} else {

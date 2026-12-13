@@ -395,3 +395,54 @@ async fn oversized_media_messages_fail_closed_instead_of_replacing_the_attachmen
 	}
 	Ok(())
 }
+
+#[tokio::test]
+async fn malformed_expiry_key_blocks_preflight_and_migration_before_writes() -> Result<()> {
+	let f = Fixture::new().await?;
+	let s = &f.services;
+	f.room(room(), false).await?;
+	f.encryption(room(), MEGOLM).await?;
+	let plaintext = b"example attachment";
+	let url = f.media("image", plaintext).await?;
+	let event = f
+		.append(
+			room(),
+			alice(),
+			"m.room.message",
+			None,
+			json!({"msgtype":"m.image", "body":"example", "url":url}),
+		)
+		.await?;
+	let original = f.stored(&event).await?;
+	// An expiry key starts with an eight-byte timestamp; this cannot decode.
+	s.db["timeredacted_eventid"].insert(b"x", [] as [u8; 0]);
+	let rooms = [room().to_owned()];
+	let dir = f.dir.path().join("exports");
+	let mut opts = MigrationOptions {
+		compact: false,
+		delivery: exports(&dir),
+		..MigrationOptions::default()
+	};
+	let preflight = run_preflight(s, &rooms, &opts)
+		.await
+		.err()
+		.expect("preflight must fail");
+	let dry_run = migrate(s, &rooms, &opts)
+		.await
+		.err()
+		.expect("dry run must fail");
+	opts.apply = true;
+	let apply = migrate(s, &rooms, &opts)
+		.await
+		.err()
+		.expect("apply must fail");
+	for err in [preflight, dry_run, apply] {
+		assert_eq!(err.to_string(), "reading timeredacted_eventid keys");
+	}
+	assert!(!dir.exists());
+	assert_eq!(f.stored(&event).await?, original);
+	assert_eq!(s.db["mediaid_file"].count().await, 1);
+	let mxc = OwnedMxcUri::from(url.as_str());
+	assert_eq!(s.media.get_stored(&mxc.parts()?).await?.content, plaintext);
+	Ok(())
+}

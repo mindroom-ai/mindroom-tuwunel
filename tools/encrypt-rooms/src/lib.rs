@@ -232,6 +232,7 @@ pub async fn run_preflight(
 ) -> Result<PreflightSummary> {
 	ensure!(!opts.apply, "preflight is read-only");
 	let plan = prepare(services, room_ids, opts).await?;
+	scrub::expiry_in_rooms(services, plan.histories.values()).await?;
 	plan_delivery(&plan.rooms, &plan.readiness, &opts.delivery)?;
 	Ok(plan.summary)
 }
@@ -286,13 +287,17 @@ pub async fn migrate(
 		delivery: delivery.report,
 		media,
 	};
+	// Validate the expiry index even in a dry run, before delivering any keys
+	// or storing media. Only original/expiry deletes are staged at this point.
+	let mut txn = services.db.txn();
+	let mut touched = BTreeSet::new();
+	scrub::scrub_events(services, histories.values(), &mut txn, &mut touched).await?;
 	if !opts.apply {
 		return Ok(report);
 	}
 
 	// Validation and ciphertext planning finished before any write.
 	// Write and sync blobs and keys first: a failure must not publish unreadable history.
-	let mut touched = BTreeSet::new();
 	deliver_keys(services, delivery, &mut touched).await?;
 	for room in &mut rooms {
 		if room.media.has_pending() {
@@ -301,14 +306,12 @@ pub async fn migrate(
 		room.media.store(services).await?;
 	}
 	services.db.engine.sync()?;
-	let mut txn = services.db.txn();
 	for room in &mut rooms {
 		for change in room.writes.drain(..) {
 			txn.insert_raw(&services.db[change.column], change.key, change.bytes);
 			touched.insert(change.column);
 		}
 	}
-	scrub::scrub_events(services, histories.values(), &mut txn, &mut touched).await?;
 	txn.try_execute()?;
 	scrub::scrub_search_indexes(services, histories.values(), &mut touched).await?;
 	for history in histories.values() {
