@@ -1,4 +1,6 @@
-use axum::extract::State;
+mod filtered;
+
+use axum::extract::{RawQuery, State};
 use futures::{FutureExt, StreamExt, TryFutureExt};
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedEventId,
@@ -69,9 +71,11 @@ pub(crate) async fn send_state_event_for_key_route(
 /// left the room, and otherwise only while its history visibility admits them.
 pub(crate) async fn get_state_events_route(
 	State(services): State<crate::State>,
+	RawQuery(raw_query): RawQuery,
 	body: Ruma<get_state_events::v3::Request>,
 ) -> Result<get_state_events::v3::Response> {
 	let sender_user = body.sender_user();
+	let filter = filtered::parse_state_type_filter(raw_query.as_deref())?;
 
 	if !services
 		.state_accessor
@@ -95,6 +99,19 @@ pub(crate) async fn get_state_events_route(
 			})
 		})
 		.await?;
+
+	if let Some(filter) = filter {
+		return filtered::room_state(
+			&services,
+			sender_user,
+			&body.room_id,
+			shortstatehash,
+			encrypted,
+			&filter,
+		)
+		.await
+		.map(|room_state| get_state_events::v3::Response { room_state });
+	}
 
 	let room_state = services
 		.state_accessor

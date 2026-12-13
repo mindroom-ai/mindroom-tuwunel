@@ -5,6 +5,7 @@
 
 mod checked;
 mod erased;
+mod filtered;
 mod room_state;
 mod server_can;
 mod state;
@@ -42,6 +43,7 @@ use tuwunel_matrix::{
 	Event, Pdu, room::state::resolution::events::RoomCreateEvent, room_version,
 };
 
+pub use self::filtered::StateTypeFilter;
 use crate::rooms::{state_compressor::CompressedState, timeline::Mapped};
 
 /// Resolves room state and answers state-based authorization questions.

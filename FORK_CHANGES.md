@@ -1477,6 +1477,39 @@ such a server. Without the parameter the response is unchanged. The
 route is registered as a plain axum route because ruma's response type has no
 room for the extra field.
 
+### Strict type-filtered room state (MSC4497)
+
+`GET /_matrix/client/v3/rooms/{roomId}/state` accepts `cc.koja.types`, a
+URL-encoded JSON array of event-type strings. For example,
+`?cc.koja.types=%5B%22m.room.member%22%2C%22m.room.encryption%22%5D`
+selects all member state slots and the room encryption event if present.
+Patterns are case-sensitive and match the whole type; each `*` matches zero
+or more characters anywhere in the type, including Unicode. Omitting the
+parameter keeps the original unfiltered path. `[]` selects no events but
+still checks room access and reconstructs the visible snapshot. Malformed
+or repeated filters return `400 M_INVALID_PARAM` after authentication.
+`/_matrix/client/versions` advertises `cc.koja.types` for the query and
+`io.mindroom.strict_filtered_state.v1` for the fail-closed behavior.
+
+Filtered reads use the same authorization, current or departure snapshot,
+and event JSON as unfiltered reads, including all membership statuses. The
+snapshot boundary is the single visible state hash selected for the request:
+classification and event selection use only that hash's reconstructed diff
+chain, even if the room advances. This is not a database-wide transaction or
+a freeze of read-time visibility and formatting lookups; in particular,
+`unsigned.membership` still uses the room's current encryption flag.
+
+For a non-empty filter, completeness checks cover the snapshot diff chain,
+all reverse state-key rows and conflicting slots, and the selected events'
+reverse event-ID rows, timeline positions, PDU storage and full JSON, and
+PDU event ID, room ID, type and state key. A positioned event must have its
+accepted PDU; an outlier cannot mask a broken position or a missing accepted
+row. A failure in this scope returns HTTP 500 instead of a partial array.
+The `[]` case only checks the diff chain after choosing the visible snapshot.
+Classification does not cross-check forward state-key mappings, and PDU
+hydration only reads selected slots. Damage confined to unselected event-ID
+or PDU rows is outside the completeness guarantee.
+
 ### Custom ephemeral room events reach the syncs that opt in
 
 MindRoom streams AI replies to MindRoom Chat as small ephemeral frames instead

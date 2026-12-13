@@ -79,7 +79,7 @@ pub(crate) async fn room_state_checked(
 /// ones away, while a root's added entries are the whole state.
 #[implement(Service)]
 #[tracing::instrument(level = "debug", skip(self))]
-async fn full_state_checked(
+pub(super) async fn full_state_checked(
 	&self,
 	shortstatehash: ShortStateHash,
 ) -> Result<Mapped<CompressedState>> {

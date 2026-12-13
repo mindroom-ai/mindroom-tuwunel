@@ -33,6 +33,10 @@ impl Harness {
 		let mut args = Args::default_test(&[name, "fresh", "cleanup"]);
 		args.maintenance = true;
 		args.option.extend(options);
+		Self::from_args(args)
+	}
+
+	pub(crate) fn from_args(args: Args) -> Result<Self> {
 		let runtime = Runtime::new(Some(&args))?;
 
 		Ok(Self { args, runtime })

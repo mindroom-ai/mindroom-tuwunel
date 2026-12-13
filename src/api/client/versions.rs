@@ -85,6 +85,7 @@ pub(crate) async fn get_supported_versions_route(
 			(!services.config.identity_provider.is_empty())
 				.then_some("io.mindroom.registration_invites"),
 		)
+		.chain(["cc.koja.types", "io.mindroom.strict_filtered_state.v1"])
 		.map(Into::into)
 		.zip(once(true).cycle())
 		.collect();
