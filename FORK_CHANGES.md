@@ -1450,17 +1450,16 @@ Behavior:
 
 ### Hourly cleanup removes unused expired OpenID tokens
 
-The retention worker sweeps unused expired OpenID rows hourly, independently
-of redaction retention and audience binding. Each tick bounds the scan and
-deletes in batches, resuming from an in-memory cursor. Rows expire only when
-their timestamp is strictly earlier than the sweep time; both the unbound and
-`0xFF` audience-bound formats are unchanged. Rows shorter than the timestamp
-are left untouched, and read-only databases are skipped. No config or schema
-change is needed. RocksDB reclaims disk space asynchronously through compaction.
+The retention worker examines at most 16,384 OpenID rows each hour and
+batch-deletes those whose expiry is strictly earlier than the sweep time.
+It resumes from an in-memory position and restarts on the tick after reaching
+EOF, independently of redaction retention and audience binding. Short values
+are left untouched, read-only databases are skipped, and both value formats
+are unchanged. RocksDB reclaims disk space through compaction.
 
-Files: `src/service/users/{mod.rs,openid_sweep.rs}` (including sweep tests),
+Files: `src/service/users/{mod.rs,openid_sweep.rs}`,
 `src/service/rooms/retention/mod.rs`, `src/service/test_utils.rs`, and
-`src/database/map/watch.rs` (watcher traces no longer record storage keys).
+`src/database/map/watch.rs` (notification traces omit storage keys).
 
 ### OpenID userinfo can confirm room membership
 
