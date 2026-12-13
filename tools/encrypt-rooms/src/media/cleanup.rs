@@ -35,7 +35,7 @@ pub(crate) type Overlay<'a> = BTreeMap<(&'static str, &'a [u8]), Option<&'a [u8]
 
 enum Sidecar {
 	Plain(String),
-	Encrypted(EncryptedAttachment),
+	Encrypted(Box<EncryptedAttachment>),
 }
 
 struct ReferenceScan<'a> {
@@ -93,7 +93,7 @@ impl ReferenceScan<'_> {
 				{
 					let file = parse_sidecar_file(url, file)?;
 					self.pending_sidecars
-						.push((Sidecar::Encrypted(file), depth + 1));
+						.push((Sidecar::Encrypted(Box::new(file)), depth + 1));
 				}
 				for (key, child) in fields {
 					self.record(key);
@@ -175,7 +175,7 @@ pub(crate) async fn plan_deletions<'a>(
 		if references.visit_sidecar(&file.url, true) {
 			references
 				.pending_sidecars
-				.push((Sidecar::Encrypted(file.clone()), 0));
+				.push((Sidecar::Encrypted(Box::new(file.clone())), 0));
 			references.follow_sidecars().await?;
 		}
 	}
