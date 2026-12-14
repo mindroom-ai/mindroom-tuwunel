@@ -1487,8 +1487,8 @@ Patterns are case-sensitive and match the whole type; each `*` matches zero
 or more characters anywhere in the type, including Unicode. Omitting the
 parameter keeps the original unfiltered path. `[]` selects no events but
 still checks room access and reconstructs the visible snapshot. Malformed
-query parameter names and malformed or repeated filters return
-`400 M_INVALID_PARAM` after authentication.
+parameter names are ignored. Malformed filter values and repeated filters
+return `400 M_INVALID_PARAM` after authentication.
 `/_matrix/client/versions` advertises `cc.koja.types` for the query and
 `io.mindroom.strict_filtered_state.v1` for the fail-closed behavior.
 
@@ -1510,7 +1510,7 @@ a database-wide transaction or a freeze of read-time formatting lookups.
 best-effort encryption lookup reuses the rebuilt snapshot if it is still
 current and is skipped for an empty response. In encrypted rooms, membership
 annotation uses checked before-state pointers, diff chains and member slots.
-It reuses the requester's membership per before-state and falls back to
+It memoizes only the requester's member slot across diff layers and falls back to
 `leave` only for absent pointers or slots or unparseable membership content.
 A member event affecting the requester still supplies its own membership.
 

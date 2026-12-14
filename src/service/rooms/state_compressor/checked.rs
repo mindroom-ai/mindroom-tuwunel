@@ -10,16 +10,18 @@ use crate::{
 	rooms::short::ShortStateHash,
 };
 
-/// Reads the chain newest first; missing, malformed, overlapping, or cyclic layers return `None`.
+/// Reads the chain newest first, stopping before a previously validated layer.
+/// Missing, malformed, overlapping, or cyclic layers return `None`.
 #[implement(Service)]
 pub(in crate::rooms) async fn checked_diff_chain(
 	&self,
 	shortstatehash: ShortStateHash,
+	validated: impl Fn(ShortStateHash) -> bool,
 ) -> Result<Option<Vec<(ShortStateHash, Diff)>>> {
 	let mut chain = Vec::new();
 	let mut visited = BTreeSet::new();
 	let mut next = Some(shortstatehash);
-	while let Some(hash) = next {
+	while let Some(hash) = next.filter(|&hash| !validated(hash)) {
 		if !visited.insert(hash) {
 			return Ok(None);
 		}

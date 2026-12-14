@@ -2,6 +2,7 @@ mod visibility;
 
 use std::{
 	collections::{HashMap, HashSet, hash_map::Entry},
+	ops::RangeInclusive,
 	str::from_utf8,
 	sync::Arc,
 };
@@ -25,7 +26,9 @@ use super::{
 use crate::rooms::{
 	ephemeral::type_matches,
 	short::ShortStateHash,
-	state_compressor::{CompressedState, parse_compressed_state_event},
+	state_compressor::{
+		CompressedState, CompressedStateEvent, compress_state_event, parse_compressed_state_event,
+	},
 	timeline::Mapped,
 };
 
@@ -209,8 +212,8 @@ pub async fn state_filtered_pdus_strict(
 	Ok(pdus)
 }
 
-/// Reuses the selected snapshot and memoizes just the requester's membership
-/// per before-state, so distinct historical snapshots need not stay in memory.
+/// Reuses the selected snapshot and memoizes just the requester's member slot
+/// per before-state, without reconstructing each full historical snapshot.
 #[implement(Service)]
 async fn annotate_strict_membership(
 	&self,
@@ -220,6 +223,30 @@ async fn annotate_strict_membership(
 	pdus: &mut [Pdu],
 ) -> Result {
 	let member = StateEventType::RoomMember;
+	let key = user.as_str();
+	let range = match self
+		.shortstatekey_checked(&member, key)
+		.await
+		.present()?
+	{
+		| Some(Mapped::Event(slot)) =>
+			Some(compress_state_event(slot, 0)..=compress_state_event(slot, u64::MAX)),
+		| Some(Mapped::Damaged) => return Err!(Database("Damaged member slot for {user}")),
+		| None => None,
+	};
+	let mut slots = HashMap::new();
+	if let Some(hash) = snapshot.hash {
+		let slot = range
+			.as_ref()
+			.map_or_else(CompressedState::new, |range| {
+				snapshot
+					.state
+					.range(range.clone())
+					.copied()
+					.collect()
+			});
+		slots.insert(hash, slot);
+	}
 	let mut memberships = HashMap::<_, MembershipState>::new();
 	for pdu in pdus {
 		let membership = if let Some(membership) = pdu.membership_for(user) {
@@ -229,24 +256,27 @@ async fn annotate_strict_membership(
 			.await
 			.present()?
 		{
-			match memberships.entry(hash) {
-				| Entry::Occupied(entry) => entry.get().clone(),
-				| Entry::Vacant(entry) => {
-					let rebuilt;
-					let state = if Some(hash) == snapshot.hash {
-						&snapshot.state
-					} else {
-						rebuilt = self.strict_snapshot(hash).await?;
-						&rebuilt.state
-					};
-					let membership = self
-						.pdu_from_state_checked(state, room, &member, user.as_str())
-						.await?
-						.and_then(|(_, pdu)| pdu.get_content::<RoomMemberEventContent>().ok())
-						.map_or(MembershipState::Leave, |content| content.membership);
-					entry.insert(membership.clone());
-					membership
-				},
+			let state = self
+				.strict_member_slot(hash, range.as_ref(), &mut slots)
+				.await?;
+			if state.len() > 1 {
+				return Err!(Database("Duplicate member slot for {user} in state {hash}"));
+			}
+			if let Some(&event) = state.first() {
+				match memberships.entry(event) {
+					| Entry::Occupied(entry) => entry.get().clone(),
+					| Entry::Vacant(entry) => {
+						let membership = self
+							.pdu_from_state_entry_checked(event, room, &member, key)
+							.await?
+							.get_content::<RoomMemberEventContent>()
+							.map_or(MembershipState::Leave, |content| content.membership);
+						entry.insert(membership.clone());
+						membership
+					},
+				}
+			} else {
+				MembershipState::Leave
 			}
 		} else {
 			MembershipState::Leave
@@ -255,6 +285,44 @@ async fn annotate_strict_membership(
 			.map_err(|e| err!(Database("Cannot annotate state PDU {}: {e}", pdu.event_id())))?;
 	}
 	Ok(())
+}
+
+#[implement(Service)]
+async fn strict_member_slot<'a>(
+	&self,
+	hash: ShortStateHash,
+	range: Option<&RangeInclusive<CompressedStateEvent>>,
+	slots: &'a mut HashMap<ShortStateHash, CompressedState>,
+) -> Result<&'a CompressedState> {
+	if !slots.contains_key(&hash) {
+		let Some(chain) = self
+			.services
+			.state_compressor
+			.checked_diff_chain(hash, |parent| slots.contains_key(&parent))
+			.await
+			.map_err(|e| err!(Database("Failed to read state snapshot {hash}: {e}")))?
+		else {
+			return Err!(Database("Damaged state snapshot {hash}"));
+		};
+		let mut slot = chain
+			.last()
+			.and_then(|(_, diff)| diff.parent)
+			.map_or_else(CompressedState::new, |parent| slots[&parent].clone());
+		// Restricting a set to one slot commutes with union and difference.
+		// Keep all entries until the requested state: a later layer can remove duplicates.
+		for (hash, diff) in chain.into_iter().rev() {
+			if let Some(range) = range {
+				slot.extend(diff.added.range(range.clone()).copied());
+				if diff.parent.is_some() {
+					for entry in diff.removed.range(range.clone()) {
+						slot.remove(entry);
+					}
+				}
+			}
+			slots.insert(hash, slot.clone());
+		}
+	}
+	Ok(&slots[&hash])
 }
 
 async fn batch<'a>(

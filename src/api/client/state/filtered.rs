@@ -17,7 +17,7 @@ pub(super) fn parse_state_type_filter(
 		let (name, value) = param
 			.split_once('=')
 			.map_or((param, None), |(name, value)| (name, Some(value)));
-		let name = decode(name).ok_or_else(invalid)?;
+		let Some(name) = decode(name) else { continue };
 		if name != "cc.koja.types" {
 			continue;
 		}
@@ -76,7 +76,7 @@ mod tests {
 	fn recognizes_only_the_decoded_parameter_name() {
 		assert!(parse_state_type_filter(None).unwrap().is_none());
 		assert!(
-			parse_state_type_filter(Some("&other=%FF&"))
+			parse_state_type_filter(Some("&other=%FF&foo%=1&"))
 				.unwrap()
 				.is_none()
 		);

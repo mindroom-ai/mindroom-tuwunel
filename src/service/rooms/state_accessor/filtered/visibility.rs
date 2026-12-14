@@ -17,7 +17,7 @@ use tuwunel_matrix::{Event, Pdu, PduCount, PduId, RawPduId};
 use super::Snapshot;
 use crate::rooms::{
 	state_accessor::{Service, user_can::MEMBERSHIP_STEPS},
-	state_compressor::{compress_state_event, parse_compressed_state_event},
+	state_compressor::compress_state_event,
 	timeline::Mapped,
 };
 
@@ -75,7 +75,7 @@ pub(super) async fn strict_visible_state(
 		.map_or(HistoryVisibility::Shared, |content| content.history_visibility);
 	let allowed = match visibility {
 		| HistoryVisibility::WorldReadable => true,
-		| HistoryVisibility::Invited => membership.is_invited(user, room).await,
+		| HistoryVisibility::Invited => membership.try_is_invited(user, room).await?,
 		| _ => false,
 	};
 	Ok(allowed.then_some(current))
@@ -166,34 +166,39 @@ async fn strict_state_after_count(
 		count,
 	});
 	let timeline = &db["pduid_pdu"];
-	let read_pdu = |row: &[u8]| -> Result<Pdu> {
-		let pdu: Pdu = serde_json::from_slice(row)
-			.map_err(|e| err!(Database("Invalid timeline PDU for {room}: {e}")))?;
-		if pdu.room_id() != room {
-			return Err!(Database("Timeline PDU {} is not in {room}", pdu.event_id()));
-		}
-		Ok(pdu)
-	};
 	if !db.is_read_only()
 		&& let Some(row) = timeline.get(&at).await.present()?
 	{
-		let pdu = read_pdu(&row)?;
+		let pdu = self.strict_timeline_pdu(&row, at, room).await?;
+		let event = pdu.event_id();
+		let id = self
+			.shorteventid_checked(event)
+			.await
+			.map_err(|e| err!(Database("Failed to read short event ID for {event}: {e}")))?;
 		if let Some(hash) = self
-			.pdu_shortstatehash_checked(pdu.event_id())
+			.before_statehash_checked(event, id)
 			.await
 			.present()?
 		{
 			let mut snapshot = self.strict_snapshot(hash).await?;
 			if let Some(key) = pdu.state_key() {
 				let kind = pdu.kind().to_cow_str().as_ref().into();
-				let Mapped::Event(slot) = self.shortstatekey_checked(&kind, key).await? else {
+				let Mapped::Event(slot) = self
+					.shortstatekey_checked(&kind, key)
+					.await
+					.map_err(|e| err!(Database("Failed to read state slot {kind}/{key}: {e}")))?
+				else {
 					return Err!(Database("Damaged state slot {kind}/{key}"));
 				};
-				let id = self.shorteventid_checked(pdu.event_id()).await?;
 				let first = compress_state_event(slot, 0);
-				if let Some(&entry) = snapshot.state.range(first..).next()
-					&& parse_compressed_state_event(entry).0 == slot
-				{
+				let last = compress_state_event(slot, u64::MAX);
+				let mut entries = snapshot.state.range(first..=last);
+				if let Some(&entry) = entries.next() {
+					if entries.next().is_some() {
+						return Err!(Database(
+							"Duplicate state slot {kind}/{key} before {event}"
+						));
+					}
 					snapshot.state.remove(&entry);
 				}
 				snapshot
@@ -222,10 +227,36 @@ async fn strict_state_after_count(
 		.get(&next)
 		.await
 		.map_err(|e| err!(Database("Failed to read next timeline PDU for {room}: {e}")))?;
-	let pdu = read_pdu(&row)?;
+	let pdu = self.strict_timeline_pdu(&row, next, room).await?;
 	let hash = self
 		.pdu_shortstatehash_checked(pdu.event_id())
 		.await
 		.map_err(|e| err!(Database("Failed to read before-state for {}: {e}", pdu.event_id())))?;
 	self.strict_snapshot(hash).await
+}
+
+#[implement(Service)]
+async fn strict_timeline_pdu(
+	&self,
+	row: &[u8],
+	expected: RawPduId,
+	room: &RoomId,
+) -> Result<Pdu> {
+	let pdu: Pdu = serde_json::from_slice(row)
+		.map_err(|e| err!(Database("Invalid timeline PDU for {room}: {e}")))?;
+	let event = pdu.event_id();
+	if pdu.room_id() != room {
+		return Err!(Database("Timeline PDU {event} is not in {room}"));
+	}
+	let position = self
+		.services
+		.timeline
+		.pdu_position(event)
+		.await
+		.and_then(|position| position.pdu_id(event))
+		.map_err(|e| err!(Database("Failed to read timeline position for {event}: {e}")))?;
+	if position != Some(expected) {
+		return Err!(Database("Timeline position for {event} does not match its row in {room}"));
+	}
+	Ok(pdu)
 }

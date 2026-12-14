@@ -243,8 +243,6 @@ async fn validate_queries(owner: &Client<'_>, room: &RoomId) {
 		"cc.koja.types=%",
 		"cc.koja.types=%0",
 		"cc.koja.types=%GG",
-		"cc.koja.type%GGs=[]",
-		"cc.koja.type%FFs=[]",
 		"cc.koja.types=%5B%22%FF%22%5D",
 		"cc.koja.types=[]&cc%2Ekoja.types=[]",
 		"cc.koja.types=%5B",
@@ -259,12 +257,14 @@ async fn validate_queries(owner: &Client<'_>, room: &RoomId) {
 		assert_eq!(body["errcode"], "M_INVALID_PARAM", "{query}: {body}");
 	}
 	let (status, body) = owner
-		.get_state(room, "&&cc%2Ekoja.types=+%5B%5D&other=%FF&")
+		.get_state(room, "&&cc%2Ekoja.types=+%5B%5D&other=%FF&cc.koja.type%GGs=[]&")
 		.await;
 	assert_eq!(status, StatusCode::OK, "{body}");
 	assert_eq!(body, json!([]));
 	let all = parity(owner, room, &["***"], |_| true).await;
-	let (status, no_filter) = owner.get_state(room, "other=%GG").await;
+	let (status, no_filter) = owner
+		.get_state(room, "foo%=1&other=%GG&cc.koja.type%FFs=[]")
+		.await;
 	assert_eq!(status, StatusCode::OK, "{no_filter}");
 	assert_eq!(slots(&no_filter), all);
 	parity(owner, room, &["com.**猫**.st*e", "*member", HISTORY, HISTORY], |kind| {

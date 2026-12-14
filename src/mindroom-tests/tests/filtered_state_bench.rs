@@ -34,6 +34,7 @@ fn filtered_state_release_benchmark() -> Result {
 		let (router, _guard) = router(&services);
 		let owner = Client::new(&router, &services, "benchmark").await?;
 		let query = types_query(&FORK_TYPES);
+		let tag_query = types_query(&[TAGS]);
 		for encrypted in [false, true] {
 			let room = owner.create_room(encrypted).await?;
 			for tag in 0..TAG_COUNT {
@@ -66,11 +67,7 @@ fn filtered_state_release_benchmark() -> Result {
 					}
 				}
 			}
-			let [full, filtered] = samples.map(|mut sample| {
-				sample.sort_unstable();
-				// Nearest-rank percentiles for 40 samples (1-indexed ranks 20 and 38).
-				[sample[19], sample[37]]
-			});
+			let [full, filtered] = samples.map(percentiles);
 			eprintln!(
 				"encrypted={encrypted} samples={SAMPLES}: unfiltered p50={:?} p95={:?} ({} \
 				 bytes, {} events); filtered p50={:?} p95={:?} ({} bytes, {} events); speedup \
@@ -91,9 +88,33 @@ fn filtered_state_release_benchmark() -> Result {
 				"filtered state p95: {:?}",
 				filtered[1]
 			);
+			if encrypted {
+				let mut samples = Vec::new();
+				let mut size = 0;
+				for round in 0..WARMUP.saturating_add(SAMPLES) {
+					let (elapsed, events, bytes, tags) = read(&owner, &room, &tag_query).await;
+					assert_eq!((events, tags), (TAG_COUNT, TAG_COUNT));
+					size = bytes;
+					if round >= WARMUP {
+						samples.push(elapsed);
+					}
+				}
+				let [p50, p95] = percentiles(samples);
+				eprintln!(
+					"encrypted=true samples={SAMPLES}: all tags p50={p50:?} p95={p95:?} ({size} \
+					 bytes, {TAG_COUNT} events)"
+				);
+				assert!(p95 < Duration::from_secs(1), "all encrypted tags p95: {p95:?}");
+			}
 		}
 		Ok(())
 	})
+}
+
+fn percentiles(mut samples: Vec<Duration>) -> [Duration; 2] {
+	samples.sort_unstable();
+	// Nearest-rank percentiles for 40 samples (1-indexed ranks 20 and 38).
+	[samples[19], samples[37]]
 }
 
 async fn read(owner: &Client<'_>, room: &RoomId, query: &str) -> (Duration, usize, usize, usize) {

@@ -119,6 +119,136 @@ fn filtered_unencrypted_state_rejects_non_object_unsigned() -> Result {
 }
 
 #[test]
+fn filtered_encrypted_state_rejects_duplicate_before_state_members() -> Result {
+	Harness::new("filtered-state-duplicate-before-members", [QUIET.into()])?.with_services(
+		async |services| {
+			let (router, _guard) = router(&services);
+			let owner = Client::new(&router, &services, "owner").await?;
+			let reader = Client::new(&router, &services, "reader").await?;
+			let room = owner.create_room(true).await?;
+			owner
+				.action(&room, "invite", json!({"user_id": reader.user}))
+				.await;
+			let slot = services
+				.short
+				.get_shortstatekey(&MEMBER.into(), reader.user.as_str())
+				.await?;
+			let members = types_query(&[MEMBER]);
+			let mut entries = Vec::new();
+			for membership in ["invite", "join"] {
+				if membership == "join" {
+					reader.action(&room, "join", json!({})).await;
+				}
+				let (status, body) = owner.get_state(&room, &members).await;
+				assert_eq!(status, StatusCode::OK, "{body}");
+				let pdu = body
+					.as_array()
+					.expect("members")
+					.iter()
+					.find(|pdu| pdu["state_key"].as_str() == Some(reader.user.as_str()))
+					.expect("reader membership");
+				assert_eq!(pdu["content"]["membership"], membership);
+				let event = EventId::parse(pdu["event_id"].as_str().expect("membership ID"))?;
+				let short = services.short.get_shorteventid(&event).await?;
+				entries.push([slot.to_be_bytes().as_slice(), &short.to_be_bytes()].concat());
+			}
+			let selected = owner
+				.put_state(&room, SELECTED, KEY, json!({"value": 1}))
+				.await;
+			let event = EventId::parse(
+				selected["event_id"]
+					.as_str()
+					.expect("selected ID"),
+			)?;
+			let short = services.short.get_shorteventid(&event).await?;
+			let before =
+				Row::read(&services, "shorteventid_shortstatehash", short.to_be_bytes()).await?;
+			let query = types_query(&[SELECTED]);
+			let (status, baseline) = reader.get_state(&room, &query).await;
+			assert_eq!(status, StatusCode::OK, "{baseline}");
+			assert_eq!(baseline[0]["unsigned"]["membership"], "join");
+			let isolated = u64::MAX.to_be_bytes();
+			let layers = &services.db["shortstatehash_statediff"];
+			layers.insert(&isolated, [&[0; 8], entries[0].as_slice(), &entries[1]].concat());
+			before
+				.check(&services, (&reader, &room), &[Some(&isolated)], &[(&query, None)])
+				.await;
+
+			// A later layer can repair the duplicate by removing the invite.
+			let repaired = (u64::MAX - 1).to_be_bytes();
+			layers.insert(&repaired, [isolated.as_slice(), &[0; 8], &entries[0]].concat());
+			before
+				.check(&services, (&reader, &room), &[Some(&repaired)], &[(
+					&query,
+					Some(&baseline),
+				)])
+				.await;
+			Ok(())
+		},
+	)
+}
+
+#[test]
+fn filtered_clamped_departure_checks_timeline_references() -> Result {
+	Harness::new("filtered-state-clamped-timeline", [QUIET.into()])?.with_services(
+		async |services| {
+			let (router, _guard) = router(&services);
+			let owner = Client::new(&router, &services, "owner").await?;
+			let departed = Client::new(&router, &services, "departed").await?;
+			let room = owner.create_room(false).await?;
+			owner
+				.action(&room, "invite", json!({"user_id": departed.user}))
+				.await;
+			departed.action(&room, "join", json!({})).await;
+			let earlier = owner
+				.put_state(&room, SKIPPED, KEY, json!({"value": 1}))
+				.await;
+			let target = owner
+				.put_state(&room, SELECTED, KEY, json!({"value": 2}))
+				.await;
+			departed.action(&room, "leave", json!({})).await;
+
+			let earlier = EventId::parse(earlier["event_id"].as_str().expect("earlier ID"))?;
+			let target = EventId::parse(target["event_id"].as_str().expect("target ID"))?;
+			let earlier_pos = Row::read(&services, "eventid_pduid", earlier.as_bytes()).await?;
+			let target_pos = Row::read(&services, "eventid_pduid", target.as_bytes()).await?;
+			let earlier_pdu = Row::read(&services, "pduid_pdu", &earlier_pos.original).await?;
+			let earlier_forward =
+				Row::read(&services, "eventid_shorteventid", earlier.as_bytes()).await?;
+			let forward = Row::read(&services, "eventid_shorteventid", target.as_bytes()).await?;
+			let query = types_query(&[]);
+			let request = (&departed, room.as_ref());
+			let counts = &services.db["roomuserid_leftcount"];
+			for bound in [&target_pos, &earlier_pos] {
+				let count = RawPduId::try_from_bytes(&bound.original)
+					.expect("timeline position")
+					.pdu_count();
+				counts.put((&*room, &*departed.user), count.into_unsigned());
+				if bound.key == earlier_pos.key {
+					// No row at this bound: use the target row's before-state instead.
+					earlier_pdu.write(&services, None);
+				}
+				assert_read(request, &query, Some(&json!([])), "clamped timeline").await;
+				forward
+					.check(&services, request, &[None, Some(&earlier_forward.original)], &[(
+						&query, None,
+					)])
+					.await;
+				target_pos
+					.check(
+						&services,
+						request,
+						&[None, Some(b"bad"), Some(&earlier_pos.original)],
+						&[(&query, None)],
+					)
+					.await;
+			}
+			Ok(())
+		},
+	)
+}
+
+#[test]
 fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
 	Harness::new("filtered-state-faults", [QUIET.into()])?.with_services(async |services| {
 		let (router, _guard) = router(&services);

@@ -51,8 +51,8 @@ pub(crate) async fn room_state_get_id_checked(
 /// alone.
 ///
 /// A room with no current state fails as there. The state pointer and each diff
-/// on its chain are decoded untrusted, so one that does not decode, a diff the
-/// chain names but storage lacks, or a chain that loops is `Mapped::Damaged`,
+/// on its chain are decoded untrusted, so one that does not decode, a missing
+/// diff, overlapping added and removed entries, or a loop is `Mapped::Damaged`,
 /// where the live reader panics, fails, never returns, or in a release build
 /// reads the leading bytes of a value longer than it expects. A failed read
 /// keeps its own error, which the live reader wraps for a diff. The cache of
@@ -95,7 +95,7 @@ pub(super) async fn full_state_checked(
 	let Some(chain) = self
 		.services
 		.state_compressor
-		.checked_diff_chain(shortstatehash)
+		.checked_diff_chain(shortstatehash, |_| false)
 		.await?
 	else {
 		return Ok(Mapped::Damaged);
@@ -109,18 +109,34 @@ pub(super) async fn full_state_checked(
 	Ok(Mapped::Event(state))
 }
 
-/// Reads an event's before-state pointer. Missing rows are not found, not damage.
+/// Reads an event's before-state pointer. An absent forward ID or pointer is
+/// not found, but a broken reverse mapping is damage.
 #[implement(Service)]
 pub(super) async fn pdu_shortstatehash_checked(
 	&self,
 	event_id: &EventId,
 ) -> Result<ShortStateHash> {
 	let id = self.shorteventid_checked(event_id).await?;
+	self.before_statehash_checked(event_id, id).await
+}
+
+#[implement(Service)]
+pub(super) async fn before_statehash_checked(
+	&self,
+	event: &EventId,
+	id: ShortEventId,
+) -> Result<ShortStateHash> {
+	let reverse = self.services.db["shorteventid_eventid"]
+		.get(&id.to_be_bytes())
+		.await
+		.map_err(|e| err!(Database("Failed to read reverse short event ID for {event}: {e}")))?;
+	if event_id(&reverse).as_deref() != Some(event) {
+		return Err!(Database("Short event ID {id} does not map back to {event}"));
+	}
 	let row = self.services.db["shorteventid_shortstatehash"]
 		.get(&id.to_be_bytes())
 		.await?;
-	u64_from_bytes(&row)
-		.map_err(|_| err!(Database("Invalid before-state pointer for {event_id}")))
+	u64_from_bytes(&row).map_err(|_| err!(Database("Invalid before-state pointer for {event}")))
 }
 
 #[implement(Service)]
@@ -166,6 +182,20 @@ pub(super) async fn pdu_from_state_checked(
 	let Mapped::Event(entry) = slot else {
 		return Err!(Database("Damaged state slot {event_type}/{state_key}"));
 	};
+	let pdu = self
+		.pdu_from_state_entry_checked(entry, room_id, event_type, state_key)
+		.await?;
+	Ok(Some((entry, pdu)))
+}
+
+#[implement(Service)]
+pub(super) async fn pdu_from_state_entry_checked(
+	&self,
+	entry: CompressedStateEvent,
+	room_id: &RoomId,
+	event_type: &StateEventType,
+	state_key: &str,
+) -> Result<Pdu> {
 	let Mapped::Event(event_id) = self.state_event_id_checked(entry).await? else {
 		return Err!(Database(
 			"Missing or invalid event ID for state slot {event_type}/{state_key}"
@@ -175,7 +205,7 @@ pub(super) async fn pdu_from_state_checked(
 		.await?;
 	let pdu = self.strict_pdu(&event_id).await?;
 	check_state_slot(&pdu, room_id, event_type.to_cow_str().as_ref(), state_key)?;
-	Ok(Some((entry, pdu)))
+	Ok(pdu)
 }
 
 /// Reads the full PDU. A positioned event must have its accepted row.
@@ -216,10 +246,9 @@ pub(super) async fn strict_pdu(&self, event_id: &EventId) -> Result<Pdu> {
 /// from storage alone.
 ///
 /// A tuple without a short id, or one the state does not hold, fails as there. A
-/// short id that does not decode, or a short event id with no event id behind it
-/// or a damaged one, is `Mapped::Damaged`, where the live reader fails, panics or
-/// decodes a prefix. A failed read keeps its own error, which the live reader
-/// wraps for the event id.
+/// short id that does not decode, a duplicate slot, or a short event id with
+/// no valid event id behind it is `Mapped::Damaged`. A failed read keeps its
+/// own error, which the live reader wraps for the event id.
 #[implement(Service)]
 #[tracing::instrument(level = "debug", skip(self, state))]
 pub(crate) async fn state_get_id_checked(
@@ -253,9 +282,13 @@ async fn state_entry_checked(
 
 	let start = compress_state_event(shortstatekey, 0);
 	let end = compress_state_event(shortstatekey, u64::MAX);
-	let Some(&entry) = state.range(start..=end).next() else {
+	let mut entries = state.range(start..=end);
+	let Some(&entry) = entries.next() else {
 		return Err!(Request(NotFound("Not found in room state")));
 	};
+	if entries.next().is_some() {
+		return Ok(Mapped::Damaged);
+	}
 
 	Ok(Mapped::Event(entry))
 }
