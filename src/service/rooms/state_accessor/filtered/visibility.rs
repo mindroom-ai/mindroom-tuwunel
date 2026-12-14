@@ -130,7 +130,7 @@ async fn strict_departure_state(
 			let count = pos.pdu_count();
 			if count > bound || self.services.db.is_read_only() {
 				return self
-					.strict_state_after_count(room, count.min(bound), current)
+					.strict_state_after_count(room, pos.shortroomid(), count.min(bound), current)
 					.await;
 			}
 			before.state.remove(&previous_entry);
@@ -149,14 +149,22 @@ async fn strict_departure_state(
 async fn strict_state_after_count(
 	&self,
 	room: &RoomId,
+	shortroomid: [u8; 8],
 	count: PduCount,
 	current: Snapshot,
 ) -> Result<Snapshot> {
 	let db = &self.services.db;
-	let row = db["roomid_shortroomid"].get(room).await?;
-	let shortroomid =
-		u64_from_bytes(&row).map_err(|_| err!(Database("Invalid short room ID for {room}")))?;
-	let at = RawPduId::from(PduId { shortroomid, count });
+	let row = db["roomid_shortroomid"]
+		.get(room)
+		.await
+		.map_err(|e| err!(Database("Failed to read short room ID for {room}: {e}")))?;
+	if row.as_ref() != shortroomid.as_slice() {
+		return Err!(Database("Short room ID for {room} does not match departure position"));
+	}
+	let at = RawPduId::from(PduId {
+		shortroomid: u64::from_be_bytes(shortroomid),
+		count,
+	});
 	let timeline = &db["pduid_pdu"];
 	let read_pdu = |row: &[u8]| -> Result<Pdu> {
 		let pdu: Pdu = serde_json::from_slice(row)
@@ -204,15 +212,20 @@ async fn strict_state_after_count(
 	let Some(key) = next
 		.try_next()
 		.await?
-		.filter(|key| key.starts_with(&shortroomid.to_be_bytes()))
+		.filter(|key| key.starts_with(&shortroomid))
 	else {
 		return Ok(current);
 	};
 	let next = RawPduId::try_from_bytes(key)
 		.ok_or_else(|| err!(Database("Invalid timeline key for {room}")))?;
-	let pdu = read_pdu(&timeline.get(&next).await?)?;
+	let row = timeline
+		.get(&next)
+		.await
+		.map_err(|e| err!(Database("Failed to read next timeline PDU for {room}: {e}")))?;
+	let pdu = read_pdu(&row)?;
 	let hash = self
 		.pdu_shortstatehash_checked(pdu.event_id())
-		.await?;
+		.await
+		.map_err(|e| err!(Database("Failed to read before-state for {}: {e}", pdu.event_id())))?;
 	self.strict_snapshot(hash).await
 }

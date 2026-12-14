@@ -8,7 +8,7 @@ use std::{
 
 use futures::{TryStreamExt, stream};
 use ruma::{
-	CanonicalJsonValue, RoomId, UserId,
+	CanonicalJsonObject, RoomId, UserId,
 	events::{
 		StateEventType,
 		room::member::{MembershipState, RoomMemberEventContent},
@@ -190,9 +190,8 @@ pub async fn state_filtered_pdus_strict(
 				.ok_or_else(|| err!(Database("Invalid reverse event ID {short}")))?;
 			let pdu = self.strict_pdu(&id).await?;
 			check_state_slot(&pdu, room, kind, key)?;
-			// The state formatter converts both raw values to CanonicalJsonValue.
 			for raw in std::iter::once(pdu.content()).chain(pdu.unsigned()) {
-				serde_json::from_str::<CanonicalJsonValue>(raw.get())
+				serde_json::from_str::<CanonicalJsonObject>(raw.get())
 					.map_err(|e| err!(Database("Non-canonical state PDU {id}: {e}")))?;
 			}
 			Ok(pdu.served_unfolded_to(Some(user)))
@@ -222,11 +221,13 @@ async fn annotate_strict_membership(
 	let member = StateEventType::RoomMember;
 	let mut memberships = HashMap::<_, MembershipState>::new();
 	for pdu in pdus {
-		let before = self
+		let membership = if let Some(membership) = pdu.membership_for(user) {
+			membership
+		} else if let Some(hash) = self
 			.pdu_shortstatehash_checked(pdu.event_id())
 			.await
-			.present()?;
-		let membership = if let Some(hash) = before {
+			.present()?
+		{
 			match memberships.entry(hash) {
 				| Entry::Occupied(entry) => entry.get().clone(),
 				| Entry::Vacant(entry) => {
@@ -249,7 +250,6 @@ async fn annotate_strict_membership(
 		} else {
 			MembershipState::Leave
 		};
-		let membership = pdu.membership_for(user).unwrap_or(membership);
 		pdu.add_membership(&membership)
 			.map_err(|e| err!(Database("Cannot annotate state PDU {}: {e}", pdu.event_id())))?;
 	}

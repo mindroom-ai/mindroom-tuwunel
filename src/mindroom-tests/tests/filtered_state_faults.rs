@@ -6,6 +6,7 @@ use tuwunel_core::{
 	Result,
 	ruma::{EventId, RoomId},
 };
+use tuwunel_matrix::RawPduId;
 use tuwunel_service::Services;
 
 #[path = "support/filtered_state.rs"]
@@ -21,10 +22,77 @@ const MEMBER: &str = "m.room.member";
 const SELECTED: &str = "com.example.selected";
 const SKIPPED: &str = "com.example.skipped";
 const KEY: &str = "slot";
+const QUIET: &str = "logging.global_default=false";
+
+#[test]
+fn filtered_state_rejects_stale_history_visibility_mapping() -> Result {
+	let harness = Harness::new("filtered-state-stale-visibility", [QUIET.into()])?;
+	harness.with_services(async |services| {
+		let (router, _guard) = router(&services);
+		let owner = Client::new(&router, &services, "owner").await?;
+		let outsider = Client::new(&router, &services, "outsider").await?;
+		let room = owner.create_room(false).await?;
+		let older = owner
+			.put_state(&room, HISTORY, "", json!({"history_visibility": "world_readable"}))
+			.await;
+		let current = owner
+			.put_state(&room, HISTORY, "", json!({"history_visibility": "joined"}))
+			.await;
+		let query = types_query(&["m.room.create"]);
+		let (status, body) = outsider.get_state(&room, &query).await;
+		assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+		let current_id = EventId::parse(
+			current["event_id"]
+				.as_str()
+				.expect("current event ID"),
+		)?;
+		let short = services
+			.short
+			.get_shorteventid(&current_id)
+			.await?;
+		let reverse = Row::read(&services, "shorteventid_eventid", short.to_be_bytes()).await?;
+		let older_id = older["event_id"]
+			.as_str()
+			.expect("older event ID");
+		reverse
+			.check(&services, (&outsider, &room), &[Some(older_id.as_bytes())], &[(&query, None)])
+			.await;
+		Ok(())
+	})
+}
+
+#[test]
+fn filtered_unencrypted_state_rejects_non_object_unsigned() -> Result {
+	let harness = Harness::new("filtered-state-unencrypted-unsigned", [QUIET.into()])?;
+	harness.with_services(async |services| {
+		let (router, _guard) = router(&services);
+		let owner = Client::new(&router, &services, "owner").await?;
+		let room = owner.create_room(false).await?;
+		let event = owner
+			.put_state(&room, SELECTED, KEY, json!({"value": 1}))
+			.await;
+		let query = types_query(&[SELECTED]);
+		let (status, body) = owner.get_state(&room, &query).await;
+		assert_eq!(status, StatusCode::OK, "{body}");
+		assert_eq!(body[0]["event_id"], event["event_id"]);
+
+		let id = EventId::parse(event["event_id"].as_str().expect("event ID"))?;
+		let position = Row::read(&services, "eventid_pduid", id.as_bytes()).await?;
+		let pdu = Row::read(&services, "pduid_pdu", &position.original).await?;
+		let mut changed: Value = serde_json::from_slice(&pdu.original)?;
+		changed["unsigned"] = json!("not an object");
+		pdu.check(&services, (&owner, &room), &[Some(&serde_json::to_vec(&changed)?)], &[(
+			&query, None,
+		)])
+		.await;
+		Ok(())
+	})
+}
 
 #[test]
 fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
-	Harness::new("filtered-state-faults", [])?.with_services(async |services| {
+	Harness::new("filtered-state-faults", [QUIET.into()])?.with_services(async |services| {
 		let (router, _guard) = router(&services);
 		let owner = Client::new(&router, &services, "owner").await?;
 		check_visibility_faults(&services, &owner).await?;
@@ -239,15 +307,24 @@ async fn check_snapshot_faults(
 		.check(services, request, &[Some(&overlap)], &[(&empty, None)])
 		.await;
 
-	let (status, members) = owner
-		.get_state(room, &types_query(&[MEMBER]))
-		.await;
+	let members_query = types_query(&[MEMBER]);
+	let (status, members) = owner.get_state(room, &members_query).await;
 	assert_eq!(status, StatusCode::OK, "{members}");
+	assert_eq!(members[0]["unsigned"]["membership"], "join");
 	let member_id = EventId::parse(
 		members[0]["event_id"]
 			.as_str()
 			.expect("owner member ID"),
 	)?;
+	let member_short = services
+		.short
+		.get_shorteventid(&member_id)
+		.await?;
+	let member_before =
+		Row::read(services, "shorteventid_shortstatehash", member_short.to_be_bytes()).await?;
+	member_before
+		.check(services, request, &[Some(b"bad")], &[(&members_query, Some(&members))])
+		.await;
 	let member_position = Row::read(services, "eventid_pduid", member_id.as_bytes()).await?;
 	let membership = Row::read(services, "pduid_pdu", &member_position.original).await?;
 	membership
@@ -312,6 +389,27 @@ async fn check_visibility_faults(services: &Services, owner: &Client<'_>) -> Res
 			before
 				.check(services, request, &[Some(&before.overlong())], &[(&empty, None)])
 				.await;
+
+			// Clamp the departure bound below the leave to force the timeline fallback.
+			let earlier = RawPduId::try_from_bytes(&position.original)
+				.expect("leave position")
+				.pdu_count()
+				.checked_sub(1)?;
+			let counts = &services.db["roomuserid_leftcount"];
+			let key = (&*room, &*departed.user);
+			let original = counts.qry(&key).await?;
+			counts.put(key, earlier.into_unsigned());
+			assert_read(request, &empty, Some(&empty_state), "clamped departure").await;
+			let short_room = Row::read(services, "roomid_shortroomid", room.as_bytes()).await?;
+			short_room
+				.check(
+					services,
+					request,
+					&[None, Some(&short_room.overlong()), Some(&[0xFF; 8])],
+					&[(&empty, None)],
+				)
+				.await;
+			counts.put_raw(key, &original);
 		}
 	}
 

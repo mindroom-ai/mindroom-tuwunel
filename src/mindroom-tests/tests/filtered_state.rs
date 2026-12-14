@@ -147,24 +147,14 @@ fn filtered_state_preserves_room_access_and_full_event_json() -> Result {
 			);
 			if !encrypted {
 				validate_queries(&owner, &room).await;
-				// The selected historical snapshot predates encryption, but the request
-				// still uses the current room's encryption flag to format it.
-				owner
-					.put_state(
-						&room,
-						"m.room.encryption",
-						"",
-						json!({"algorithm": "m.megolm.v1.aes-sha2"}),
-					)
-					.await;
-				let history =
-					assert_departure(&departed, &room, &old_tombstone, displayname).await;
-				assert!(!history.contains_key(&("m.room.encryption".into(), String::new())));
-				assert_eq!(
-					history[&("m.room.tombstone".into(), String::new())]["unsigned"]
-						["membership"],
-					"join"
-				);
+				assert_departure_after_encryption(
+					&owner,
+					&departed,
+					&room,
+					&old_tombstone,
+					displayname,
+				)
+				.await;
 			}
 		}
 		Ok(())
@@ -215,6 +205,26 @@ async fn assert_departure(
 		displayname
 	);
 	history
+}
+
+async fn assert_departure_after_encryption(
+	owner: &Client<'_>,
+	departed: &Client<'_>,
+	room: &RoomId,
+	old_tombstone: &Value,
+	displayname: &str,
+) {
+	// The selected historical snapshot predates encryption, but the request
+	// still uses the current room's encryption flag to format it.
+	owner
+		.put_state(room, "m.room.encryption", "", json!({"algorithm": "m.megolm.v1.aes-sha2"}))
+		.await;
+	let history = assert_departure(departed, room, old_tombstone, displayname).await;
+	assert!(!history.contains_key(&("m.room.encryption".into(), String::new())));
+	assert_eq!(
+		history[&("m.room.tombstone".into(), String::new())]["unsigned"]["membership"],
+		"join"
+	);
 }
 
 async fn validate_queries(owner: &Client<'_>, room: &RoomId) {

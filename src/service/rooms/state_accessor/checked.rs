@@ -154,6 +154,13 @@ pub(super) async fn pdu_from_state_checked(
 			"Missing or invalid event ID for state slot {event_type}/{state_key}"
 		));
 	};
+	let shorteventid = self
+		.shorteventid_checked(&event_id)
+		.await
+		.map_err(|e| err!(Database("Failed to read short event ID for {event_id}: {e}")))?;
+	if shorteventid != parse_compressed_state_event(entry).1 {
+		return Err!(Database("Event ID {event_id} does not match its state slot short ID"));
+	}
 	let pdu = self.strict_pdu(&event_id).await?;
 	check_state_slot(&pdu, room_id, event_type.to_cow_str().as_ref(), state_key)?;
 	Ok(Some((entry, pdu)))
