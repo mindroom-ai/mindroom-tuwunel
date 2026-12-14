@@ -27,7 +27,7 @@ use tuwunel_matrix::{Event, Pdu, PduCount, RawPduId, StateKey, pdu::PduBuilder};
 use crate::rooms::{short::ShortStateHash, state::RoomMutexGuard, timeline::Mapped};
 
 /// Bound the cost of locating a retained departure after later membership changes.
-const MEMBERSHIP_STEPS: usize = 16;
+pub(super) const MEMBERSHIP_STEPS: usize = 16;
 
 /// The state an event's visibility is judged against.
 ///

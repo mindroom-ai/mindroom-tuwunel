@@ -220,7 +220,7 @@ pub fn opts_into(filter: &RoomEventFilter, event_type: &str) -> bool {
 }
 
 /// Matrix filter type matching, where each `*` matches any run of characters.
-fn type_matches(pattern: &str, event_type: &str) -> bool {
+pub(super) fn type_matches(pattern: &str, event_type: &str) -> bool {
 	let mut parts = pattern.split('*');
 	let first = parts.next().unwrap_or_default();
 	let Some(mut rest) = event_type.strip_prefix(first) else {

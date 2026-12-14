@@ -1477,6 +1477,62 @@ such a server. Without the parameter the response is unchanged. The
 route is registered as a plain axum route because ruma's response type has no
 room for the extra field.
 
+### Strict type-filtered room state
+
+Files: `src/api/client/{state.rs,state/filtered.rs,versions.rs}`,
+`src/service/rooms/state_accessor/{checked.rs,filtered.rs,filtered/references.rs,filtered/visibility.rs}`.
+
+`GET /_matrix/client/v3/rooms/{roomId}/state` accepts `io.mindroom.types`, a
+URL-encoded JSON array of event-type strings. For example,
+`?io.mindroom.types=%5B%22m.room.member%22%2C%22m.room.encryption%22%5D`
+selects all member state slots and the room encryption event if present.
+Patterns are case-sensitive and match the whole type; each `*` matches zero
+or more characters anywhere in the type, including Unicode. Omitting the
+parameter keeps the original unfiltered path. `[]` selects no events but
+still checks room access and reconstructs the visible snapshot. Malformed
+parameter names are ignored. Malformed filter values and repeated filters
+return `400 M_INVALID_PARAM` after authentication.
+`/_matrix/client/versions` advertises `io.mindroom.strict_filtered_state.v1`
+for this behavior.
+
+Filtered reads use the same room-access grants, current or departure state,
+and event JSON as unfiltered reads, including all membership statuses. The
+strict selector is separate from the ordinary `/state` and `/messages` paths,
+which still use the live snapshot cache. `state/mod.rs` is unchanged;
+`state_accessor/user_can.rs` only shares its existing membership walk limit.
+The strict selector checks the current state pointer, any departure pointers
+and their diff chains, and any referenced PDUs needed to decide access, even
+for `[]`. Missing slots are distinct from broken references: for example, an
+absent history-visibility slot defaults to `shared`, but an unreadable PDU
+that the slot names causes HTTP 500.
+
+Selection uses only the visible reconstructed snapshot (with the departure
+applied in memory when appropriate), even if the room advances. This is not
+a database-wide transaction or a freeze of read-time formatting lookups.
+`unsigned.membership` still uses the current room's encryption flag. The
+best-effort encryption lookup reuses the rebuilt snapshot if it is still
+current and is skipped for an empty response. In encrypted rooms, membership
+annotation uses checked before-state pointers, diff chains and member slots.
+It memoizes only the requester's member slot across diff layers and falls back to
+`leave` only for absent pointers or slots or unparseable membership content.
+A member event affecting the requester still supplies its own membership.
+
+For a non-empty filter, completeness checks cover all reverse state-key rows
+and conflicting slots, and both event-ID mappings for selected events, their
+timeline positions, PDU storage and full JSON, PDU identity and snapshot slot,
+and the canonical JSON needed by the formatter (`content` and `unsigned`).
+A positioned event must have its accepted PDU; an outlier cannot mask a
+broken position or a missing accepted row. A failure in this scope or in
+required annotation data returns HTTP 500 instead of a partial array. After
+choosing the visible snapshot, `[]` does not hydrate selected or annotation
+PDUs. Reconstruction detects malformed diffs, missing layers, cycles, and
+entries both added and removed by the same diff; it does not verify that
+structurally valid diffs describe the original snapshot.
+
+Classification does not cross-check forward state-key mappings. Damage
+confined to event-ID or PDU rows outside the selected slots and their access
+or formatting dependencies is outside the completeness guarantee.
+
 ### Custom ephemeral room events reach the syncs that opt in
 
 MindRoom streams AI replies to MindRoom Chat as small ephemeral frames instead
