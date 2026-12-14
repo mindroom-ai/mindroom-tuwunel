@@ -1515,7 +1515,7 @@ It reuses the requester's membership per before-state and falls back to
 A member event affecting the requester still supplies its own membership.
 
 For a non-empty filter, completeness checks cover all reverse state-key rows
-and conflicting slots, and the selected events' reverse event-ID rows,
+and conflicting slots, and both event-ID mappings for selected events, their
 timeline positions, PDU storage and full JSON, PDU identity and snapshot slot,
 and the canonical JSON needed by the formatter (`content` and `unsigned`).
 A positioned event must have its accepted PDU; an outlier cannot mask a

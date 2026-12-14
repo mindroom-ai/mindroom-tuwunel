@@ -63,6 +63,34 @@ fn filtered_state_rejects_stale_history_visibility_mapping() -> Result {
 }
 
 #[test]
+fn filtered_state_rejects_mismatched_short_event_id() -> Result {
+	Harness::new("filtered-state-short-event-id", [QUIET.into()])?.with_services(
+		async |services| {
+			let (router, _guard) = router(&services);
+			let owner = Client::new(&router, &services, "owner").await?;
+			let room = owner.create_room(false).await?;
+			let event = owner
+				.put_state(&room, SELECTED, KEY, json!({"value": 1}))
+				.await;
+			let query = types_query(&[SELECTED]);
+			let (status, body) = owner.get_state(&room, &query).await;
+			assert_eq!(status, StatusCode::OK, "{body}");
+			assert_eq!(body[0]["event_id"], event["event_id"]);
+
+			let id = EventId::parse(event["event_id"].as_str().expect("event ID"))?;
+			let short = services.short.get_shorteventid(&id).await?;
+			let forward = Row::read(&services, "eventid_shorteventid", id.as_bytes()).await?;
+			forward
+				.check(&services, (&owner, &room), &[Some(&(short ^ 1).to_be_bytes())], &[(
+					&query, None,
+				)])
+				.await;
+			Ok(())
+		},
+	)
+}
+
+#[test]
 fn filtered_unencrypted_state_rejects_non_object_unsigned() -> Result {
 	let harness = Harness::new("filtered-state-unencrypted-unsigned", [QUIET.into()])?;
 	harness.with_services(async |services| {

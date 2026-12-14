@@ -131,6 +131,23 @@ pub(super) async fn shorteventid_checked(&self, event_id: &EventId) -> Result<Sh
 	u64_from_bytes(&row).map_err(|_| err!(Database("Invalid short event ID for {event_id}")))
 }
 
+/// Verifies that the resolved event ID maps back to its snapshot short ID.
+#[implement(Service)]
+pub(super) async fn check_shorteventid(
+	&self,
+	event_id: &EventId,
+	expected: ShortEventId,
+) -> Result {
+	let shorteventid = self
+		.shorteventid_checked(event_id)
+		.await
+		.map_err(|e| err!(Database("Failed to read short event ID for {event_id}: {e}")))?;
+	if shorteventid != expected {
+		return Err!(Database("Event ID {event_id} does not match its state slot short ID"));
+	}
+	Ok(())
+}
+
 /// Loads a state slot for a strict read. Only the absence of the slot returns `None`;
 /// a missing or damaged event referenced by that slot is a database error.
 #[implement(Service)]
@@ -154,13 +171,8 @@ pub(super) async fn pdu_from_state_checked(
 			"Missing or invalid event ID for state slot {event_type}/{state_key}"
 		));
 	};
-	let shorteventid = self
-		.shorteventid_checked(&event_id)
-		.await
-		.map_err(|e| err!(Database("Failed to read short event ID for {event_id}: {e}")))?;
-	if shorteventid != parse_compressed_state_event(entry).1 {
-		return Err!(Database("Event ID {event_id} does not match its state slot short ID"));
-	}
+	self.check_shorteventid(&event_id, parse_compressed_state_event(entry).1)
+		.await?;
 	let pdu = self.strict_pdu(&event_id).await?;
 	check_state_slot(&pdu, room_id, event_type.to_cow_str().as_ref(), state_key)?;
 	Ok(Some((entry, pdu)))

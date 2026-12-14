@@ -188,6 +188,7 @@ pub async fn state_filtered_pdus_strict(
 		.broad_then(async |((kind, key, short), row)| -> Result<Pdu> {
 			let id = event_id(&row)
 				.ok_or_else(|| err!(Database("Invalid reverse event ID {short}")))?;
+			self.check_shorteventid(&id, *short).await?;
 			let pdu = self.strict_pdu(&id).await?;
 			check_state_slot(&pdu, room, kind, key)?;
 			for raw in std::iter::once(pdu.content()).chain(pdu.unsigned()) {
