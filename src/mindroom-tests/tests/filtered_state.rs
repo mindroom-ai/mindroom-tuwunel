@@ -131,13 +131,7 @@ fn filtered_state_preserves_room_access_and_full_event_json() -> Result {
 			assert!(selected.contains_key(&(HISTORY.into(), String::new())));
 
 			assert_departure(&departed, &room, &old_tombstone, displayname).await;
-			for types in [&FORK_TYPES[..], &[]] {
-				let (status, body) = outsider
-					.get_state(&room, &types_query(types))
-					.await;
-				assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-				assert_eq!(body["errcode"], "M_FORBIDDEN");
-			}
+			assert_joined_and_invited_access(&owner, &invitee, &outsider, &room).await;
 			owner
 				.put_state(&room, HISTORY, "", json!({"history_visibility": "world_readable"}))
 				.await;
@@ -175,6 +169,30 @@ fn filtered_state_preserves_room_access_and_full_event_json() -> Result {
 		}
 		Ok(())
 	})
+}
+
+async fn assert_joined_and_invited_access(
+	owner: &Client<'_>,
+	invitee: &Client<'_>,
+	outsider: &Client<'_>,
+	room: &RoomId,
+) {
+	for types in [&FORK_TYPES[..], &[]] {
+		let (status, body) = outsider
+			.get_state(room, &types_query(types))
+			.await;
+		assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+		assert_eq!(body["errcode"], "M_FORBIDDEN");
+	}
+	owner
+		.put_state(room, HISTORY, "", json!({"history_visibility": "invited"}))
+		.await;
+	parity(invitee, room, &FORK_TYPES, |kind| FORK_TYPES.contains(&kind)).await;
+	for query in [String::new(), types_query(&FORK_TYPES)] {
+		let (status, body) = outsider.get_state(room, &query).await;
+		assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+		assert_eq!(body["errcode"], "M_FORBIDDEN");
+	}
 }
 
 async fn assert_departure(

@@ -16,6 +16,8 @@ use fixture::{Client, router, types_query};
 use support::Harness;
 
 const ENCRYPTION: &str = "m.room.encryption";
+const HISTORY: &str = "m.room.history_visibility";
+const MEMBER: &str = "m.room.member";
 const SELECTED: &str = "com.example.selected";
 const SKIPPED: &str = "com.example.skipped";
 const KEY: &str = "slot";
@@ -51,20 +53,9 @@ fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
 			1
 		);
 
-		let statehash = services
-			.state
-			.get_room_shortstatehash(&room)
+		check_snapshot_faults(&services, &owner, &room, &event_id, &selected, &selected_baseline)
 			.await?;
-		let snapshot =
-			Row::read(&services, "shortstatehash_statediff", statehash.to_be_bytes()).await?;
 		let request = (&owner, room.as_ref());
-		clear_state_cache(&services);
-		snapshot
-			.check(&services, request, &[Some(b"bad"), None, Some(&statehash.to_be_bytes())], &[
-				(&empty, None),
-				(&selected, None),
-			])
-			.await;
 
 		let encryption = types_query(&[ENCRYPTION]);
 		let (status, body) = owner.get_state(&room, &encryption).await;
@@ -148,6 +139,9 @@ fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
 			("type", json!(SKIPPED)),
 			("state_key", json!("wrong")),
 			("state_key", Value::Null),
+			("unsigned", json!({"custom": 0.5})),
+			("content", json!({"custom": 0.5})),
+			("unsigned", json!("not an object")),
 		] {
 			let mut changed: Value = serde_json::from_slice(&pdu.original)?;
 			changed[field] = wrong;
@@ -170,6 +164,98 @@ fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
 	})
 }
 
+async fn check_snapshot_faults(
+	services: &Services,
+	owner: &Client<'_>,
+	room: &RoomId,
+	event_id: &EventId,
+	selected: &str,
+	selected_baseline: &Value,
+) -> Result {
+	let empty = types_query(&[]);
+	let empty_state = json!([]);
+	let statehash = services
+		.state
+		.get_room_shortstatehash(room)
+		.await?;
+	let snapshot =
+		Row::read(services, "shortstatehash_statediff", statehash.to_be_bytes()).await?;
+	let request = (owner, room);
+	clear_state_cache(services);
+	snapshot
+		.check(services, request, &[Some(b"bad"), None, Some(&statehash.to_be_bytes())], &[
+			(&empty, None),
+			(selected, None),
+		])
+		.await;
+
+	let current_pointer = Row::read(services, "roomid_shortstatehash", room.as_bytes()).await?;
+	current_pointer
+		.check(services, request, &[Some(&current_pointer.overlong())], &[
+			(&empty, None),
+			(selected, None),
+		])
+		.await;
+
+	let event_pointer = Row::read(services, "eventid_shorteventid", event_id.as_bytes()).await?;
+	let before_pointer =
+		Row::read(services, "shorteventid_shortstatehash", &event_pointer.original).await?;
+	let annotation = [(selected, None), (empty.as_str(), Some(&empty_state))];
+	before_pointer
+		.check(services, request, &[Some(&before_pointer.overlong())], &annotation)
+		.await;
+	event_pointer
+		.check(services, request, &[Some(&event_pointer.overlong())], &annotation)
+		.await;
+	// A genuinely missing annotation pointer falls back to leave.
+	before_pointer.write(services, None);
+	let mut no_annotation = selected_baseline.clone();
+	no_annotation[0]["unsigned"]["membership"] = json!("leave");
+	assert_read(request, selected, Some(&no_annotation), "missing before-state").await;
+	before_pointer.write(services, Some(&before_pointer.original));
+	// Use a separate snapshot for annotation faults so current-state validation
+	// cannot satisfy these assertions first, even if it shares an ancestor.
+	let isolated = u64::MAX.to_be_bytes();
+	before_pointer.write(services, Some(&isolated));
+	let overlap = overlapping_diff(&isolated, statehash.to_be_bytes());
+	let layers = &services.db["shortstatehash_statediff"];
+	for damaged in [b"bad".as_slice(), isolated.as_slice(), overlap.as_slice()] {
+		layers.insert(&isolated, damaged);
+		assert_read(request, &empty, Some(&empty_state), "unneeded before-state").await;
+		assert_read(request, selected, None, "damaged before-state").await;
+	}
+	layers.remove(&isolated);
+	before_pointer.write(services, Some(&before_pointer.original));
+
+	let overlap = overlapping_diff(
+		&event_pointer.original,
+		before_pointer
+			.original
+			.as_slice()
+			.try_into()
+			.expect("before-state hash"),
+	);
+	snapshot
+		.check(services, request, &[Some(&overlap)], &[(&empty, None)])
+		.await;
+
+	let (status, members) = owner
+		.get_state(room, &types_query(&[MEMBER]))
+		.await;
+	assert_eq!(status, StatusCode::OK, "{members}");
+	let member_id = EventId::parse(
+		members[0]["event_id"]
+			.as_str()
+			.expect("owner member ID"),
+	)?;
+	let member_position = Row::read(services, "eventid_pduid", member_id.as_bytes()).await?;
+	let membership = Row::read(services, "pduid_pdu", &member_position.original).await?;
+	membership
+		.check(services, request, &[None, Some(b"bad")], &annotation)
+		.await;
+	Ok(())
+}
+
 async fn check_visibility_faults(services: &Services, owner: &Client<'_>) -> Result {
 	let outsider = Client::new(owner.router, services, "outsider").await?;
 	let departed = Client::new(owner.router, services, "departed").await?;
@@ -183,20 +269,51 @@ async fn check_visibility_faults(services: &Services, owner: &Client<'_>) -> Res
 		.get_room_shortstatehash(&room)
 		.await?;
 	departed.action(&room, "leave", json!({})).await;
-	owner
-		.put_state(
-			&room,
-			"m.room.history_visibility",
-			"",
-			json!({"history_visibility": "world_readable"}),
-		)
+	let history = owner
+		.put_state(&room, HISTORY, "", json!({"history_visibility": "world_readable"}))
 		.await;
+	let (status, members) = owner
+		.get_state(&room, &types_query(&[MEMBER]))
+		.await;
+	assert_eq!(status, StatusCode::OK, "{members}");
+	let leave = members
+		.as_array()
+		.expect("members")
+		.iter()
+		.find(|pdu| pdu["state_key"].as_str() == Some(departed.user.as_str()))
+		.expect("leave event");
 
 	let empty = types_query(&[]);
 	let selected = types_query(&["m.room.create"]);
 	let empty_state = json!([]);
 	assert_read((&outsider, &room), &empty, Some(&empty_state), "world-readable").await;
 	assert_read((&departed, &room), &empty, Some(&empty_state), "departure").await;
+	for (client, event) in [(&outsider, &history), (&departed, leave)] {
+		let event_id = EventId::parse(event["event_id"].as_str().expect("event ID"))?;
+		let position = Row::read(services, "eventid_pduid", event_id.as_bytes()).await?;
+		let pdu = Row::read(services, "pduid_pdu", &position.original).await?;
+		let id = services
+			.short
+			.get_shorteventid(&event_id)
+			.await?
+			.to_be_bytes();
+		let reverse = Row::read(services, "shorteventid_eventid", id).await?;
+		let request = (client, room.as_ref());
+		pdu.check(services, request, &[None, Some(b"not JSON")], &[(&empty, None)])
+			.await;
+		position
+			.check(services, request, &[Some(b"bad")], &[(&empty, None)])
+			.await;
+		reverse
+			.check(services, request, &[None, Some(b"bad")], &[(&empty, None)])
+			.await;
+		if client.user == departed.user {
+			let before = Row::read(services, "shorteventid_shortstatehash", id).await?;
+			before
+				.check(services, request, &[Some(&before.overlong())], &[(&empty, None)])
+				.await;
+		}
+	}
 
 	let current = services
 		.state
@@ -224,6 +341,11 @@ async fn check_visibility_faults(services: &Services, owner: &Client<'_>) -> Res
 	Ok(())
 }
 
+fn overlapping_diff(id: &[u8], parent: [u8; 8]) -> Vec<u8> {
+	let entry = [1_u64.to_be_bytes().as_slice(), id].concat();
+	[parent.as_slice(), &entry, &[0; 8], &entry].concat()
+}
+
 fn clear_state_cache(services: &Services) {
 	services
 		.state_compressor
@@ -248,6 +370,11 @@ impl Row {
 		let key = key.as_ref().to_vec();
 		let original = services.db[column].get(&key).await?.to_vec();
 		Ok(Self { column, key, original })
+	}
+
+	fn overlong(&self) -> Vec<u8> {
+		assert_eq!(self.original.len(), 8);
+		[self.original.as_slice(), &[0]].concat()
 	}
 
 	fn write(&self, services: &Services, value: Option<&[u8]>) {

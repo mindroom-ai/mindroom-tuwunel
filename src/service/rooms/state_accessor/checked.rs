@@ -7,15 +7,18 @@ use std::str::from_utf8;
 
 use futures::TryFutureExt;
 use ruma::{EventId, OwnedEventId, RoomId, events::StateEventType};
-use tuwunel_core::{Err, Result, implement, result::NotFound, utils::u64_from_bytes};
-use tuwunel_matrix::Pdu;
+use tuwunel_core::{Err, Result, err, implement, result::NotFound, utils::u64_from_bytes};
+use tuwunel_matrix::{Event, Pdu};
 
 use super::Service;
 use crate::{
 	integrity::short_ids::state::apply,
 	rooms::{
-		short::ShortStateHash,
-		state_compressor::{CompressedState, compress_state_event, parse_compressed_state_event},
+		short::{ShortEventId, ShortStateHash},
+		state_compressor::{
+			CompressedState, CompressedStateEvent, compress_state_event,
+			parse_compressed_state_event,
+		},
 		timeline::Mapped,
 	},
 };
@@ -106,30 +109,88 @@ pub(super) async fn full_state_checked(
 	Ok(Mapped::Event(state))
 }
 
-/// Loads a state PDU for an access decision, without following unchecked stored IDs.
+/// Reads an event's before-state pointer. Missing rows are not found, not damage.
+#[implement(Service)]
+pub(super) async fn pdu_shortstatehash_checked(
+	&self,
+	event_id: &EventId,
+) -> Result<ShortStateHash> {
+	let id = self.shorteventid_checked(event_id).await?;
+	let row = self.services.db["shorteventid_shortstatehash"]
+		.get(&id.to_be_bytes())
+		.await?;
+	u64_from_bytes(&row)
+		.map_err(|_| err!(Database("Invalid before-state pointer for {event_id}")))
+}
+
+#[implement(Service)]
+pub(super) async fn shorteventid_checked(&self, event_id: &EventId) -> Result<ShortEventId> {
+	let row = self.services.db["eventid_shorteventid"]
+		.get(event_id)
+		.await?;
+	u64_from_bytes(&row).map_err(|_| err!(Database("Invalid short event ID for {event_id}")))
+}
+
+/// Loads a state slot for a strict read. Only the absence of the slot returns `None`;
+/// a missing or damaged event referenced by that slot is a database error.
 #[implement(Service)]
 pub(super) async fn pdu_from_state_checked(
 	&self,
 	state: &CompressedState,
+	room_id: &RoomId,
 	event_type: &StateEventType,
 	state_key: &str,
-) -> Result<Pdu> {
-	let Mapped::Event(event_id) = self
-		.state_get_id_checked(state, event_type, state_key)
-		.await?
-	else {
+) -> Result<Option<(CompressedStateEvent, Pdu)>> {
+	let slot = self
+		.state_entry_checked(state, event_type, state_key)
+		.await
+		.present()?;
+	let Some(slot) = slot else { return Ok(None) };
+	let Mapped::Event(entry) = slot else {
 		return Err!(Database("Damaged state slot {event_type}/{state_key}"));
 	};
+	let Mapped::Event(event_id) = self.state_event_id_checked(entry).await? else {
+		return Err!(Database(
+			"Missing or invalid event ID for state slot {event_type}/{state_key}"
+		));
+	};
+	let pdu = self.strict_pdu(&event_id).await?;
+	check_state_slot(&pdu, room_id, event_type.to_cow_str().as_ref(), state_key)?;
+	Ok(Some((entry, pdu)))
+}
 
-	match self
-		.services
-		.timeline
-		.get_checked(&event_id)
-		.await?
-	{
-		| Mapped::Event(pdu) => Ok(pdu),
-		| Mapped::Damaged => Err!(Database("The timeline position of {event_id} is damaged.")),
+/// Reads the full PDU. A positioned event must have its accepted row.
+#[implement(Service)]
+pub(super) async fn strict_pdu(&self, event_id: &EventId) -> Result<Pdu> {
+	let db = &self.services.db;
+	let position = async || {
+		self.services
+			.timeline
+			.pdu_position(event_id)
+			.await
+			.map_err(|e| err!(Database("Failed to read timeline position of {event_id}: {e}")))?
+			.pdu_id(event_id)
+	};
+	let row = if let Some(id) = position().await? {
+		db["pduid_pdu"].get(&id).await
+	} else {
+		let outlier = db["eventid_outlierpdu"].get(event_id).await;
+		// Promotion may have moved the outlier to the timeline after the position read.
+		match outlier {
+			| Err(e) if e.is_missing() => match position().await? {
+				| Some(id) => db["pduid_pdu"].get(&id).await,
+				| None => Err(e),
+			},
+			| row => row,
+		}
 	}
+	.map_err(|e| err!(Database("Failed to read state PDU {event_id}: {e}")))?;
+	let pdu: Pdu = serde_json::from_slice(&row)
+		.map_err(|e| err!(Database("Invalid state PDU {event_id}: {e}")))?;
+	if pdu.event_id() != event_id {
+		return Err!(Database("Stored PDU does not match event ID {event_id}"));
+	}
+	Ok(pdu)
 }
 
 /// Finds the event one tuple holds in a rebuilt state, as `state_get_id` does,
@@ -148,12 +209,26 @@ pub(crate) async fn state_get_id_checked(
 	event_type: &StateEventType,
 	state_key: &str,
 ) -> Result<Mapped<OwnedEventId>> {
-	let shortstatekey = self.services.db["statekey_shortstatekey"]
-		.qry(&(event_type, state_key))
-		.map_ok(|value| u64_from_bytes(&value).ok())
-		.await?;
+	match self
+		.state_entry_checked(state, event_type, state_key)
+		.await?
+	{
+		| Mapped::Damaged => Ok(Mapped::Damaged),
+		| Mapped::Event(entry) => self.state_event_id_checked(entry).await,
+	}
+}
 
-	let Some(shortstatekey) = shortstatekey else {
+#[implement(Service)]
+async fn state_entry_checked(
+	&self,
+	state: &CompressedState,
+	event_type: &StateEventType,
+	state_key: &str,
+) -> Result<Mapped<CompressedStateEvent>> {
+	let Mapped::Event(shortstatekey) = self
+		.shortstatekey_checked(event_type, state_key)
+		.await?
+	else {
 		return Ok(Mapped::Damaged);
 	};
 
@@ -163,6 +238,26 @@ pub(crate) async fn state_get_id_checked(
 		return Err!(Request(NotFound("Not found in room state")));
 	};
 
+	Ok(Mapped::Event(entry))
+}
+
+#[implement(Service)]
+pub(super) async fn shortstatekey_checked(
+	&self,
+	event_type: &StateEventType,
+	state_key: &str,
+) -> Result<Mapped<u64>> {
+	let row = self.services.db["statekey_shortstatekey"]
+		.qry(&(event_type, state_key))
+		.await?;
+	Ok(u64_from_bytes(&row).map_or(Mapped::Damaged, Mapped::Event))
+}
+
+#[implement(Service)]
+async fn state_event_id_checked(
+	&self,
+	entry: CompressedStateEvent,
+) -> Result<Mapped<OwnedEventId>> {
 	let (_, shorteventid) = parse_compressed_state_event(entry);
 	let event_id = self.services.db["shorteventid_eventid"]
 		.get(&shorteventid.to_be_bytes())
@@ -174,8 +269,17 @@ pub(crate) async fn state_get_id_checked(
 	Ok(event_id.map_or(Mapped::Damaged, Mapped::Event))
 }
 
-fn event_id(value: &[u8]) -> Option<OwnedEventId> {
+pub(super) fn event_id(value: &[u8]) -> Option<OwnedEventId> {
 	from_utf8(value)
 		.ok()
 		.and_then(|id| EventId::parse(id).ok())
+}
+
+/// Confirms that a decoded PDU belongs to the state slot being read.
+pub(super) fn check_state_slot(pdu: &Pdu, room_id: &RoomId, kind: &str, key: &str) -> Result {
+	if pdu.room_id() != room_id || pdu.kind().to_cow_str() != kind || pdu.state_key() != Some(key)
+	{
+		return Err!(Database("State PDU {} does not match its snapshot slot", pdu.event_id()));
+	}
+	Ok(())
 }

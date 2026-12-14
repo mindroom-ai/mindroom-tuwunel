@@ -1,10 +1,7 @@
-use futures::{StreamExt, stream};
 use ruma::{RoomId, UserId, events::AnyStateEvent, serde::Raw};
-use tuwunel_core::{Result, err, utils::stream::BroadbandExt};
+use tuwunel_core::{Result, err};
 use tuwunel_matrix::Event;
 use tuwunel_service::{Services, rooms::state_accessor::StateTypeFilter};
-
-use crate::with_membership;
 
 pub(super) fn parse_state_type_filter(
 	raw_query: Option<&str>,
@@ -56,27 +53,11 @@ pub(super) async fn room_state(
 	room_id: &RoomId,
 	filter: &StateTypeFilter,
 ) -> Result<Vec<Raw<AnyStateEvent>>> {
-	// The selector checks access too, and can report a damaged visibility snapshot
-	// instead of converting an unreadable history-visibility decision to a denial.
-	let shortstatehash = services
+	let pdus = services
 		.state_accessor
-		.user_visible_shortstatehash(sender_user, room_id, None)
-		.await?
-		.ok_or_else(|| {
-			err!(Request(Forbidden("You don't have permission to view the room state.")))
-		})?;
-
-	let (pdus, encrypted) = services
-		.state_accessor
-		.state_filtered_pdus_strict(room_id, shortstatehash, filter)
+		.state_filtered_pdus_strict(room_id, sender_user, filter)
 		.await?;
-
-	Ok(stream::iter(pdus)
-		.map(|pdu| pdu.served_unfolded_to(Some(sender_user)))
-		.broad_then(async |pdu| with_membership(services, pdu, sender_user, encrypted).await)
-		.map(Event::into_format)
-		.collect()
-		.await)
+	Ok(pdus.into_iter().map(Event::into_format).collect())
 }
 
 #[cfg(test)]

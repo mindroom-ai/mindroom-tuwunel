@@ -22,12 +22,12 @@ use tuwunel_core::{
 		BoolExt, FutureBoolExt, OptionExt, future::TryExtExt, result::NotFound, time::now_millis,
 	},
 };
-use tuwunel_matrix::{Event, PduCount, RawPduId, StateKey, pdu::PduBuilder};
+use tuwunel_matrix::{Event, Pdu, PduCount, RawPduId, StateKey, pdu::PduBuilder};
 
 use crate::rooms::{short::ShortStateHash, state::RoomMutexGuard, timeline::Mapped};
 
 /// Bound the cost of locating a retained departure after later membership changes.
-const MEMBERSHIP_STEPS: usize = 16;
+pub(super) const MEMBERSHIP_STEPS: usize = 16;
 
 /// The state an event's visibility is judged against.
 ///
@@ -472,15 +472,14 @@ where
 
 /// Reports whether a user may read the room's state events.
 ///
-/// Whoever may read the current state (see `try_user_can_see_current_state`) is
+/// Whoever may read the current state (see `user_can_see_current_state`) is
 /// admitted, as is a departed member, who reads their departure snapshot.
 /// `user_visible_shortstatehash` makes the same decision when selecting a snapshot.
 #[implement(super::Service)]
 #[tracing::instrument(skip_all, level = "trace")]
 pub async fn user_can_see_state_events(&self, user_id: &UserId, room_id: &RoomId) -> bool {
-	self.try_user_can_see_current_state(user_id, room_id)
+	self.user_can_see_current_state(user_id, room_id)
 		.await
-		.unwrap_or(false)
 		|| self.is_departed_member(user_id, room_id).await
 }
 
@@ -490,32 +489,17 @@ pub async fn user_can_see_state_events(&self, user_id: &UserId, room_id: &RoomId
 /// pending invitee under invited history. Under `joined`, `shared` and any
 /// value not understood (treated as `shared` by the spec), nobody else may.
 #[implement(super::Service)]
-async fn try_user_can_see_current_state(
-	&self,
-	user_id: &UserId,
-	room_id: &RoomId,
-) -> Result<bool> {
+async fn user_can_see_current_state(&self, user_id: &UserId, room_id: &RoomId) -> bool {
 	if self
 		.services
 		.state_cache
 		.is_joined(user_id, room_id)
 		.await
 	{
-		return Ok(true);
+		return true;
 	}
 
-	let state = match self.room_state_checked(room_id).await.present()? {
-		| None => return Ok(false),
-		| Some(Mapped::Damaged) => return Err!(Database("Damaged current state for {room_id}")),
-		| Some(Mapped::Event(state)) => state,
-	};
-	let visibility = self
-		.pdu_from_state_checked(&state, &StateEventType::RoomHistoryVisibility, "")
-		.await
-		.and_then(|pdu| pdu.get_content::<RoomHistoryVisibilityEventContent>())
-		.map_or(HistoryVisibility::Shared, |content| content.history_visibility);
-
-	Ok(match visibility {
+	match self.get_history_visibility(room_id).await {
 		| HistoryVisibility::WorldReadable => true,
 		| HistoryVisibility::Invited =>
 			self.services
@@ -523,7 +507,7 @@ async fn try_user_can_see_current_state(
 				.is_invited(user_id, room_id)
 				.await,
 		| _ => false,
-	})
+	}
 }
 
 /// Reports whether a user once joined a room and keeps a departure count there.
@@ -547,8 +531,7 @@ async fn is_departed_member(&self, user_id: &UserId, room_id: &RoomId) -> bool {
 /// A departed member reads the state after their departure, or after an earlier
 /// `at`; a user allowed the current state reads it, or the state after `at`.
 /// Anyone else, including a member whose departure was forgotten, reads none.
-/// The access decision is checked here even if a caller already checked access,
-/// so lapsed admission cannot widen reads.
+/// Callers check access first; selection rechecks it so lapsed admission cannot widen reads.
 #[implement(super::Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub async fn user_visible_shortstatehash(
@@ -567,8 +550,8 @@ pub async fn user_visible_shortstatehash(
 
 		| (None, _)
 			if !self
-				.try_user_can_see_current_state(user_id, room_id)
-				.await? =>
+				.user_can_see_current_state(user_id, room_id)
+				.await =>
 			Ok(None),
 
 		| (_, Some(at)) =>
@@ -651,13 +634,14 @@ async fn retained_departure_count(
 async fn departure_event_count(&self, user_id: &UserId, room_id: &RoomId) -> Result<PduCount> {
 	let kind = StateEventType::RoomMember;
 	let key = user_id.as_str();
-	let mut member = {
-		let Mapped::Event(state) = self.room_state_checked(room_id).await? else {
-			return Err!(Database("Damaged current state for {room_id}"));
-		};
-		self.pdu_from_state_checked(&state, &kind, key)
-			.await?
-	};
+	let room_state = self
+		.services
+		.state
+		.get_room_shortstatehash(room_id)
+		.await?;
+	let mut member = self
+		.state_get_checked(room_state, &kind, key)
+		.await?;
 
 	for _ in 0..MEMBERSHIP_STEPS {
 		let before = self
@@ -665,12 +649,7 @@ async fn departure_event_count(&self, user_id: &UserId, room_id: &RoomId) -> Res
 			.state
 			.pdu_shortstatehash(member.event_id())
 			.await?;
-		let Mapped::Event(state) = self.full_state_checked(before).await? else {
-			return Err!(Database("Damaged state snapshot {before}"));
-		};
-		let previous = self
-			.pdu_from_state_checked(&state, &kind, key)
-			.await?;
+		let previous = self.state_get_checked(before, &kind, key).await?;
 		if previous.membership_for(user_id) == Some(MembershipState::Join) {
 			let content: RoomMemberEventContent = member.get_content()?;
 			if !matches!(content.membership, MembershipState::Leave | MembershipState::Ban) {
@@ -694,6 +673,28 @@ async fn departure_event_count(&self, user_id: &UserId, room_id: &RoomId) -> Res
 	}
 
 	Err!(Request(Forbidden("Too many membership changes since the last join.")))
+}
+
+#[implement(super::Service)]
+async fn state_get_checked(
+	&self,
+	shortstatehash: ShortStateHash,
+	event_type: &StateEventType,
+	state_key: &str,
+) -> Result<Pdu> {
+	let event_id = self
+		.state_get_id(shortstatehash, event_type, state_key)
+		.await?;
+
+	match self
+		.services
+		.timeline
+		.get_checked(&event_id)
+		.await?
+	{
+		| Mapped::Damaged => Err!(Database("The timeline position of {event_id} is damaged.")),
+		| Mapped::Event(event) => Ok(event),
+	}
 }
 
 /// Returns the snapshot after a departed member's departure.

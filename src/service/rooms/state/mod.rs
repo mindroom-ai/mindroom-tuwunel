@@ -422,9 +422,8 @@ pub async fn set_event_state(
 ///
 /// An event's recorded snapshot precedes it. A state event replaces the entry
 /// under its state key, and the result is stored by hash as a delta from that
-/// snapshot, so a repeated call reuses it. Its parent chain is checked from
-/// storage before deriving the new snapshot. Any other event returns its
-/// snapshot unchanged.
+/// snapshot, so a repeated call reuses it. Any other event returns its snapshot
+/// unchanged.
 #[implement(Service)]
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn shortstatehash_after_event<Pdu: Event>(&self, pdu: &Pdu) -> Result<ShortStateHash> {
@@ -436,7 +435,7 @@ pub async fn shortstatehash_after_event<Pdu: Event>(&self, pdu: &Pdu) -> Result<
 	let layers = self
 		.services
 		.state_compressor
-		.load_shortstatehash_info_checked(before)
+		.load_shortstatehash_info(before)
 		.await?;
 
 	let parent = layers

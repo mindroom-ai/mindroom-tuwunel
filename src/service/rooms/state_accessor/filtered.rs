@@ -1,11 +1,27 @@
-use std::{collections::HashSet, str::from_utf8, sync::Arc};
+mod visibility;
+
+use std::{
+	collections::{HashMap, HashSet, hash_map::Entry},
+	str::from_utf8,
+	sync::Arc,
+};
 
 use futures::{TryStreamExt, stream};
-use ruma::{EventId, RoomId, events::StateEventType};
-use tuwunel_core::{Err, Result, err, implement, utils::stream::BroadbandExt};
+use ruma::{
+	CanonicalJsonValue, RoomId, UserId,
+	events::{
+		StateEventType,
+		room::member::{MembershipState, RoomMemberEventContent},
+	},
+};
+use tuwunel_core::{Err, Result, err, implement, result::NotFound, utils::stream::BroadbandExt};
 use tuwunel_database::{Get, Handle, Map, SEP};
 use tuwunel_matrix::{Event, Pdu};
 
+use super::{
+	Service,
+	checked::{check_state_slot, event_id},
+};
 use crate::rooms::{
 	ephemeral::type_matches,
 	short::ShortStateHash,
@@ -67,24 +83,37 @@ impl StateTypeFilter {
 	}
 }
 
+struct Snapshot {
+	// A departure snapshot may be derived in memory and have no stored hash.
+	hash: Option<ShortStateHash>,
+	state: CompressedState,
+}
+
+#[implement(Service)]
+async fn strict_snapshot(&self, hash: ShortStateHash) -> Result<Snapshot> {
+	let Mapped::Event(state) = self
+		.full_state_checked(hash)
+		.await
+		.map_err(|e| err!(Database("Failed to read state snapshot {hash}: {e}")))?
+	else {
+		return Err!(Database("Damaged state snapshot {hash}"));
+	};
+	Ok(Snapshot { hash: Some(hash), state })
+}
+
 /// Checks for a readable encryption event in current state, without trusting stored rows.
 ///
 /// Like `is_encrypted_room`, this is best effort. It gates response formatting,
 /// including for departure snapshots, and does not replace selected PDU checks.
-#[implement(super::Service)]
-async fn is_encrypted_room_checked(
-	&self,
-	room_id: &RoomId,
-	shortstatehash: ShortStateHash,
-	state: &CompressedState,
-) -> bool {
-	let Ok(Mapped::Event(current_hash)) = self.room_shortstatehash_checked(room_id).await else {
+#[implement(Service)]
+async fn is_encrypted_room_checked(&self, room: &RoomId, snapshot: &Snapshot) -> bool {
+	let Ok(Mapped::Event(current_hash)) = self.room_shortstatehash_checked(room).await else {
 		return false;
 	};
 
 	let current;
-	let state = if current_hash == shortstatehash {
-		state
+	let state = if Some(current_hash) == snapshot.hash {
+		&snapshot.state
 	} else {
 		let Ok(Mapped::Event(rebuilt)) = self.full_state_checked(current_hash).await else {
 			return false;
@@ -92,33 +121,34 @@ async fn is_encrypted_room_checked(
 		current = rebuilt;
 		&current
 	};
-	self.pdu_from_state_checked(state, &StateEventType::RoomEncryption, "")
-		.await
-		.is_ok()
+	matches!(
+		self.pdu_from_state_checked(state, room, &StateEventType::RoomEncryption, "")
+			.await,
+		Ok(Some(_))
+	)
 }
 
-/// Reads every selected PDU from one checked state snapshot, or fails the entire read.
-/// For a nonempty result, also reports current encryption for response formatting.
-#[implement(super::Service)]
+/// Authorizes the user and returns every selected state PDU, ready to format.
+#[implement(Service)]
 pub async fn state_filtered_pdus_strict(
 	&self,
-	room_id: &RoomId,
-	shortstatehash: ShortStateHash,
+	room: &RoomId,
+	user: &UserId,
 	filter: &StateTypeFilter,
-) -> Result<(Vec<Pdu>, bool)> {
-	let Mapped::Event(state) = self
-		.full_state_checked(shortstatehash)
-		.await
-		.map_err(|e| err!(Database("Failed to read state snapshot {shortstatehash}: {e}")))?
-	else {
-		return Err!(Database("Damaged state snapshot {shortstatehash}"));
-	};
+) -> Result<Vec<Pdu>> {
+	let snapshot = self
+		.strict_visible_state(room, user)
+		.await?
+		.ok_or_else(|| {
+			err!(Request(Forbidden("You don't have permission to view the room state.")))
+		})?;
 	if filter.is_empty() {
-		return Ok((Vec::new(), false));
+		return Ok(Vec::new());
 	}
 
 	let db = &self.services.db;
-	let entries: Vec<_> = state
+	let entries: Vec<_> = snapshot
+		.state
 		.iter()
 		.copied()
 		.map(parse_compressed_state_event)
@@ -135,7 +165,7 @@ pub async fn state_filtered_pdus_strict(
 			let (kind, state_key) = decode_slot(row)
 				.ok_or_else(|| err!(Database("Invalid reverse state key {key}")))?;
 			if !seen.insert((kind, state_key)) {
-				return Err!(Database("Duplicate state slot in snapshot {shortstatehash}"));
+				return Err!(Database("Duplicate state slot in snapshot for {room}"));
 			}
 			if filter.matches(kind) {
 				selected.push((kind.to_owned(), state_key.to_owned(), event));
@@ -144,7 +174,7 @@ pub async fn state_filtered_pdus_strict(
 		selected
 	};
 	if selected.is_empty() {
-		return Ok((Vec::new(), false));
+		return Ok(Vec::new());
 	}
 
 	let rows = batch(
@@ -154,42 +184,76 @@ pub async fn state_filtered_pdus_strict(
 			.map(|(_, _, event)| event.to_be_bytes()),
 	)
 	.await?;
-	let pdus = stream::iter(selected.iter().zip(rows))
-		.broad_then(async |((kind, state_key, event), row)| {
-			let event_id = from_utf8(&row)
-				.ok()
-				.and_then(|id| EventId::parse(id).ok())
-				.ok_or_else(|| err!(Database("Invalid reverse event ID {event}")))?;
-			let position = self
-				.services
-				.timeline
-				.pdu_position(&event_id)
-				.await
-				.map_err(|e| {
-					err!(Database("Failed to read timeline position of {event_id}: {e}"))
-				})?;
-			let row = match position.pdu_id(&event_id)? {
-				| Some(id) => db["pduid_pdu"].get(&id).await,
-				| None => db["eventid_outlierpdu"].get(&event_id).await,
+	let mut pdus: Vec<_> = stream::iter(selected.iter().zip(rows))
+		.broad_then(async |((kind, key, short), row)| -> Result<Pdu> {
+			let id = event_id(&row)
+				.ok_or_else(|| err!(Database("Invalid reverse event ID {short}")))?;
+			let pdu = self.strict_pdu(&id).await?;
+			check_state_slot(&pdu, room, kind, key)?;
+			// The state formatter converts both raw values to CanonicalJsonValue.
+			for raw in std::iter::once(pdu.content()).chain(pdu.unsigned()) {
+				serde_json::from_str::<CanonicalJsonValue>(raw.get())
+					.map_err(|e| err!(Database("Non-canonical state PDU {id}: {e}")))?;
 			}
-			.map_err(|e| err!(Database("Failed to read state PDU {event_id}: {e}")))?;
-			let pdu: Pdu = serde_json::from_slice(&row)
-				.map_err(|e| err!(Database("Invalid state PDU {event_id}: {e}")))?;
-			if pdu.event_id() != event_id
-				|| pdu.room_id() != room_id
-				|| pdu.kind().to_cow_str() != kind.as_str()
-				|| pdu.state_key() != Some(state_key.as_str())
-			{
-				return Err!(Database("State PDU {event_id} does not match its snapshot slot"));
-			}
-			Ok(pdu)
+			Ok(pdu.served_unfolded_to(Some(user)))
 		})
 		.try_collect()
 		.await?;
-	let encrypted = self
-		.is_encrypted_room_checked(room_id, shortstatehash, &state)
-		.await;
-	Ok((pdus, encrypted))
+	if self
+		.is_encrypted_room_checked(room, &snapshot)
+		.await
+	{
+		self.annotate_strict_membership(room, user, &snapshot, &mut pdus)
+			.await?;
+	}
+	Ok(pdus)
+}
+
+/// Reuses the selected snapshot and memoizes just the requester's membership
+/// per before-state, so distinct historical snapshots need not stay in memory.
+#[implement(Service)]
+async fn annotate_strict_membership(
+	&self,
+	room: &RoomId,
+	user: &UserId,
+	snapshot: &Snapshot,
+	pdus: &mut [Pdu],
+) -> Result {
+	let member = StateEventType::RoomMember;
+	let mut memberships = HashMap::<_, MembershipState>::new();
+	for pdu in pdus {
+		let before = self
+			.pdu_shortstatehash_checked(pdu.event_id())
+			.await
+			.present()?;
+		let membership = if let Some(hash) = before {
+			match memberships.entry(hash) {
+				| Entry::Occupied(entry) => entry.get().clone(),
+				| Entry::Vacant(entry) => {
+					let rebuilt;
+					let state = if Some(hash) == snapshot.hash {
+						&snapshot.state
+					} else {
+						rebuilt = self.strict_snapshot(hash).await?;
+						&rebuilt.state
+					};
+					let membership = self
+						.pdu_from_state_checked(state, room, &member, user.as_str())
+						.await?
+						.and_then(|(_, pdu)| pdu.get_content::<RoomMemberEventContent>().ok())
+						.map_or(MembershipState::Leave, |content| content.membership);
+					entry.insert(membership.clone());
+					membership
+				},
+			}
+		} else {
+			MembershipState::Leave
+		};
+		let membership = pdu.membership_for(user).unwrap_or(membership);
+		pdu.add_membership(&membership)
+			.map_err(|e| err!(Database("Cannot annotate state PDU {}: {e}", pdu.event_id())))?;
+	}
+	Ok(())
 }
 
 async fn batch<'a>(
