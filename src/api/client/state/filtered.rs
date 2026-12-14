@@ -3,7 +3,7 @@ use tuwunel_core::{Result, err};
 use tuwunel_matrix::Event;
 use tuwunel_service::{Services, rooms::state_accessor::StateTypeFilter};
 
-const PARAM: &str = "cc.koja.types";
+const PARAM: &str = "io.mindroom.types";
 
 pub(super) fn parse_state_type_filter(
 	raw_query: Option<&str>,
@@ -81,10 +81,11 @@ mod tests {
 				.unwrap()
 				.is_none()
 		);
-		let filter = parse_state_type_filter(Some("cc%2Ekoja.types=%5B%22a+b=c%22%5D"))
+		let filter = parse_state_type_filter(Some("io%2Emindroom.types=%5B%22a+b=c%22%5D"))
 			.unwrap()
 			.unwrap();
 		assert!(filter.matches("a b=c"));
-		assert!(parse_state_type_filter(Some("cc.koja.types=[]&cc.koja%2Etypes=[]")).is_err());
+		let repeated = "io.mindroom.types=[]&io.mindroom%2Etypes=[]";
+		assert!(parse_state_type_filter(Some(repeated)).is_err());
 	}
 }

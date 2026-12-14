@@ -124,7 +124,7 @@ pub(crate) fn state_uri(room: &RoomId, query: &str) -> String {
 
 pub(crate) fn types_query(types: &[&str]) -> String {
 	form_urlencoded::Serializer::new(String::new())
-		.append_pair("cc.koja.types", &json!(types).to_string())
+		.append_pair("io.mindroom.types", &json!(types).to_string())
 		.finish()
 }
 

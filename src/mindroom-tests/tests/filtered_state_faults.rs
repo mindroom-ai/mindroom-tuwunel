@@ -334,7 +334,8 @@ fn filtered_state_fails_closed_only_within_its_integrity_scope() -> Result {
 			.await?;
 		let reverse_event =
 			Row::read(&services, "shorteventid_eventid", shorteventid.to_be_bytes()).await?;
-		let scoped = [(&*selected, None), (&*skipped, Some(&baseline))];
+		let both = types_query(&[SELECTED, SKIPPED]);
+		let scoped = [(&*selected, None), (&*both, None), (&*skipped, Some(&baseline))];
 		reverse_event
 			.check(
 				&services,
@@ -544,6 +545,12 @@ async fn check_visibility_faults(services: &Services, owner: &Client<'_>) -> Res
 			.check(services, request, &[None, Some(b"bad")], &[(&empty, None)])
 			.await;
 		if client.user == departed.user {
+			let mut corrupted: Value = serde_json::from_slice(&pdu.original)?;
+			corrupted["content"] = json!({});
+			let corrupted = serde_json::to_vec(&corrupted)?;
+			pdu.check(services, request, &[Some(&corrupted)], &[(&empty, None)])
+				.await;
+
 			let before = Row::read(services, "shorteventid_shortstatehash", id).await?;
 			before
 				.check(services, request, &[Some(&before.overlong())], &[(&empty, None)])

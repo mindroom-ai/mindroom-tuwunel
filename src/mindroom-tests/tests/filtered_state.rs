@@ -33,9 +33,8 @@ fn filtered_state_preserves_room_access_and_full_event_json() -> Result {
 		let (status, versions) =
 			send(&router, request("GET", "/_matrix/client/versions", None, None)).await;
 		assert_eq!(status, StatusCode::OK);
-		for flag in ["cc.koja.types", "io.mindroom.strict_filtered_state.v1"] {
-			assert_eq!(versions["unstable_features"][flag], true, "{flag}");
-		}
+		let flag = "io.mindroom.strict_filtered_state.v1";
+		assert_eq!(versions["unstable_features"][flag], true, "{flag}");
 
 		for encrypted in [false, true] {
 			let displayname = if encrypted {
@@ -217,7 +216,7 @@ async fn assert_departure_after_encryption(
 }
 
 async fn validate_queries(owner: &Client<'_>, room: &RoomId) {
-	let uri = state_uri(room, "cc.koja.types=%GG");
+	let uri = state_uri(room, "io.mindroom.types=%GG");
 	for (token, errcode) in
 		[(None, "M_MISSING_TOKEN"), (Some("unknown-fixture"), "M_UNKNOWN_TOKEN")]
 	{
@@ -227,31 +226,30 @@ async fn validate_queries(owner: &Client<'_>, room: &RoomId) {
 	}
 
 	for query in [
-		"cc.koja.types",
-		"cc.koja.types=",
-		"cc.koja.types=%",
-		"cc.koja.types=%0",
-		"cc.koja.types=%GG",
-		"cc.koja.types=%5B%22%FF%22%5D",
-		"cc.koja.types=[]&cc%2Ekoja.types=[]",
-		"cc.koja.types=%5B",
-		"cc.koja.types=null",
-		"cc.koja.types=%7B%7D",
-		"cc.koja.types=%22m.room.create%22",
-		"cc.koja.types=%5B1%5D",
-		"cc.koja.types=%5B%22m.room.create%22%2Cnull%5D",
+		"io.mindroom.types",
+		"io.mindroom.types=",
+		"io.mindroom.types=%",
+		"io.mindroom.types=%0",
+		"io.mindroom.types=%GG",
+		"io.mindroom.types=%5B%22%FF%22%5D",
+		"io.mindroom.types=[]&io%2Emindroom.types=[]",
+		"io.mindroom.types=%5B",
+		"io.mindroom.types=null",
+		"io.mindroom.types=%7B%7D",
+		"io.mindroom.types=%22m.room.create%22",
+		"io.mindroom.types=%5B1%5D",
+		"io.mindroom.types=%5B%22m.room.create%22%2Cnull%5D",
 	] {
 		let (status, body) = owner.get_state(room, query).await;
 		assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
 		assert_eq!(body["errcode"], "M_INVALID_PARAM", "{query}: {body}");
 	}
-	let body = owner
-		.get_state_ok(room, "&&cc%2Ekoja.types=+%5B%5D&other=%FF&cc.koja.type%GGs=[]&")
-		.await;
+	let query = "&&io%2Emindroom.types=+%5B%5D&other=%FF&io.mindroom.type%GGs=[]&";
+	let body = owner.get_state_ok(room, query).await;
 	assert_eq!(body, json!([]));
 	let all = parity(owner, room, &["***"], |_| true).await;
 	let no_filter = owner
-		.get_state_ok(room, "foo%=1&other=%GG&cc.koja.type%FFs=[]")
+		.get_state_ok(room, "foo%=1&other=%GG&io.mindroom.type%FFs=[]")
 		.await;
 	assert_eq!(slots(&no_filter), all);
 	parity(owner, room, &["com.**猫**.st*e", "*member", HISTORY, HISTORY], |kind| {

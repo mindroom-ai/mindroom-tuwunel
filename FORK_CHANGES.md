@@ -1477,14 +1477,14 @@ such a server. Without the parameter the response is unchanged. The
 route is registered as a plain axum route because ruma's response type has no
 room for the extra field.
 
-### Strict type-filtered room state (MSC4497)
+### Strict type-filtered room state
 
 Files: `src/api/client/{state.rs,state/filtered.rs,versions.rs}`,
 `src/service/rooms/state_accessor/{checked.rs,filtered.rs,filtered/references.rs,filtered/visibility.rs}`.
 
-`GET /_matrix/client/v3/rooms/{roomId}/state` accepts `cc.koja.types`, a
+`GET /_matrix/client/v3/rooms/{roomId}/state` accepts `io.mindroom.types`, a
 URL-encoded JSON array of event-type strings. For example,
-`?cc.koja.types=%5B%22m.room.member%22%2C%22m.room.encryption%22%5D`
+`?io.mindroom.types=%5B%22m.room.member%22%2C%22m.room.encryption%22%5D`
 selects all member state slots and the room encryption event if present.
 Patterns are case-sensitive and match the whole type; each `*` matches zero
 or more characters anywhere in the type, including Unicode. Omitting the
@@ -1492,8 +1492,8 @@ parameter keeps the original unfiltered path. `[]` selects no events but
 still checks room access and reconstructs the visible snapshot. Malformed
 parameter names are ignored. Malformed filter values and repeated filters
 return `400 M_INVALID_PARAM` after authentication.
-`/_matrix/client/versions` advertises `cc.koja.types` for the query and
-`io.mindroom.strict_filtered_state.v1` for the fail-closed behavior.
+`/_matrix/client/versions` advertises `io.mindroom.strict_filtered_state.v1`
+for this behavior.
 
 Filtered reads use the same room-access grants, current or departure state,
 and event JSON as unfiltered reads, including all membership statuses. The

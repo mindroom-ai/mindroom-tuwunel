@@ -34,7 +34,7 @@ use crate::{
 	},
 };
 
-/// Compiled MSC4497 event-type patterns.
+/// Compiled event-type patterns for strict filtered room state.
 pub struct StateTypeFilter {
 	match_all: bool,
 	exact: HashSet<String>,
@@ -175,6 +175,7 @@ pub async fn state_filtered_pdus_strict(
 		)
 		.await?;
 		let mut seen = HashSet::with_capacity(entries.len());
+		let mut matched = HashMap::new();
 		let mut selected = Vec::new();
 		for ((key, event), row) in entries.iter().copied().zip(&rows) {
 			let (kind, state_key) = decode_slot(row)
@@ -182,7 +183,10 @@ pub async fn state_filtered_pdus_strict(
 			if !seen.insert((kind, state_key)) {
 				return Err!(Database("Duplicate state slot in snapshot for {room}"));
 			}
-			if filter.matches(kind) {
+			if *matched
+				.entry(kind)
+				.or_insert_with(|| filter.matches(kind))
+			{
 				selected.push((kind.to_owned(), state_key.to_owned(), event));
 			}
 		}

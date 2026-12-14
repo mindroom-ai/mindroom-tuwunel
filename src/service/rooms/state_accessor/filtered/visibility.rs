@@ -116,10 +116,10 @@ async fn strict_departure_state(
 			(entry, pdu) = (previous_entry, previous);
 			continue;
 		}
-		let departure = pdu.get_content::<RoomMemberEventContent>();
-		if !departure.is_ok_and(|content| {
-			matches!(content.membership, MembershipState::Leave | MembershipState::Ban)
-		}) {
+		let departure = pdu
+			.get_content::<RoomMemberEventContent>()
+			.map_err(|e| err!(Database("Invalid departure membership for {event_id}: {e}")))?;
+		if !matches!(departure.membership, MembershipState::Leave | MembershipState::Ban) {
 			return Err(no_departure());
 		}
 		let pos = self
