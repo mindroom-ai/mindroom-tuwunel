@@ -21,13 +21,13 @@ use url::form_urlencoded;
 use crate::support::{api_router, openid::send};
 
 pub(crate) const BASE: &str = "/_matrix/client/v3";
-pub(crate) const FORK_TYPES: [&str; 5] = [
-	"m.room.create",
-	"m.room.encryption",
-	"m.room.history_visibility",
-	"m.room.tombstone",
-	"m.room.member",
-];
+pub(crate) const CREATE: &str = "m.room.create";
+pub(crate) const ENCRYPTION: &str = "m.room.encryption";
+pub(crate) const HISTORY: &str = "m.room.history_visibility";
+pub(crate) const MEMBER: &str = "m.room.member";
+pub(crate) const TOMBSTONE: &str = "m.room.tombstone";
+pub(crate) const TAGS: &str = "com.mindroom.thread.tags";
+pub(crate) const FORK_TYPES: [&str; 5] = [CREATE, ENCRYPTION, HISTORY, TOMBSTONE, MEMBER];
 
 pub(crate) struct Client<'a> {
 	pub(crate) user: OwnedUserId,
@@ -61,7 +61,7 @@ impl<'a> Client<'a> {
 
 	pub(crate) async fn create_room(&self, encrypted: bool) -> Result<OwnedRoomId> {
 		let initial_state = if encrypted {
-			json!([{"type": "m.room.encryption", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}])
+			json!([{"type": ENCRYPTION, "content": {"algorithm": "m.megolm.v1.aes-sha2"}}])
 		} else {
 			json!([])
 		};
@@ -98,6 +98,11 @@ impl<'a> Client<'a> {
 
 	pub(crate) async fn get_state(&self, room: &RoomId, query: &str) -> (StatusCode, Value) {
 		send(self.router, self.state_request(room, query)).await
+	}
+
+	pub(crate) async fn get_state_ok(&self, room: &RoomId, query: &str) -> Value {
+		self.ok("GET", &state_uri(room, query), None)
+			.await
 	}
 
 	pub(crate) async fn ok(&self, method: &str, uri: &str, body: Option<Value>) -> Value {

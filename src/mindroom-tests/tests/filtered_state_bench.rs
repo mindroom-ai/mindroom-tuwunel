@@ -13,10 +13,9 @@ use tuwunel_core::{Result, ruma::RoomId};
 mod fixture;
 mod support;
 
-use fixture::{Client, FORK_TYPES, router, types_query};
+use fixture::{Client, FORK_TYPES, TAGS, router, types_query};
 use support::Harness;
 
-const TAGS: &str = "com.mindroom.thread.tags";
 const TAG_COUNT: usize = 6_000;
 const WARMUP: usize = 5;
 const SAMPLES: usize = 40;
@@ -113,8 +112,11 @@ fn filtered_state_release_benchmark() -> Result {
 
 fn percentiles(mut samples: Vec<Duration>) -> [Duration; 2] {
 	samples.sort_unstable();
-	// Nearest-rank percentiles for 40 samples (1-indexed ranks 20 and 38).
-	[samples[19], samples[37]]
+	// Convert nearest ranks to zero-based indices.
+	[50, 95].map(|percentile| {
+		let rank = SAMPLES.saturating_mul(percentile).div_ceil(100);
+		samples[rank.saturating_sub(1)]
+	})
 }
 
 async fn read(owner: &Client<'_>, room: &RoomId, query: &str) -> (Duration, usize, usize, usize) {

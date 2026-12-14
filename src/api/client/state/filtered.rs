@@ -1,30 +1,30 @@
-use ruma::{RoomId, UserId, events::AnyStateEvent, serde::Raw};
+use ruma::{RoomId, UserId, api::client::state::get_state_events};
 use tuwunel_core::{Result, err};
 use tuwunel_matrix::Event;
 use tuwunel_service::{Services, rooms::state_accessor::StateTypeFilter};
+
+const PARAM: &str = "cc.koja.types";
 
 pub(super) fn parse_state_type_filter(
 	raw_query: Option<&str>,
 ) -> Result<Option<StateTypeFilter>> {
 	let invalid =
-		|| err!(Request(InvalidParam("cc.koja.types must be a single JSON array of strings.")));
+		|| err!(Request(InvalidParam("{PARAM} must be a single JSON array of strings.")));
 	let mut filter = None;
 	for param in raw_query
 		.unwrap_or_default()
 		.split('&')
 		.filter(|p| !p.is_empty())
 	{
-		let (name, value) = param
-			.split_once('=')
-			.map_or((param, None), |(name, value)| (name, Some(value)));
+		let (name, value) = param.split_once('=').unwrap_or((param, ""));
 		let Some(name) = decode(name) else { continue };
-		if name != "cc.koja.types" {
+		if name != PARAM {
 			continue;
 		}
 		if filter.is_some() {
 			return Err(invalid());
 		}
-		let value = value.and_then(decode).ok_or_else(invalid)?;
+		let value = decode(value).ok_or_else(invalid)?;
 		let types = serde_json::from_str::<Vec<String>>(&value).map_err(|_| invalid())?;
 		filter = Some(StateTypeFilter::from_patterns(types));
 	}
@@ -52,12 +52,13 @@ pub(super) async fn room_state(
 	sender_user: &UserId,
 	room_id: &RoomId,
 	filter: &StateTypeFilter,
-) -> Result<Vec<Raw<AnyStateEvent>>> {
+) -> Result<get_state_events::v3::Response> {
 	let pdus = services
 		.state_accessor
 		.state_filtered_pdus_strict(room_id, sender_user, filter)
 		.await?;
-	Ok(pdus.into_iter().map(Event::into_format).collect())
+	let room_state = pdus.into_iter().map(Event::into_format).collect();
+	Ok(get_state_events::v3::Response { room_state })
 }
 
 #[cfg(test)]

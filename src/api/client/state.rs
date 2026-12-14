@@ -75,12 +75,8 @@ pub(crate) async fn get_state_events_route(
 	body: Ruma<get_state_events::v3::Request>,
 ) -> Result<get_state_events::v3::Response> {
 	let sender_user = body.sender_user();
-	let filter = filtered::parse_state_type_filter(raw_query.as_deref())?;
-
-	if let Some(filter) = filter {
-		return filtered::room_state(&services, sender_user, &body.room_id, &filter)
-			.await
-			.map(|room_state| get_state_events::v3::Response { room_state });
+	if let Some(filter) = filtered::parse_state_type_filter(raw_query.as_deref())? {
+		return filtered::room_state(&services, sender_user, &body.room_id, &filter).await;
 	}
 
 	if !services

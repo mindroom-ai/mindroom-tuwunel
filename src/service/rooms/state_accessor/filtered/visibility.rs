@@ -14,7 +14,7 @@ use ruma::{
 use tuwunel_core::{Err, Result, err, implement, result::NotFound, utils::u64_from_bytes};
 use tuwunel_matrix::{Event, Pdu, PduCount, PduId, RawPduId};
 
-use super::Snapshot;
+use super::{Snapshot, slot_range};
 use crate::rooms::{
 	state_accessor::{Service, user_can::MEMBERSHIP_STEPS},
 	state_compressor::compress_state_event,
@@ -91,9 +91,8 @@ async fn strict_departure_state(
 	bound: PduCount,
 	current: Snapshot,
 ) -> Result<Snapshot> {
-	let member = |pdu: Option<_>| {
-		pdu.ok_or_else(|| err!(Request(Forbidden("No departure after the last join."))))
-	};
+	let no_departure = || err!(Request(Forbidden("No departure after the last join.")));
+	let member = |pdu: Option<_>| pdu.ok_or_else(no_departure);
 	let kind = StateEventType::RoomMember;
 	let key = user.as_str();
 	let (mut entry, mut pdu) = member(
@@ -113,32 +112,31 @@ async fn strict_departure_state(
 			self.pdu_from_state_checked(&before.state, room, &kind, key)
 				.await?,
 		)?;
-		if previous.membership_for(user) == Some(MembershipState::Join) {
-			let content = pdu.get_content::<RoomMemberEventContent>().ok();
-			if !content.is_some_and(|content| {
-				matches!(content.membership, MembershipState::Leave | MembershipState::Ban)
-			}) {
-				return Err!(Request(Forbidden("No departure after the last join.")));
-			}
-			let pos = self
-				.services
-				.timeline
-				.pdu_position(event_id)
-				.await?
-				.pdu_id(event_id)?
-				.ok_or_else(|| err!(Database("Missing timeline position for {event_id}")))?;
-			let count = pos.pdu_count();
-			if count > bound || self.services.db.is_read_only() {
-				return self
-					.strict_state_after_count(room, pos.shortroomid(), count.min(bound), current)
-					.await;
-			}
-			before.state.remove(&previous_entry);
-			before.state.insert(entry);
-			before.hash = None;
-			return Ok(before);
+		if previous.membership_for(user) != Some(MembershipState::Join) {
+			(entry, pdu) = (previous_entry, previous);
+			continue;
 		}
-		(entry, pdu) = (previous_entry, previous);
+		let departure = pdu.get_content::<RoomMemberEventContent>();
+		if !departure.is_ok_and(|content| {
+			matches!(content.membership, MembershipState::Leave | MembershipState::Ban)
+		}) {
+			return Err(no_departure());
+		}
+		let pos = self
+			.services
+			.timeline
+			.pdu_position(event_id)
+			.await?
+			.pdu_id(event_id)?
+			.ok_or_else(|| err!(Database("Missing timeline position for {event_id}")))?;
+		let count = pos.pdu_count();
+		if count > bound || self.services.db.is_read_only() {
+			return self
+				.strict_state_after_count(room, pos.shortroomid(), count.min(bound), current)
+				.await;
+		}
+		before.replace_slot(Some(previous_entry), entry);
+		return Ok(before);
 	}
 	Err!(Request(Forbidden("Too many membership changes since the last join.")))
 }
@@ -190,21 +188,12 @@ async fn strict_state_after_count(
 				else {
 					return Err!(Database("Damaged state slot {kind}/{key}"));
 				};
-				let first = compress_state_event(slot, 0);
-				let last = compress_state_event(slot, u64::MAX);
-				let mut entries = snapshot.state.range(first..=last);
-				if let Some(&entry) = entries.next() {
-					if entries.next().is_some() {
-						return Err!(Database(
-							"Duplicate state slot {kind}/{key} before {event}"
-						));
-					}
-					snapshot.state.remove(&entry);
+				let mut entries = snapshot.state.range(slot_range(slot));
+				let previous = entries.next().copied();
+				if entries.next().is_some() {
+					return Err!(Database("Duplicate state slot {kind}/{key} before {event}"));
 				}
-				snapshot
-					.state
-					.insert(compress_state_event(slot, id));
-				snapshot.hash = None;
+				snapshot.replace_slot(previous, compress_state_event(slot, id));
 			}
 			return Ok(snapshot);
 		}

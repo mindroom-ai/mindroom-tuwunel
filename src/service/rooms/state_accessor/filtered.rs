@@ -1,3 +1,4 @@
+mod references;
 mod visibility;
 
 use std::{
@@ -21,15 +22,16 @@ use tuwunel_matrix::{Event, Pdu};
 
 use super::{
 	Service,
-	checked::{check_state_slot, event_id},
+	checked::{event_id, slot_range},
 };
-use crate::rooms::{
-	ephemeral::type_matches,
-	short::ShortStateHash,
-	state_compressor::{
-		CompressedState, CompressedStateEvent, compress_state_event, parse_compressed_state_event,
+use crate::{
+	integrity::short_ids::state::apply,
+	rooms::{
+		ephemeral::type_matches,
+		short::ShortStateHash,
+		state_compressor::{CompressedState, CompressedStateEvent, parse_compressed_state_event},
+		timeline::Mapped,
 	},
-	timeline::Mapped,
 };
 
 /// Compiled MSC4497 event-type patterns.
@@ -90,6 +92,16 @@ struct Snapshot {
 	// A departure snapshot may be derived in memory and have no stored hash.
 	hash: Option<ShortStateHash>,
 	state: CompressedState,
+}
+
+impl Snapshot {
+	fn replace_slot(&mut self, old: Option<CompressedStateEvent>, new: CompressedStateEvent) {
+		if let Some(old) = old {
+			self.state.remove(&old);
+		}
+		self.state.insert(new);
+		self.hash = None;
+	}
 }
 
 #[implement(Service)]
@@ -191,9 +203,9 @@ pub async fn state_filtered_pdus_strict(
 		.broad_then(async |((kind, key, short), row)| -> Result<Pdu> {
 			let id = event_id(&row)
 				.ok_or_else(|| err!(Database("Invalid reverse event ID {short}")))?;
-			self.check_shorteventid(&id, *short).await?;
-			let pdu = self.strict_pdu(&id).await?;
-			check_state_slot(&pdu, room, kind, key)?;
+			let pdu = self
+				.hydrate_state_pdu(&id, *short, room, kind, key)
+				.await?;
 			for raw in std::iter::once(pdu.content()).chain(pdu.unsigned()) {
 				serde_json::from_str::<CanonicalJsonObject>(raw.get())
 					.map_err(|e| err!(Database("Non-canonical state PDU {id}: {e}")))?;
@@ -229,23 +241,13 @@ async fn annotate_strict_membership(
 		.await
 		.present()?
 	{
-		| Some(Mapped::Event(slot)) =>
-			Some(compress_state_event(slot, 0)..=compress_state_event(slot, u64::MAX)),
+		| Some(Mapped::Event(slot)) => Some(slot_range(slot)),
 		| Some(Mapped::Damaged) => return Err!(Database("Damaged member slot for {user}")),
 		| None => None,
 	};
 	let mut slots = HashMap::new();
 	if let Some(hash) = snapshot.hash {
-		let slot = range
-			.as_ref()
-			.map_or_else(CompressedState::new, |range| {
-				snapshot
-					.state
-					.range(range.clone())
-					.copied()
-					.collect()
-			});
-		slots.insert(hash, slot);
+		slots.insert(hash, project_member_slot(&snapshot.state, range.as_ref()));
 	}
 	let mut memberships = HashMap::<_, MembershipState>::new();
 	for pdu in pdus {
@@ -296,8 +298,6 @@ async fn strict_member_slot<'a>(
 ) -> Result<&'a CompressedState> {
 	if !slots.contains_key(&hash) {
 		let Some(chain) = self
-			.services
-			.state_compressor
 			.checked_diff_chain(hash, |parent| slots.contains_key(&parent))
 			.await
 			.map_err(|e| err!(Database("Failed to read state snapshot {hash}: {e}")))?
@@ -310,19 +310,21 @@ async fn strict_member_slot<'a>(
 			.map_or_else(CompressedState::new, |parent| slots[&parent].clone());
 		// Restricting a set to one slot commutes with union and difference.
 		// Keep all entries until the requested state: a later layer can remove duplicates.
-		for (hash, diff) in chain.into_iter().rev() {
-			if let Some(range) = range {
-				slot.extend(diff.added.range(range.clone()).copied());
-				if diff.parent.is_some() {
-					for entry in diff.removed.range(range.clone()) {
-						slot.remove(entry);
-					}
-				}
-			}
+		for (hash, mut diff) in chain.into_iter().rev() {
+			diff.added = project_member_slot(&diff.added, range);
+			diff.removed = project_member_slot(&diff.removed, range);
+			slot = apply(slot, diff);
 			slots.insert(hash, slot.clone());
 		}
 	}
 	Ok(&slots[&hash])
+}
+
+fn project_member_slot(
+	state: &CompressedState,
+	range: Option<&RangeInclusive<CompressedStateEvent>>,
+) -> CompressedState {
+	range.map_or_else(CompressedState::new, |range| state.range(range.clone()).copied().collect())
 }
 
 async fn batch<'a>(

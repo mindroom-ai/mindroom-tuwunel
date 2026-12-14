@@ -10,13 +10,13 @@ use tuwunel_core::{Result, ruma::RoomId};
 mod fixture;
 mod support;
 
-use fixture::{BASE, Client, FORK_TYPES, enc, request, router, state_uri, types_query};
+use fixture::{
+	BASE, CREATE, Client, ENCRYPTION, FORK_TYPES, HISTORY, MEMBER, TAGS, TOMBSTONE, enc, request,
+	router, state_uri, types_query,
+};
 use support::{Harness, openid::send};
 
-const HISTORY: &str = "m.room.history_visibility";
-const MEMBER: &str = "m.room.member";
 const UNICODE: &str = "com.example.猫é🚀.state";
-const TAGS: &str = "com.mindroom.thread.tags";
 type Slots = BTreeMap<(String, String), Value>;
 
 #[test]
@@ -73,7 +73,7 @@ fn filtered_state_preserves_room_access_and_full_event_json() -> Result {
 			let old_tombstone = owner
 				.put_state(
 					&room,
-					"m.room.tombstone",
+					TOMBSTONE,
 					"",
 					json!({
 						"body": "Before departure", "replacement_room": "!before:localhost",
@@ -91,7 +91,7 @@ fn filtered_state_preserves_room_access_and_full_event_json() -> Result {
 			owner
 				.put_state(
 					&room,
-					"m.room.tombstone",
+					TOMBSTONE,
 					"",
 					json!({
 						"body": "After departure", "replacement_room": "!after:localhost",
@@ -99,8 +99,7 @@ fn filtered_state_preserves_room_access_and_full_event_json() -> Result {
 				)
 				.await;
 
-			let selected =
-				parity(&member, &room, &FORK_TYPES, |kind| FORK_TYPES.contains(&kind)).await;
+			let selected = fork_parity(&member, &room).await;
 			for (client, membership) in [
 				(&owner, "join"),
 				(&member, "join"),
@@ -116,18 +115,15 @@ fn filtered_state_preserves_room_access_and_full_event_json() -> Result {
 			let profile = &selected[&(MEMBER.into(), member.user.to_string())];
 			assert_eq!(profile["content"]["displayname"], displayname);
 			assert!(profile["unsigned"]["replaces_state"].is_string(), "{profile}");
-			let tombstone = &selected[&("m.room.tombstone".into(), String::new())];
+			let tombstone = &selected[&(TOMBSTONE.into(), String::new())];
 			assert_eq!(tombstone["unsigned"]["replaces_state"], old_tombstone["event_id"]);
 			if encrypted {
 				assert_eq!(tombstone["unsigned"]["membership"], "join");
 			} else {
 				assert!(tombstone["unsigned"].get("membership").is_none(), "{tombstone}");
 			}
-			assert_eq!(
-				selected.contains_key(&("m.room.encryption".into(), String::new())),
-				encrypted
-			);
-			assert!(selected.contains_key(&("m.room.create".into(), String::new())));
+			assert_eq!(selected.contains_key(&(ENCRYPTION.into(), String::new())), encrypted);
+			assert!(selected.contains_key(&(CREATE.into(), String::new())));
 			assert!(selected.contains_key(&(HISTORY.into(), String::new())));
 
 			assert_departure(&departed, &room, &old_tombstone, displayname).await;
@@ -135,14 +131,13 @@ fn filtered_state_preserves_room_access_and_full_event_json() -> Result {
 			owner
 				.put_state(&room, HISTORY, "", json!({"history_visibility": "world_readable"}))
 				.await;
-			let world =
-				parity(&outsider, &room, &FORK_TYPES, |kind| FORK_TYPES.contains(&kind)).await;
+			let world = fork_parity(&outsider, &room).await;
 			assert_eq!(
 				world[&(HISTORY.into(), String::new())]["content"]["history_visibility"],
 				"world_readable"
 			);
 			assert_ne!(
-				world[&("m.room.tombstone".into(), String::new())]["event_id"],
+				world[&(TOMBSTONE.into(), String::new())]["event_id"],
 				old_tombstone["event_id"]
 			);
 			if !encrypted {
@@ -177,7 +172,7 @@ async fn assert_joined_and_invited_access(
 	owner
 		.put_state(room, HISTORY, "", json!({"history_visibility": "invited"}))
 		.await;
-	parity(invitee, room, &FORK_TYPES, |kind| FORK_TYPES.contains(&kind)).await;
+	fork_parity(invitee, room).await;
 	for query in [String::new(), types_query(&FORK_TYPES)] {
 		let (status, body) = outsider.get_state(room, &query).await;
 		assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -191,11 +186,8 @@ async fn assert_departure(
 	before: &Value,
 	displayname: &str,
 ) -> Slots {
-	let history = parity(client, room, &FORK_TYPES, |kind| FORK_TYPES.contains(&kind)).await;
-	assert_eq!(
-		history[&("m.room.tombstone".into(), String::new())]["event_id"],
-		before["event_id"]
-	);
+	let history = fork_parity(client, room).await;
+	assert_eq!(history[&(TOMBSTONE.into(), String::new())]["event_id"], before["event_id"]);
 	assert_eq!(
 		history[&(HISTORY.into(), String::new())]["content"]["history_visibility"],
 		"joined"
@@ -217,14 +209,11 @@ async fn assert_departure_after_encryption(
 	// The selected historical snapshot predates encryption, but the request
 	// still uses the current room's encryption flag to format it.
 	owner
-		.put_state(room, "m.room.encryption", "", json!({"algorithm": "m.megolm.v1.aes-sha2"}))
+		.put_state(room, ENCRYPTION, "", json!({"algorithm": "m.megolm.v1.aes-sha2"}))
 		.await;
 	let history = assert_departure(departed, room, old_tombstone, displayname).await;
-	assert!(!history.contains_key(&("m.room.encryption".into(), String::new())));
-	assert_eq!(
-		history[&("m.room.tombstone".into(), String::new())]["unsigned"]["membership"],
-		"join"
-	);
+	assert!(!history.contains_key(&(ENCRYPTION.into(), String::new())));
+	assert_eq!(history[&(TOMBSTONE.into(), String::new())]["unsigned"]["membership"], "join");
 }
 
 async fn validate_queries(owner: &Client<'_>, room: &RoomId) {
@@ -256,16 +245,14 @@ async fn validate_queries(owner: &Client<'_>, room: &RoomId) {
 		assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
 		assert_eq!(body["errcode"], "M_INVALID_PARAM", "{query}: {body}");
 	}
-	let (status, body) = owner
-		.get_state(room, "&&cc%2Ekoja.types=+%5B%5D&other=%FF&cc.koja.type%GGs=[]&")
+	let body = owner
+		.get_state_ok(room, "&&cc%2Ekoja.types=+%5B%5D&other=%FF&cc.koja.type%GGs=[]&")
 		.await;
-	assert_eq!(status, StatusCode::OK, "{body}");
 	assert_eq!(body, json!([]));
 	let all = parity(owner, room, &["***"], |_| true).await;
-	let (status, no_filter) = owner
-		.get_state(room, "foo%=1&other=%GG&cc.koja.type%FFs=[]")
+	let no_filter = owner
+		.get_state_ok(room, "foo%=1&other=%GG&cc.koja.type%FFs=[]")
 		.await;
-	assert_eq!(status, StatusCode::OK, "{no_filter}");
 	assert_eq!(slots(&no_filter), all);
 	parity(owner, room, &["com.**猫**.st*e", "*member", HISTORY, HISTORY], |kind| {
 		[UNICODE, MEMBER, HISTORY].contains(&kind)
@@ -274,18 +261,22 @@ async fn validate_queries(owner: &Client<'_>, room: &RoomId) {
 	parity(owner, room, &["com.example.猫.**", "*member*leave", "missing"], |_| false).await;
 }
 
+async fn fork_parity(client: &Client<'_>, room: &RoomId) -> Slots {
+	parity(client, room, &FORK_TYPES, |kind| FORK_TYPES.contains(&kind)).await
+}
+
 async fn parity(
 	client: &Client<'_>,
 	room: &RoomId,
 	filter: &[&str],
 	matches: impl Fn(&str) -> bool,
 ) -> Slots {
-	let (status, full) = client.get_state(room, "").await;
-	assert_eq!(status, StatusCode::OK, "unfiltered: {full}");
+	let full = client.get_state_ok(room, "").await;
 	let mut expected = slots(&full);
 	expected.retain(|(kind, _), _| matches(kind));
-	let (status, filtered) = client.get_state(room, &types_query(filter)).await;
-	assert_eq!(status, StatusCode::OK, "filtered {filter:?}: {filtered}");
+	let filtered = client
+		.get_state_ok(room, &types_query(filter))
+		.await;
 	let actual = slots(&filtered);
 	assert_eq!(actual, expected, "{filter:?}");
 	actual

@@ -1479,6 +1479,9 @@ room for the extra field.
 
 ### Strict type-filtered room state (MSC4497)
 
+Files: `src/api/client/{state.rs,state/filtered.rs,versions.rs}`,
+`src/service/rooms/state_accessor/{checked.rs,filtered.rs,filtered/references.rs,filtered/visibility.rs}`.
+
 `GET /_matrix/client/v3/rooms/{roomId}/state` accepts `cc.koja.types`, a
 URL-encoded JSON array of event-type strings. For example,
 `?cc.koja.types=%5B%22m.room.member%22%2C%22m.room.encryption%22%5D`
