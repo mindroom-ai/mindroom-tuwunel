@@ -329,9 +329,53 @@ fn invalid_or_hidden_relation_paths_keep_ordinary_receipts() -> Result {
 	)
 }
 
+#[test]
+fn damaged_target_mapping_does_not_break_sync() -> Result {
+	Harness::new("sync-receipt-target-damaged", ["logging.enable=false".into()])?.with_services(
+		async |services| {
+			let (router, _guard) = router(&services);
+			let router = router.layer(Extension(Arc::new(Notify::new())));
+			let reader = Client::new(&router, &services, "reader").await?;
+			let author = Client::new(&router, &services, "author").await?;
+			let room = author.create_room(false).await?;
+			author
+				.action(&room, "invite", json!({"user_id": reader.user}))
+				.await;
+			reader.action(&room, "join", json!({})).await;
+
+			let root = message(&author, &room, "root", None).await?;
+			let reply = message(&author, &room, "reply", Some(("m.thread", &root))).await?;
+			let edit = message(&author, &room, "edit", Some(("m.replace", &reply))).await?;
+			let cases = [(&reply, "m.read"), (&edit, "m.read.private")];
+			for (target, kind) in cases {
+				post(&reader, &room, kind, target, json!({"thread_id": root})).await;
+			}
+			let stored = stored_receipts(&services, &room, &reader.user).await?;
+
+			// Keep the damaged target and its thread out of the delivered timeline.
+			message(&author, &room, "newest", None).await?;
+			services.db["eventid_pduid"].insert(reply.as_bytes(), [0xFF_u8]);
+			for (version, frame) in ["v3", "v5"]
+				.into_iter()
+				.zip(syncs(&reader, &room).await)
+			{
+				for (target, kind) in cases {
+					assert_eq!(
+						slot(&frame, target, kind, &reader.user),
+						slot(&stored, target, kind, &reader.user),
+						"{version} {kind} must retain the receipt without a hint"
+					);
+				}
+			}
+			Ok(())
+		},
+	)
+}
+
 async fn syncs(reader: &Client<'_>, room: &RoomId) -> [Vec<Value>; 2] {
+	let filter = enc(r#"{"room":{"timeline":{"limit":1}}}"#);
 	let v3 = reader
-		.ok("GET", &format!("{BASE}/sync?timeout=0"), None)
+		.ok("GET", &format!("{BASE}/sync?timeout=0&filter={filter}"), None)
 		.await;
 	let v5 = reader
 		.ok(

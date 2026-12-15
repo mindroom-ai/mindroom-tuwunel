@@ -17,12 +17,18 @@ use ruma::{
 use serde_json::{Value, json, value::to_raw_value};
 use tokio::sync::OnceCell;
 use tuwunel_core::arrayvec::ArrayVec;
-use tuwunel_matrix::{Event, pdu::PduEvent};
+use tuwunel_matrix::{
+	Event,
+	pdu::{PduEvent, RawPduId},
+};
 
 use super::PrivateReadEvents;
 use crate::{
 	Services,
-	rooms::threads::{ExtractThreadRelation, MAX_THREAD_HOPS, may_root_thread},
+	rooms::{
+		threads::{ExtractThreadRelation, MAX_THREAD_HOPS, may_root_thread},
+		timeline,
+	},
 	users::is_ignored,
 };
 
@@ -192,7 +198,7 @@ impl ReceiptTargets<'_> {
 			return true;
 		}
 
-		let Ok(root_id) = self.services.timeline.get_pdu_id(root).await else {
+		let Some(root_id) = checked_pdu_id(&self.services.timeline, root).await else {
 			return false;
 		};
 		let limit = self
@@ -226,12 +232,7 @@ impl ReceiptTargets<'_> {
 			| Entry::Vacant(entry) => {
 				let pdu = match self.loaded.remove(event_id) {
 					| Some(pdu) => Some(pdu),
-					| None => self
-						.services
-						.timeline
-						.get_non_outlier_pdu(event_id)
-						.await
-						.ok(),
+					| None => checked_pdu(&self.services.timeline, event_id).await,
 				};
 				let pdu =
 					pdu.filter(|pdu| pdu.event_id() == event_id && pdu.room_id() == self.room_id);
@@ -247,6 +248,22 @@ impl ReceiptTargets<'_> {
 		};
 		cached.as_ref()
 	}
+}
+
+async fn checked_pdu(timeline: &timeline::Service, event_id: &EventId) -> Option<PduEvent> {
+	let pdu_id = checked_pdu_id(timeline, event_id).await?;
+	timeline.get_from_id_checked(&pdu_id).await.ok()
+}
+
+// Optional metadata must not inherit the live reader's panic on a damaged mapping.
+async fn checked_pdu_id(timeline: &timeline::Service, event_id: &EventId) -> Option<RawPduId> {
+	timeline
+		.pdu_position(event_id)
+		.await
+		.ok()?
+		.pdu_id(event_id)
+		.ok()
+		.flatten()
 }
 
 fn is_reply_to(reply: &PduEvent, root: &EventId) -> bool {
