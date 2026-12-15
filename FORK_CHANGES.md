@@ -519,6 +519,12 @@ resets nothing on a send: its counts follow receipts only, it never counts the
 sender's own event, and without an unthreaded receipt it counts from the
 user's current membership event. Events from remote senders mark nothing.
 
+Thread-link bookkeeping also reads nothing: `io.mindroom.thread.link`, or
+`m.room.encrypted` with an outer `io.mindroom.suppress_push` of JSON boolean
+`true` and an outer `m.relates_to.rel_type` of `m.reference`. The sender keeps
+their unread counts and private read markers. Explicit receipts and recipient
+push handling are unchanged.
+
 The server writes the sender's private read marker without announcing it, so
 an explicit private receipt for the same event was refused as not newer and
 never reached the user's other devices. An announced private receipt now

@@ -284,7 +284,68 @@ async fn check_own_send(services: &Services, router: &Router) {
 	assert_eq!(join["type"], "m.room.member", "{join}");
 	assert_eq!(join["content"]["membership"], "join", "{join}");
 
+	check_thread_link_sends(services, router, &room, &x).await;
 	check_receipt_after_own_send(services, router, &room, &y).await;
+}
+
+/// Thread-link bookkeeping preserves the sender's counts and private cursors.
+async fn check_thread_link_sends(
+	services: &Services,
+	router: &Router,
+	room: &RoomId,
+	root: &OwnedEventId,
+) {
+	let reader = user_id!("@reader:localhost");
+	send(router, room, HELPER_TOKEN, "link-thread-unread", thread_reply(root, &[])).await;
+	let encrypted = |relation, suppress_push: Value| {
+		json!({
+			"algorithm": "m.megolm.v1.aes-sha2",
+			"ciphertext": "opaque",
+			"session_id": "session",
+			"io.mindroom.suppress_push": suppress_push,
+			"m.relates_to": {"rel_type": relation, "event_id": root},
+		})
+	};
+	let encrypted_type = "m.room.encrypted";
+	for (case, kind, body, reads) in [
+		("clear-link", "io.mindroom.thread.link", json!({}), false),
+		("encrypted-link", encrypted_type, encrypted("m.reference", json!(true)), false),
+		("non-reference", encrypted_type, encrypted("m.replace", json!(true)), true),
+		("unsuppressed", encrypted_type, encrypted("m.reference", json!(false)), true),
+		("string-flag", encrypted_type, encrypted("m.reference", json!("true")), true),
+	] {
+		let mut mention = text("Unrelated mention");
+		mention["m.mentions"] = json!({"user_ids": [reader]});
+		send(router, room, HELPER_TOKEN, &format!("before-{case}"), mention).await;
+		let before = sync(router, THREADED, None).await;
+		assert_eq!(room_counts(&before, room), (Some(1), Some(1)), "before {case}");
+		let mut markers = private_markers(services, room, reader).await;
+
+		let path = format!("/rooms/{room}/send/{kind}/{case}");
+		let sent = request(router, Method::PUT, &path, READER_TOKEN, body).await;
+		let event: OwnedEventId = sent["event_id"]
+			.as_str()
+			.expect("sent event id")
+			.try_into()
+			.expect("valid event id");
+		let after = sync(router, THREADED, Some(&before)).await;
+		let expected = if reads { (Some(0), Some(0)) } else { (Some(1), Some(1)) };
+		assert_eq!(room_counts(&after, room), expected, "{case}: {after}");
+		assert_eq!(counts(&after, room, root), Some((1, 0)), "{case}: {after}");
+		if reads {
+			markers.retain(|(_, thread)| thread.as_deref() != Some("main"));
+			markers.push((event.to_string(), Some("main".to_owned())));
+			markers.sort();
+		}
+		assert_eq!(private_markers(services, room, reader).await, markers, "{case}");
+
+		// Bookkeeping is still a valid target for an explicit main receipt.
+		if !reads {
+			receipt(router, room, READER_TOKEN, &event, json!({"thread_id": "main"})).await;
+			let read = sync(router, THREADED, Some(&after)).await;
+			assert_eq!(room_counts(&read, room), (Some(0), Some(0)), "receipt: {read}");
+		}
+	}
 }
 
 /// The server marks the reader's own event read without telling their other

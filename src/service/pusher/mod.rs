@@ -110,7 +110,7 @@ struct InReplyTo {
 }
 
 const MINDROOM_STREAM_STATUS_KEY: &str = "io.mindroom.stream_status";
-const MINDROOM_SUPPRESS_PUSH_KEY: &str = "io.mindroom.suppress_push";
+pub(super) const MINDROOM_SUPPRESS_PUSH_KEY: &str = "io.mindroom.suppress_push";
 const MINDROOM_TOOL_APPROVAL_EVENT_TYPE: &str = "io.mindroom.tool_approval";
 const MINDROOM_TERMINAL_STREAM_STATUSES: [&str; 4] =
 	["completed", "cancelled", "interrupted", "error"];

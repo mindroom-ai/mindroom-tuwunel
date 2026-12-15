@@ -35,6 +35,7 @@ use tuwunel_matrix::{
 use super::{ExtractBody, ExtractRelatesTo, ExtractRelatesToEventId, RoomMutexGuard, bias_count};
 use crate::{
 	admin::CommandInput,
+	pusher::MINDROOM_SUPPRESS_PUSH_KEY,
 	rooms::{
 		read_receipt::PrivateRead,
 		short::{ShortRoomId, ShortStateHash},
@@ -194,7 +195,7 @@ where
 		.set_forward_extremities(pdu.room_id(), leafs, state_lock)
 		.await;
 
-	let read = self.own_read(pdu, own_join).await;
+	let read = self.own_read(pdu, &pdu_json, own_join).await;
 
 	let insert_lock = self.mutex_insert.lock(pdu.room_id()).await;
 	let next_count = self.services.globals.next_count();
@@ -364,9 +365,15 @@ async fn read_replaced(
 /// unread. A state event, such as a topic, a thread tag or a profile change,
 /// reads nothing: Synapse marks nothing read on a send and counts from the
 /// user's latest membership, so only the sender's own join (`own_join`) reads
-/// the whole room. A remote sender holds no counts here.
+/// the whole room. Thread-link bookkeeping also reads nothing. A remote
+/// sender holds no counts here.
 #[implement(super::Service)]
-async fn own_read(&self, pdu: &PduEvent, own_join: bool) -> Option<ReceiptThread> {
+async fn own_read(
+	&self,
+	pdu: &PduEvent,
+	pdu_json: &CanonicalJsonObject,
+	own_join: bool,
+) -> Option<ReceiptThread> {
 	if !self.services.globals.user_is_local(pdu.sender()) {
 		return None;
 	}
@@ -375,9 +382,33 @@ async fn own_read(&self, pdu: &PduEvent, own_join: bool) -> Option<ReceiptThread
 		return own_join.then_some(ReceiptThread::Unthreaded);
 	}
 
+	if is_thread_link(pdu.kind(), pdu_json) {
+		return None;
+	}
+
 	let thread = self.services.threads.get_thread_id(pdu).await;
 
 	Some(thread.map_or(ReceiptThread::Main, ReceiptThread::Thread))
+}
+
+/// Match Chat's wire rule, borrowing the parsed JSON without copying ciphertext.
+fn is_thread_link(kind: &TimelineEventType, pdu_json: &CanonicalJsonObject) -> bool {
+	if *kind != TimelineEventType::RoomEncrypted {
+		return kind.to_cow_str() == "io.mindroom.thread.link";
+	}
+
+	pdu_json
+		.get("content")
+		.and_then(CanonicalJsonValue::as_object)
+		.is_some_and(|content| {
+			content.get(MINDROOM_SUPPRESS_PUSH_KEY) == Some(&CanonicalJsonValue::Bool(true))
+				&& content
+					.get("m.relates_to")
+					.and_then(CanonicalJsonValue::as_object)
+					.and_then(|relation| relation.get("rel_type"))
+					.and_then(CanonicalJsonValue::as_str)
+					== Some("m.reference")
+		})
 }
 
 /// Whether `pdu` joins its sender to the room, rather than changing the
