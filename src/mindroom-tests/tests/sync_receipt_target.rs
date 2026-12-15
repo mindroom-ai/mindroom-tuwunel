@@ -112,6 +112,84 @@ fn initial_sync_enriches_only_the_requesters_threaded_receipts() -> Result {
 }
 
 #[test]
+fn root_receipts_require_a_reply_visible_to_the_requester() -> Result {
+	Harness::new("sync-receipt-target-root", ["logging.enable=false".into()])?.with_services(
+		async |services| {
+			let (router, _guard) = router(&services);
+			let router = router.layer(Extension(Arc::new(Notify::new())));
+			let reader = Client::new(&router, &services, "reader").await?;
+			let author = Client::new(&router, &services, "author").await?;
+			let room = author.create_room(false).await?;
+			let hidden = message(&author, &room, "hidden-thread-root", None).await?;
+			let visible = message(&author, &room, "visible-thread-root", None).await?;
+			message(&author, &room, "shared-reply", Some(("m.thread", &visible))).await?;
+
+			// Both roots have shared history, but their newest replies are invisible
+			// to the reader. Only the second root has an earlier visible reply.
+			author
+				.put_state(
+					&room,
+					"m.room.history_visibility",
+					"",
+					json!({"history_visibility": "joined"}),
+				)
+				.await;
+			for (root, txn) in [(&hidden, "hidden-only"), (&visible, "hidden-latest")] {
+				let reply = message(&author, &room, txn, Some(("m.thread", root))).await?;
+				let pdu = services
+					.timeline
+					.get_non_outlier_pdu(root)
+					.await?;
+				assert_eq!(pdu.thread_latest_event()?.map(|(id, _)| id), Some(reply));
+			}
+			author
+				.action(&room, "invite", json!({"user_id": reader.user}))
+				.await;
+			reader.action(&room, "join", json!({})).await;
+			for root in [&hidden, &visible] {
+				for kind in READ_TYPES {
+					post(&reader, &room, kind, root, json!({"thread_id": root})).await;
+				}
+			}
+
+			let pdu = services
+				.timeline
+				.get_non_outlier_pdu(&visible)
+				.await?;
+			let expected =
+				json!({"origin_server_ts": pdu.origin_server_ts(), "thread_id": visible});
+			let stored = frame_slots(&stored_receipts(&services, &room, &reader.user).await?);
+			for (version, frame) in ["v3", "v5"]
+				.into_iter()
+				.zip(syncs(&reader, &room).await)
+			{
+				let receipts = frame_slots(&frame);
+				for root in [&hidden, &visible] {
+					assert_eq!(
+						receipts[root.as_str()],
+						stored[root.as_str()],
+						"{version} {root}"
+					);
+				}
+				for kind in READ_TYPES {
+					let data = slot(&frame, &hidden, kind, &reader.user);
+					assert!(
+						data.get(EXT).is_none(),
+						"{version} {kind} with only a hidden reply: {data}"
+					);
+					let data = slot(&frame, &visible, kind, &reader.user);
+					assert_eq!(
+						data[EXT], expected,
+						"{version} {kind} with an earlier visible reply"
+					);
+				}
+			}
+			Ok(())
+		},
+	)
+}
+
+#[test]
 fn invalid_or_hidden_relation_paths_keep_ordinary_receipts() -> Result {
 	Harness::new("sync-receipt-target-checks", ["logging.enable=false".into()])?.with_services(
 		async |services| {

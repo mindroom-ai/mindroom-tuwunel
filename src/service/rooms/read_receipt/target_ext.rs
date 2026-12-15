@@ -1,7 +1,11 @@
 //! Verified target metadata for client sync. Never included in stored receipts.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::{
+	collections::{HashMap, hash_map::Entry},
+	pin::pin,
+};
 
+use futures::TryStreamExt;
 use ruma::{
 	EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, UserId,
 	events::{
@@ -127,9 +131,16 @@ impl ReceiptTargets<'_> {
 		let ts = pdu.origin_server_ts();
 
 		if target == root {
-			// The write API accepts a self-target when its walker finds no thread,
-			// also true of any main-timeline message. Require a recorded thread.
-			return (may_root_thread(pdu) && pdu.has_thread_bundle().ok()?).then_some(ts);
+			if !may_root_thread(pdu) {
+				return None;
+			}
+			// A self-target is accepted even without a thread. The stored bundle
+			// gives us a candidate reply, not proof the requester can see it.
+			let (latest, _) = pdu.thread_latest_event().ok()??;
+			return self
+				.has_visible_reply(root, &latest)
+				.await
+				.then_some(ts);
 		}
 
 		let mut seen = ArrayVec::<_, MAX_THREAD_HOPS>::new();
@@ -170,6 +181,45 @@ impl ReceiptTargets<'_> {
 		None
 	}
 
+	// Keep the relation stream out of the debug sync futures' stack frames.
+	#[cfg_attr(debug_assertions, tuwunel_core::async_noinline)]
+	async fn has_visible_reply<'a>(&'a mut self, root: &'a EventId, latest: &'a EventId) -> bool {
+		if self
+			.visible_pdu(latest)
+			.await
+			.is_some_and(|reply| is_reply_to(reply, root))
+		{
+			return true;
+		}
+
+		let Ok(root_id) = self.services.timeline.get_pdu_id(root).await else {
+			return false;
+		};
+		let limit = self
+			.services
+			.server
+			.config
+			.rooms
+			.relations
+			.thread_summary_search_limit;
+		let mut replies = pin!(
+			self.services
+				.threads
+				.thread_replies(root_id, limit)
+		);
+		while let Ok(Some((_, reply))) = replies.try_next().await {
+			if reply.event_id() != latest
+				&& reply.room_id() == self.room_id
+				&& is_reply_to(&reply, root)
+				&& visible_to(self.services, self.sender_user, &self.ignored, &reply).await
+			{
+				return true;
+			}
+		}
+
+		false
+	}
+
 	async fn visible_pdu(&mut self, event_id: &EventId) -> Option<&PduEvent> {
 		let cached = match self.visible.entry(event_id.to_owned()) {
 			| Entry::Occupied(entry) => entry.into_mut(),
@@ -197,6 +247,17 @@ impl ReceiptTargets<'_> {
 		};
 		cached.as_ref()
 	}
+}
+
+fn is_reply_to(reply: &PduEvent, root: &EventId) -> bool {
+	reply.event_id() != root
+		&& !reply.is_redacted()
+		&& reply
+			.get_content::<ExtractThreadRelation>()
+			.is_ok_and(|event| {
+				event.relates_to.rel_type == RelationType::Thread
+					&& event.relates_to.event_id == root
+			})
 }
 
 async fn visible_to(

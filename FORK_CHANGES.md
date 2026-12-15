@@ -1490,8 +1490,9 @@ sync v3 and sliding sync can include this object on the requesting user's
 threaded `m.read` and `m.read.private` receipts. It gives the target event's
 `origin_server_ts` and verified root `thread_id`, even on an initial sync with
 no local event cache. Sync omits the hint unless it can verify ownership and
-visibility in the same room. The standard receipt fields, stored receipts and
-federation output are unchanged. The verifier lives in
+visibility in the same room. A receipt targeting the root itself also requires
+a live reply visible to the requester. The standard receipt fields, stored
+receipts and federation output are unchanged. The verifier lives in
 `src/service/rooms/read_receipt/target_ext.rs`.
 
 ### Strict type-filtered room state
