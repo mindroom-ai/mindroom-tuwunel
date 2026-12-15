@@ -1,0 +1,66 @@
+[package]
+name = "tuwunel-encrypt-rooms"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+aes = { version = "0.8", features = ["zeroize"] }
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+ctr = { version = "0.9", features = ["zeroize"] }
+figment = "0.10"
+futures = "0.3"
+hmac = "0.12"
+pbkdf2 = "0.12"
+rand = "0.10"
+regex = "1"
+ruma = { git = "https://github.com/matrix-construct/ruma", rev = "bfffcf752801584db43b2b8d883d8b3ac4042454" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+tracing = "0.1"
+tuwunel_core = { path = "../../src/core" }
+tuwunel_database = { path = "../../src/database" }
+tuwunel_matrix = { path = "../../src/matrix" }
+tuwunel_service = { path = "../../src/service", default-features = false }
+vodozemac = { version = "0.10", features = ["insecure-pk-encryption"] }
+zeroize = { version = "1", features = ["derive", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# Match the server's path dependencies; parent workspace patches are not inherited.
+[patch.crates-io.core_affinity]
+git = "https://github.com/matrix-construct/core_affinity_rs"
+rev = "ff148c2985cbaff3e6e953d45cda4d7696f38d75"
+
+[patch.crates-io.hyper-util]
+git = "https://github.com/matrix-construct/hyper-util"
+rev = "0510e3a3cba7aedd504b4ee0d69fbf41e76a524f"
+
+[patch.crates-io.event-listener]
+git = "https://github.com/matrix-construct/event-listener"
+rev = "f2a3389999cbcb2bdda52dbf5493635a027e7d94"
+
+[patch.crates-io.async-channel]
+git = "https://github.com/matrix-construct/async-channel"
+rev = "debb93f14a20fa7c1989042c2f07f53654d75908"
+
+[patch.crates-io.resolv-conf]
+git = "https://github.com/matrix-construct/resolv-conf"
+rev = "ab5c3e44016bc76b8798ec837a5a9cf9d88bf233"
+
+[patch.crates-io.rustls-platform-verifier]
+git = "https://github.com/matrix-construct/rustls-platform-verifier"
+rev = "c68093b6ac7d739e6b3aefb809c646a5e0210306"
+
+[profile.dev]
+debug = 0
