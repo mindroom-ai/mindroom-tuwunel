@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, iter::empty, mem::take};
+use std::{
+	collections::{BTreeMap, HashSet},
+	iter::empty,
+	mem::take,
+};
 
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::try_join4};
 use ruma::{
@@ -25,6 +29,7 @@ use tuwunel_service::{
 
 use super::{
 	SyncInfo, Window, WindowRoom,
+	extensions::selected_receipt_rooms,
 	rooms::{
 		Delivery, Failure as RoomFailure,
 		Failure::{Payload as PayloadFailure, Timeline as TimelineFailure},
@@ -143,6 +148,15 @@ pub(super) async fn collect(
 	let ignored = OnceCell::new();
 	let empty_room = Room::default();
 	let selections = ListSelections::new(conn);
+	let receipt_rooms: HashSet<_> = conn
+		.extensions
+		.receipts
+		.enabled
+		.unwrap_or(false)
+		.then(|| selected_receipt_rooms(conn, window))
+		.into_iter()
+		.flatten()
+		.collect();
 	let ranges = window
 		.iter()
 		.stream()
@@ -152,7 +166,18 @@ pub(super) async fn collect(
 			let room_details =
 				merged_room_details(conn, &selections, &window_room.lists, room_id);
 
-			match collect_room(sync_info, conn, window_room, room, room_details, &ignored).await {
+			let enrich_receipts = receipt_rooms.contains::<RoomId>(room_id);
+			match collect_room(
+				sync_info,
+				conn,
+				window_room,
+				room,
+				room_details,
+				&ignored,
+				enrich_receipts,
+			)
+			.await
+			{
 				| Ok(range) => Some((room_id.clone(), range)),
 				| Err(Failure { domain, error }) => {
 					error!(
@@ -180,6 +205,7 @@ async fn collect_room(
 	room: &Room,
 	room_details: RoomDetails,
 	ignored: &OnceCell<Option<IgnoredUserListEvent>>,
+	enrich_receipts: bool,
 ) -> Result<CompleteRange, Failure> {
 	let room_id = &window_room.room_id;
 	let (config_hash, required_state) = room_config(&room_details);
@@ -241,9 +267,7 @@ async fn collect_room(
 	)?;
 
 	// Enrich only after Ruma's typed merge, which discards unknown receipt fields.
-	if conn.extensions.receipts.enabled.unwrap_or(false)
-		&& let Some(event) = &mut range.receipts
-	{
+	if enrich_receipts && let Some(event) = &mut range.receipts {
 		targets.enrich(event).await;
 	}
 

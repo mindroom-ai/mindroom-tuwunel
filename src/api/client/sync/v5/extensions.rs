@@ -32,6 +32,7 @@ use self::{
 	sticky_events::collect_ranges as collect_sticky_event_ranges,
 };
 pub(super) use self::{
+	receipts::selected_receipt_rooms,
 	sticky_events::check as check_sticky_events,
 	to_device::{
 		acknowledge as acknowledge_to_device, check as check_to_device,

@@ -1,26 +1,21 @@
 //! Verified target metadata for client sync. Never included in stored receipts.
 
-use std::{
-	collections::{HashMap, hash_map::Entry},
-	pin::pin,
-};
+use std::collections::{HashMap, hash_map::Entry};
 
-use futures::TryStreamExt;
 use ruma::{
 	EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, UserId,
-	api::Direction,
 	events::{
-		AnySyncEphemeralRoomEvent, ignored_user_list::IgnoredUserListEventContent,
-		relation::RelationType,
+		AnySyncEphemeralRoomEvent, GlobalAccountDataEventType,
+		ignored_user_list::IgnoredUserListEvent, relation::RelationType,
 	},
 	serde::Raw,
 };
 use serde_json::{Value, json, value::to_raw_value};
 use tokio::sync::OnceCell;
-use tuwunel_core::arrayvec::ArrayVec;
+use tuwunel_core::{Result, arrayvec::ArrayVec};
 use tuwunel_matrix::{
 	Event,
-	pdu::{PduEvent, PduId, RawPduId},
+	pdu::{PduEvent, RawPduId},
 };
 
 use super::PrivateReadEvents;
@@ -80,7 +75,7 @@ pub struct ReceiptTargets<'a> {
 	sender_user: &'a UserId,
 	loaded: HashMap<OwnedEventId, PduEvent>,
 	visible: HashMap<OwnedEventId, Option<PduEvent>>,
-	ignored: OnceCell<Option<IgnoredUserListEventContent>>,
+	ignored: OnceCell<Result<Option<IgnoredUserListEvent>>>,
 }
 
 impl ReceiptTargets<'_> {
@@ -131,27 +126,15 @@ impl ReceiptTargets<'_> {
 		target: &EventId,
 		root: &EventId,
 	) -> Option<MilliSecondsSinceUnixEpoch> {
+		if target == root {
+			return None;
+		}
+
 		let pdu = self.visible_pdu(target).await?;
 		if pdu.is_redacted() {
 			return None;
 		}
 		let ts = pdu.origin_server_ts();
-
-		if target == root {
-			if !may_root_thread(pdu) {
-				return None;
-			}
-			// A self-target is accepted even without a thread. The stored bundle
-			// suggests a latest reply, but redaction can leave only the count.
-			let latest = pdu.thread_latest_event().ok()?.map(|(id, _)| id);
-			if latest.is_none() && pdu.thread_count().ok()?.unwrap_or_default() == 0 {
-				return None;
-			}
-			return self
-				.has_visible_reply(root, latest.as_deref())
-				.await
-				.then_some(ts);
-		}
 
 		let mut seen = ArrayVec::<_, MAX_THREAD_HOPS>::new();
 		let mut relation = pdu
@@ -189,57 +172,6 @@ impl ReceiptTargets<'_> {
 		}
 
 		None
-	}
-
-	// Keep the relation stream out of the debug sync futures' stack frames.
-	#[cfg_attr(debug_assertions, tuwunel_core::async_noinline)]
-	async fn has_visible_reply<'a>(
-		&'a mut self,
-		root: &'a EventId,
-		latest: Option<&'a EventId>,
-	) -> bool {
-		if let Some(latest) = latest
-			&& self
-				.visible_pdu(latest)
-				.await
-				.is_some_and(|reply| is_reply_to(reply, root))
-		{
-			return true;
-		}
-
-		let Some(root_id) = checked_pdu_id(&self.services.timeline, root).await else {
-			return false;
-		};
-		let limit = self
-			.services
-			.server
-			.config
-			.rooms
-			.relations
-			.thread_summary_search_limit;
-		let PduId { shortroomid, count } = root_id.into();
-		let mut replies = pin!(
-			self.services
-				.pdu_metadata
-				.try_get_relations_checked_limited(
-					shortroomid,
-					count,
-					Direction::Backward,
-					limit,
-				)
-		);
-		// Stop on both unreadable rows and reported damage.
-		while let Ok(Some(Some((_, reply)))) = replies.try_next().await {
-			if Some(reply.event_id()) != latest
-				&& reply.room_id() == self.room_id
-				&& is_reply_to(&reply, root)
-				&& visible_to(self.services, self.sender_user, &self.ignored, &reply).await
-			{
-				return true;
-			}
-		}
-
-		false
 	}
 
 	async fn visible_pdu(&mut self, event_id: &EventId) -> Option<&PduEvent> {
@@ -282,21 +214,10 @@ async fn checked_pdu_id(timeline: &timeline::Service, event_id: &EventId) -> Opt
 		.flatten()
 }
 
-fn is_reply_to(reply: &PduEvent, root: &EventId) -> bool {
-	reply.event_id() != root
-		&& !reply.is_redacted()
-		&& reply
-			.get_content::<ExtractThreadRelation>()
-			.is_ok_and(|event| {
-				event.relates_to.rel_type == RelationType::Thread
-					&& event.relates_to.event_id == root
-			})
-}
-
 async fn visible_to(
 	services: &Services,
 	user: &UserId,
-	ignored: &OnceCell<Option<IgnoredUserListEventContent>>,
+	ignored: &OnceCell<Result<Option<IgnoredUserListEvent>>>,
 	pdu: &PduEvent,
 ) -> bool {
 	if services
@@ -305,10 +226,18 @@ async fn visible_to(
 	{
 		return false;
 	}
-	let ignored = ignored
-		.get_or_init(|| services.users.ignored_users(user))
-		.await;
-	!is_ignored(ignored.as_ref(), pdu.sender())
+	let Ok(ignored) = ignored
+		.get_or_init(|| {
+			services
+				.account_data
+				.get_global_optional(user, GlobalAccountDataEventType::IgnoredUserList)
+		})
+		.await
+	else {
+		return false;
+	};
+
+	!is_ignored(ignored.as_ref().map(|event| &event.content), pdu.sender())
 		&& matches!(
 			services
 				.state_accessor

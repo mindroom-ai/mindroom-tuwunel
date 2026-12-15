@@ -299,6 +299,37 @@ where
 		.deserialized()
 }
 
+/// Reads a global event, treating only an absent index entry or a tombstone as absent.
+#[implement(Service)]
+pub(crate) async fn get_global_optional<T>(
+	&self,
+	user_id: &UserId,
+	kind: GlobalAccountDataEventType,
+) -> Result<Option<T>>
+where
+	T: for<'de> Deserialize<'de>,
+{
+	let key = (None::<&RoomId>, user_id, kind.to_string());
+	let Some(id) = self
+		.db
+		.roomusertype_roomuserdataid
+		.qry(&key)
+		.await
+		.present()?
+	else {
+		return Ok(None);
+	};
+	let event = self
+		.db
+		.roomuserdataid_accountdata
+		.get(&id)
+		.await?;
+	if is_tombstone(&event) {
+		return Ok(None);
+	}
+	event.deserialized().map(Some)
+}
+
 /// Searches the room account data for a specific kind.
 ///
 /// The room scopes the lookup, so one kind may hold different data in each of

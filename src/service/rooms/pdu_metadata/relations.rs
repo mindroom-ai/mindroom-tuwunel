@@ -315,21 +315,7 @@ pub fn try_get_relations_checked(
 	target: PduCount,
 	dir: Direction,
 ) -> impl Stream<Item = Result<Checked>> + Send + '_ {
-	self.try_get_relations_checked_limited(shortroomid, target, dir, usize::MAX)
-}
-
-/// Walks at most `limit` index rows as [`Service::try_get_relations_checked`] does.
-/// Malformed rows and missing children consume the budget.
-#[implement(Service)]
-pub(crate) fn try_get_relations_checked_limited(
-	&self,
-	shortroomid: ShortRoomId,
-	target: PduCount,
-	dir: Direction,
-	limit: usize,
-) -> impl Stream<Item = Result<Checked>> + Send + '_ {
 	self.relation_keys(target, None, dir)
-		.take(limit)
 		.map_ok(|to_from| {
 			to_from
 				.get(8..16)

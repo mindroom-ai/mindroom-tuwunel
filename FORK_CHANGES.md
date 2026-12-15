@@ -1485,15 +1485,21 @@ room for the extra field.
 
 ### Verified targets for threaded read receipts in sync
 
+Files: `src/api/client/versions.rs`, `src/api/client/sync/v3/joined/mod.rs`,
+`src/api/client/sync/v5/{range.rs,extensions.rs,extensions/receipts.rs}`,
+`src/service/rooms/read_receipt/{mod.rs,target_ext.rs}`,
+`src/service/rooms/threads/mod.rs`, `src/service/account_data/mod.rs`;
+tests in `src/mindroom-tests/tests/sync_receipt_target.rs`.
+
 `/_matrix/client/versions` advertises `io.mindroom.receipt_target.v1`. Client
 sync v3 and sliding sync can include this object on the requesting user's
 threaded `m.read` and `m.read.private` receipts. It gives the target event's
 `origin_server_ts` and verified root `thread_id`, even on an initial sync with
-no local event cache. Sync omits the hint unless it can verify ownership and
-visibility in the same room. A receipt targeting the root itself also requires
-a live reply visible to the requester. The standard receipt fields, stored
-receipts and federation output are unchanged. The verifier lives in
-`src/service/rooms/read_receipt/target_ext.rs`.
+no local event cache. Sync includes the hint only for visible non-root thread
+targets: replies, edits, and other relation children verified to resolve to
+the receipt's thread root in the same room. Receipts targeting the root itself
+or an unverifiable event omit the hint. Standard receipt fields, stored
+receipts, and federation output are unchanged.
 
 ### Strict type-filtered room state
 
