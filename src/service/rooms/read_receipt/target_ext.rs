@@ -13,10 +13,7 @@ use ruma::{
 use serde_json::{Value, json, value::to_raw_value};
 use tokio::sync::OnceCell;
 use tuwunel_core::{Result, arrayvec::ArrayVec};
-use tuwunel_matrix::{
-	Event,
-	pdu::{PduEvent, RawPduId},
-};
+use tuwunel_matrix::{Event, pdu::PduEvent};
 
 use super::PrivateReadEvents;
 use crate::{
@@ -198,20 +195,15 @@ impl ReceiptTargets<'_> {
 	}
 }
 
-async fn checked_pdu(timeline: &timeline::Service, event_id: &EventId) -> Option<PduEvent> {
-	let pdu_id = checked_pdu_id(timeline, event_id).await?;
-	timeline.get_from_id_checked(&pdu_id).await.ok()
-}
-
 // Optional metadata must not inherit the live reader's panic on a damaged mapping.
-async fn checked_pdu_id(timeline: &timeline::Service, event_id: &EventId) -> Option<RawPduId> {
-	timeline
+async fn checked_pdu(timeline: &timeline::Service, event_id: &EventId) -> Option<PduEvent> {
+	let pdu_id = timeline
 		.pdu_position(event_id)
 		.await
 		.ok()?
 		.pdu_id(event_id)
-		.ok()
-		.flatten()
+		.ok()??;
+	timeline.get_from_id_checked(&pdu_id).await.ok()
 }
 
 async fn visible_to(
