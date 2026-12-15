@@ -8,6 +8,7 @@ use std::{
 use futures::TryStreamExt;
 use ruma::{
 	EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, UserId,
+	api::Direction,
 	events::{
 		AnySyncEphemeralRoomEvent, ignored_user_list::IgnoredUserListEventContent,
 		relation::RelationType,
@@ -19,7 +20,7 @@ use tokio::sync::OnceCell;
 use tuwunel_core::arrayvec::ArrayVec;
 use tuwunel_matrix::{
 	Event,
-	pdu::{PduEvent, RawPduId},
+	pdu::{PduEvent, PduId, RawPduId},
 };
 
 use super::PrivateReadEvents;
@@ -141,10 +142,13 @@ impl ReceiptTargets<'_> {
 				return None;
 			}
 			// A self-target is accepted even without a thread. The stored bundle
-			// gives us a candidate reply, not proof the requester can see it.
-			let (latest, _) = pdu.thread_latest_event().ok()??;
+			// suggests a latest reply, but redaction can leave only the count.
+			let latest = pdu.thread_latest_event().ok()?.map(|(id, _)| id);
+			if latest.is_none() && pdu.thread_count().ok()?.unwrap_or_default() == 0 {
+				return None;
+			}
 			return self
-				.has_visible_reply(root, &latest)
+				.has_visible_reply(root, latest.as_deref())
 				.await
 				.then_some(ts);
 		}
@@ -189,11 +193,16 @@ impl ReceiptTargets<'_> {
 
 	// Keep the relation stream out of the debug sync futures' stack frames.
 	#[cfg_attr(debug_assertions, tuwunel_core::async_noinline)]
-	async fn has_visible_reply<'a>(&'a mut self, root: &'a EventId, latest: &'a EventId) -> bool {
-		if self
-			.visible_pdu(latest)
-			.await
-			.is_some_and(|reply| is_reply_to(reply, root))
+	async fn has_visible_reply<'a>(
+		&'a mut self,
+		root: &'a EventId,
+		latest: Option<&'a EventId>,
+	) -> bool {
+		if let Some(latest) = latest
+			&& self
+				.visible_pdu(latest)
+				.await
+				.is_some_and(|reply| is_reply_to(reply, root))
 		{
 			return true;
 		}
@@ -208,13 +217,20 @@ impl ReceiptTargets<'_> {
 			.rooms
 			.relations
 			.thread_summary_search_limit;
+		let PduId { shortroomid, count } = root_id.into();
 		let mut replies = pin!(
 			self.services
-				.threads
-				.thread_replies(root_id, limit)
+				.pdu_metadata
+				.try_get_relations_checked_limited(
+					shortroomid,
+					count,
+					Direction::Backward,
+					limit,
+				)
 		);
-		while let Ok(Some((_, reply))) = replies.try_next().await {
-			if reply.event_id() != latest
+		// Stop on both unreadable rows and reported damage.
+		while let Ok(Some(Some((_, reply)))) = replies.try_next().await {
+			if Some(reply.event_id()) != latest
 				&& reply.room_id() == self.room_id
 				&& is_reply_to(&reply, root)
 				&& visible_to(self.services, self.sender_user, &self.ignored, &reply).await
