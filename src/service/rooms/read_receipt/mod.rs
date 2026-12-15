@@ -1,4 +1,5 @@
 mod data;
+mod target_ext;
 #[cfg(test)]
 mod tests;
 
@@ -32,7 +33,11 @@ use tuwunel_matrix::{
 	pdu::{PduCount, PduId, RawPduId},
 };
 
-use self::data::{Data, ReceiptItem};
+pub use self::target_ext::{RECEIPT_TARGET_EXT, ReceiptTargets, SyncPrivateReadEvents};
+use self::{
+	data::{Data, ReceiptItem},
+	target_ext::PrivateReadEvent,
+};
 
 /// Private read receipts surfaced by `private_read_get`. One legacy
 /// unthreaded row plus zero or more per-thread rows; inline-1 catches the
@@ -141,15 +146,25 @@ impl Service {
 		self.db.receipt_advanced(current, incoming).await
 	}
 
-	/// Gets every stored private read receipt for `(room, user)`. Returns
-	/// one ephemeral event per stored row (legacy unthreaded plus per-thread
-	/// rows). An empty result means no marker is set.
-	#[tracing::instrument(skip(self), level = "debug", name = "get_private")]
+	/// Gets every stored private read receipt without any client sync hints.
 	pub async fn private_read_get(
 		&self,
 		room_id: &RoomId,
 		user_id: &UserId,
 	) -> Result<PrivateReadEvents> {
+		Ok(self
+			.private_read_get_for_sync(room_id, user_id)
+			.await?
+			.events)
+	}
+
+	/// Gets the active private rows and retains threaded targets for client sync.
+	#[tracing::instrument(skip(self), level = "debug", name = "get_private")]
+	pub async fn private_read_get_for_sync(
+		&self,
+		room_id: &RoomId,
+		user_id: &UserId,
+	) -> Result<SyncPrivateReadEvents> {
 		let shortroomid = self
 			.services
 			.short
@@ -184,6 +199,19 @@ impl Service {
 		Ok(events)
 	}
 
+	/// Gets announced private reads without any client sync hints.
+	pub async fn private_read_get_fallible(
+		&self,
+		room_id: &RoomId,
+		user_id: &UserId,
+		update: u64,
+	) -> Result<PrivateReadEvents> {
+		Ok(self
+			.private_read_get_fallible_for_sync(room_id, user_id, update)
+			.await?
+			.events)
+	}
+
 	/// Gets the complete announced private read snapshot for `update` without
 	/// suppressing malformed rows.
 	///
@@ -195,12 +223,12 @@ impl Service {
 	/// resolves is skipped rather than failing the range, which would
 	/// otherwise repeat on every request and withhold the room indefinitely.
 	#[tracing::instrument(skip(self), level = "debug", name = "get_private_fallible")]
-	pub async fn private_read_get_fallible(
+	pub async fn private_read_get_fallible_for_sync(
 		&self,
 		room_id: &RoomId,
 		user_id: &UserId,
 		update: u64,
-	) -> Result<PrivateReadEvents> {
+	) -> Result<SyncPrivateReadEvents> {
 		let snapshot = self
 			.db
 			.private_read_sync_update_fallible(user_id, room_id)
@@ -208,7 +236,9 @@ impl Service {
 
 		if snapshot < update {
 			debug!(%room_id, %user_id, "Serving pre-mirror private read from the active store.");
-			return self.private_read_get(room_id, user_id).await;
+			return self
+				.private_read_get_for_sync(room_id, user_id)
+				.await;
 		}
 
 		if snapshot > update {
@@ -267,7 +297,7 @@ impl Service {
 		ts: Option<u64>,
 		user_id: &UserId,
 		thread_kind: &str,
-	) -> Result<Option<Raw<AnySyncEphemeralRoomEvent>>> {
+	) -> Result<Option<PrivateReadEvent>> {
 		let skip = || {
 			debug!(
 				count,
@@ -292,7 +322,7 @@ impl Service {
 		ts: Option<u64>,
 		user_id: &UserId,
 		thread_kind: &str,
-	) -> Option<Raw<AnySyncEphemeralRoomEvent>> {
+	) -> Option<PrivateReadEvent> {
 		let thread = thread_kind_to_receipt(thread_kind).unwrap_or(ReceiptThread::Unthreaded);
 		let ts = ts
 			.and_then(UInt::new)
@@ -310,7 +340,7 @@ impl Service {
 		ts: Option<u64>,
 		user_id: &UserId,
 		thread_kind: &str,
-	) -> Result<Raw<AnySyncEphemeralRoomEvent>> {
+	) -> Result<PrivateReadEvent> {
 		let thread = thread_kind_to_receipt(thread_kind)?;
 		let ts = ts
 			.map(|ts| {
@@ -331,7 +361,7 @@ impl Service {
 		ts: Option<MilliSecondsSinceUnixEpoch>,
 		user_id: &UserId,
 		thread: ReceiptThread,
-	) -> Result<Raw<AnySyncEphemeralRoomEvent>> {
+	) -> Result<PrivateReadEvent> {
 		let pdu_id: RawPduId = PduId {
 			shortroomid,
 			count: PduCount::Normal(count),
@@ -343,7 +373,8 @@ impl Service {
 			.get_pdu_from_id(&pdu_id)
 			.await?;
 
-		let event_id: OwnedEventId = pdu.event_id().to_owned();
+		let event_id = pdu.event_id().to_owned();
+		let target = matches!(thread, ReceiptThread::Thread(_)).then_some(pdu);
 		let user_id: OwnedUserId = user_id.to_owned();
 		let content: BTreeMap<OwnedEventId, Receipts> = BTreeMap::from_iter([(
 			event_id,
@@ -357,7 +388,7 @@ impl Service {
 		let receipt_sync_event = SyncEphemeralRoomEvent { content: receipt_event_content };
 		let event = to_raw_value(&receipt_sync_event)?;
 
-		Ok(Raw::from_json(event))
+		Ok((Raw::from_json(event), target))
 	}
 
 	/// Returns an iterator over the most recent read_receipts in a room that

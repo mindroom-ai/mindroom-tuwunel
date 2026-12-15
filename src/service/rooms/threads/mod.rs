@@ -58,18 +58,18 @@ mod titles;
 
 /// Maximum relation hops walked when resolving thread membership, per
 /// the Matrix v1.4 spec recommendation (also MSC3771/MSC3773).
-const MAX_THREAD_HOPS: usize = 3;
+pub(super) const MAX_THREAD_HOPS: usize = 3;
 
 #[derive(Deserialize)]
-struct ExtractThreadRelation {
+pub(super) struct ExtractThreadRelation {
 	#[serde(rename = "m.relates_to")]
-	relates_to: ThreadRelation,
+	pub(super) relates_to: ThreadRelation,
 }
 
 #[derive(Deserialize)]
-struct ThreadRelation {
-	rel_type: RelationType,
-	event_id: OwnedEventId,
+pub(super) struct ThreadRelation {
+	pub(super) rel_type: RelationType,
+	pub(super) event_id: OwnedEventId,
 }
 
 pub struct Service {

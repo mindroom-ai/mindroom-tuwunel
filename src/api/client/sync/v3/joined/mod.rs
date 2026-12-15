@@ -42,7 +42,11 @@ use tuwunel_matrix::{
 };
 use tuwunel_service::{
 	Services,
-	rooms::{lazy_loading::Witness, read_receipt::PrivateReadEvents, short::ShortStateHash},
+	rooms::{
+		lazy_loading::Witness,
+		read_receipt::{PrivateReadEvents, SyncPrivateReadEvents},
+		short::ShortStateHash,
+	},
 };
 
 use self::notifications::{
@@ -80,7 +84,7 @@ pub(super) struct RoomMetadata {
 struct BuildJoinedRoom {
 	receipt_events: Vec<(OwnedUserId, Raw<AnySyncEphemeralRoomEvent>)>,
 	typing_events: Vec<Raw<AnySyncEphemeralRoomEvent>>,
-	private_read_events: Option<PrivateReadEvents>,
+	private_read_events: PrivateReadEvents,
 	ephemeral_events: Vec<Raw<AnySyncEphemeralRoomEvent>>,
 	state_events: Vec<Raw<AnySyncStateEvent>>,
 	account_data_events: Vec<Raw<AnyRoomAccountDataEvent>>,
@@ -121,7 +125,7 @@ struct JoinAggregates {
 	room_events: Vec<PduEvent>,
 	account_data_events: Vec<Raw<AnyRoomAccountDataEvent>>,
 	typing_events: Vec<Raw<AnySyncEphemeralRoomEvent>>,
-	private_read_events: Option<PrivateReadEvents>,
+	private_read_events: Option<SyncPrivateReadEvents>,
 	ephemeral_events: Vec<Raw<AnySyncEphemeralRoomEvent>>,
 	notification_count: Option<UInt>,
 	highlight_count: Option<UInt>,
@@ -511,7 +515,7 @@ async fn await_join_aggregates(
 	let private_read_events = last_privateread_update.gt(&since).then_async(|| {
 		services
 			.read_receipt
-			.private_read_get(room_id, sender_user)
+			.private_read_get_for_sync(room_id, sender_user)
 			.unwrap_or_default()
 	});
 
@@ -585,7 +589,7 @@ async fn finalize_joined_room<S, F, W>(
 		state_events,
 		aggregates,
 		sticky_pdus,
-		receipt_events,
+		mut receipt_events,
 		heroes,
 		joined_member_count,
 		invited_member_count,
@@ -662,6 +666,19 @@ where
 		send_notification_count_filter,
 		want_thread_unread,
 	);
+
+	let (mut private_read_events, mut targets) = private_read_events
+		.unwrap_or_default()
+		.for_sync(services, room_id, sender_user);
+
+	for (user_id, event) in &mut receipt_events {
+		if user_id == sender_user {
+			targets.enrich(event).await;
+		}
+	}
+	for event in &mut private_read_events {
+		targets.enrich(event).await;
+	}
 
 	let args = BuildJoinedRoom {
 		receipt_events,
@@ -744,7 +761,7 @@ fn build_joined_room(args: BuildJoinedRoom, event_fields: Option<&[String]>) -> 
 		.into_iter()
 		.map(at!(1))
 		.chain(typing_events)
-		.chain(private_read_events.into_iter().flatten())
+		.chain(private_read_events)
 		.chain(ephemeral_events)
 		.collect();
 

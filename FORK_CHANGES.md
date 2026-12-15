@@ -1483,6 +1483,17 @@ such a server. Without the parameter the response is unchanged. The
 route is registered as a plain axum route because ruma's response type has no
 room for the extra field.
 
+### Verified targets for threaded read receipts in sync
+
+`/_matrix/client/versions` advertises `io.mindroom.receipt_target.v1`. Client
+sync v3 and sliding sync can include this object on the requesting user's
+threaded `m.read` and `m.read.private` receipts. It gives the target event's
+`origin_server_ts` and verified root `thread_id`, even on an initial sync with
+no local event cache. Sync omits the hint unless it can verify ownership and
+visibility in the same room. The standard receipt fields, stored receipts and
+federation output are unchanged. The verifier lives in
+`src/service/rooms/read_receipt/target_ext.rs`.
+
 ### Strict type-filtered room state
 
 Files: `src/api/client/{state.rs,state/filtered.rs,versions.rs}`,

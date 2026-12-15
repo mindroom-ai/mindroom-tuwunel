@@ -19,7 +19,7 @@ use tuwunel_core::{
 };
 use tuwunel_matrix::PduCount;
 use tuwunel_service::{
-	rooms::read_receipt::{PrivateReadEvents, pack_receipts_fallible},
+	rooms::read_receipt::{PrivateReadEvents, SyncPrivateReadEvents, pack_receipts_fallible},
 	sync::{Connection, DeliveredConfig, Room, RoomUpdate},
 };
 
@@ -229,14 +229,25 @@ async fn collect_room(
 	let (shortstatehash, unread_state) = state_read.unwrap_or_default();
 	let shortstatehash = shortstatehash.unwrap_or(room.shortstatehash);
 
-	assemble(
+	let (private_receipts, mut targets) =
+		private_receipts.for_sync(sync_info.services, room_id, sync_info.sender_user);
+	let mut range = assemble(
 		payload,
 		public_receipts,
 		private_receipts,
 		account_data,
 		sticky,
 		(config_hash, required_state, shortstatehash, unread_state),
-	)
+	)?;
+
+	// Enrich only after Ruma's typed merge, which discards unknown receipt fields.
+	if conn.extensions.receipts.enabled.unwrap_or(false)
+		&& let Some(event) = &mut range.receipts
+	{
+		targets.enrich(event).await;
+	}
+
+	Ok(range)
 }
 
 fn unzip_delivery(
@@ -314,20 +325,20 @@ async fn private_receipts(
 	conn: &Connection,
 	room_id: &RoomId,
 	roomsince: u64,
-) -> Result<PrivateReadEvents> {
+) -> Result<SyncPrivateReadEvents> {
 	let update = services
 		.read_receipt
 		.last_privateread_update_fallible(sender_user, room_id)
 		.await?;
 
 	match update {
-		| _ if update <= roomsince => Ok(PrivateReadEvents::new()),
+		| _ if update <= roomsince => Ok(SyncPrivateReadEvents::default()),
 		| _ if update > conn.next_batch =>
 			Err(err!(Database("Private read advanced beyond the bounded sync range."))),
 		| _ =>
 			services
 				.read_receipt
-				.private_read_get_fallible(room_id, sender_user, update)
+				.private_read_get_fallible_for_sync(room_id, sender_user, update)
 				.await,
 	}
 }

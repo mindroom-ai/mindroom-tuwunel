@@ -7,6 +7,7 @@ use tuwunel_core::{
 	info::rustc::version as rustc_version,
 	version::{name as package_name, version as package_version},
 };
+use tuwunel_service::rooms::read_receipt::RECEIPT_TARGET_EXT;
 
 use crate::Ruma;
 
@@ -85,7 +86,7 @@ pub(crate) async fn get_supported_versions_route(
 			(!services.config.identity_provider.is_empty())
 				.then_some("io.mindroom.registration_invites"),
 		)
-		.chain(["io.mindroom.strict_filtered_state.v1"])
+		.chain(["io.mindroom.strict_filtered_state.v1", RECEIPT_TARGET_EXT])
 		.map(Into::into)
 		.zip(once(true).cycle())
 		.collect();
