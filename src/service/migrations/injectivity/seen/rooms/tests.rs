@@ -12,7 +12,12 @@ use tuwunel_database::{Database, KeyBuf, SEP, serialize_key, serialize_val};
 use tuwunel_matrix::{PduCount, PduEvent, PduId, RawPduId};
 
 use super::repair;
-use crate::{Services, integrity::short_ids::rooms::inspect, test_utils::fixture};
+use crate::{
+	Services,
+	integrity::short_ids::rooms::inspect,
+	rooms::timeline::{THREAD_LINK_PDUIDS, THREAD_LINK_TYPE},
+	test_utils::fixture,
+};
 
 type Record = (&'static str, Vec<u8>, Vec<u8>);
 type Records = Vec<Record>;
@@ -20,7 +25,7 @@ type Records = Vec<Record>;
 const LOSER: u64 = 60_000;
 const WINNER: u64 = 70_000;
 const LEFT: [&str; 2] = ["roomuserid_leftcount", "userroomid_leftstate"];
-const COLUMNS: [&str; 11] = [
+const COLUMNS: [&str; 12] = [
 	"pduid_pdu",
 	"eventid_pduid",
 	"tokenids",
@@ -32,6 +37,7 @@ const COLUMNS: [&str; 11] = [
 	"servernameevent_data",
 	"servercurrentevent_data",
 	"servershortroomid_park",
+	THREAD_LINK_PDUIDS,
 ];
 
 #[tokio::test]
@@ -120,9 +126,9 @@ async fn move_rewrites_every_residence_and_normal_redaction_and_purge_use_the_wi
 
 	store(db, &source);
 
-	// Leave the search key destination absent so the move itself must write it.
+	// Leave derived destinations absent so the move itself must write them.
 	relocated(&source, &expected)
-		.filter(|(_, (column, ..))| *column != "tokenids")
+		.filter(|(_, (column, ..))| !matches!(*column, "tokenids" | THREAD_LINK_PDUIDS))
 		.for_each(|(_, (column, key, value))| {
 			let column: &str = column;
 
@@ -519,9 +525,12 @@ fn residences(short: u64, room: &RoomId) -> Result<Records> {
 
 	let normal_bytes = || normal.as_bytes().to_vec();
 	let backfill_bytes = || backfill.as_bytes().to_vec();
+	let mut link = event(backfill_id, room);
+	link["type"] = json!(THREAD_LINK_TYPE);
 	let rows = vec![
 		("pduid_pdu", normal_bytes(), to_vec(&event(normal_id, room))?),
-		("pduid_pdu", backfill_bytes(), to_vec(&event(backfill_id, room))?),
+		("pduid_pdu", backfill_bytes(), to_vec(&link)?),
+		(THREAD_LINK_PDUIDS, backfill_bytes(), Vec::new()),
 		("eventid_pduid", normal_id.as_bytes().to_vec(), normal_bytes()),
 		("eventid_pduid", backfill_id.as_bytes().to_vec(), backfill_bytes()),
 		("tokenids", token(short, &normal), Vec::new()),

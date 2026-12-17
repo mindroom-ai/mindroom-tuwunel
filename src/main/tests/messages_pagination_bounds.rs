@@ -19,6 +19,12 @@ use tuwunel_service::Services;
 use self::client::{Client, field, register, wait_until_ready};
 
 mod client;
+#[path = "client/membership.rs"]
+mod membership;
+#[path = "client/put.rs"]
+mod put;
+#[path = "messages_pagination_bounds/thread_links.rs"]
+mod thread_links;
 
 const ACCESS_TOKEN: &str = "messages-pagination-bounds-test-access-token";
 const MESSAGE: &str = "m.room.message";
@@ -80,7 +86,8 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	filtered_bounds(services, base).await?;
 	backfilled_bounds(services, base).await?;
 	backfilled_creation_before_older_event(services, base).await?;
-	room_start(services, base).await
+	room_start(services, base).await?;
+	thread_links::exercise(services, base).await
 }
 
 /// Backfill inserts decreasing positions in response order, so creation can

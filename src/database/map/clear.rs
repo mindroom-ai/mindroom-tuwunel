@@ -3,7 +3,7 @@ use std::sync::Arc;
 use futures::{Stream, TryStreamExt};
 use tuwunel_core::{
 	Result, implement,
-	utils::stream::{ReadyExt, TryIgnore},
+	utils::stream::{ReadyExt, TryIgnore, TryReadyExt},
 };
 
 use crate::keyval::Key;
@@ -21,7 +21,8 @@ use crate::keyval::Key;
 #[implement(super::Map)]
 #[tracing::instrument(level = "trace")]
 pub async fn clear(self: &Arc<Self>) {
-	self.for_clear()
+	self.raw_keys()
+		.inspect_ok(|key| self.remove(key))
 		.ignore_err()
 		.ready_for_each(|_| ())
 		.await;
@@ -30,15 +31,14 @@ pub async fn clear(self: &Arc<Self>) {
 /// Deletes each entry visible to a clear scan and yields its key.
 ///
 /// The iterator view is fixed when the stream begins, so later writes can
-/// remain. Polling drives deletion and exposes scan errors to the caller. Each
-/// yielded key borrows cursor storage and must not be retained across another
-/// poll.
-///
-/// # Panics
-///
-/// Panics if RocksDB rejects a deletion or an uncorked flush fails.
+/// remain. Polling drives deletion and exposes scan and deletion errors to the
+/// caller. Each yielded key borrows cursor storage and must not be retained
+/// across another poll.
 #[implement(super::Map)]
 #[tracing::instrument(level = "trace")]
 pub fn for_clear(self: &Arc<Self>) -> impl Stream<Item = Result<Key<'_>>> + Send {
-	self.raw_keys().inspect_ok(|key| self.remove(key))
+	self.raw_keys().ready_and_then(|key| {
+		self.remove_fallible(key)?;
+		Ok(key)
+	})
 }

@@ -5806,6 +5806,7 @@ dependencies = [
  "log",
  "loole",
  "lru-cache",
+ "memchr",
  "minicbor-serde",
  "object_store",
  "rand 0.10.3",

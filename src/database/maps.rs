@@ -305,6 +305,12 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "mindroom_threadlink_pduids",
+		key_size_hint: Some(16),
+		val_size_hint: Some(0),
+		..descriptor::SEQUENTIAL_SMALL
+	},
+	Descriptor {
 		name: "oidcreqid_authrequest",
 		..descriptor::RANDOM_SMALL
 	},

@@ -2350,6 +2350,22 @@ backfilled event is rejected, and `related_by_*` filters see live relations
 to backfilled events. `/relations` still answers an empty page for a
 backfilled target (`src/api/client/relations.rs`).
 
+### Sparse thread-link discovery in `/messages`
+
+Backward `/messages` requests without a `to` token and with exactly
+`types: ["io.mindroom.thread.link"]` read a sparse RocksDB index instead of
+scanning every timeline event. The `mindroom_threadlink_pduids` column stores
+only accepted events of that outer type, including backfilled and redacted
+markers. The usual filters, visibility rules and pagination tokens are
+unchanged. Encrypted envelopes and other filter shapes still use the normal
+timeline scan.
+
+The `mindroom_rebuild_thread_links` startup migration populates existing
+rooms. The index is maintained with accepted timeline writes and purges;
+queries fall back while it is unavailable or being rebuilt. See
+[maintenance](docs/maintenance.md#thread-link-index) for the live rebuild
+command and when to run it.
+
 ### Strict host-vs-scheme matching in `redirect_allowlisted`
 
 `tuwunel_core::utils::url::redirect_allowlisted` (used by OIDC dynamic client

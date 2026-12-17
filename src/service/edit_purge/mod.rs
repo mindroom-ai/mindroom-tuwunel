@@ -28,7 +28,7 @@ pub use self::sweep::{
 	ORPHANED_SIDECAR_AGE_MARGIN, OrphanedSidecarReport, OrphanedSidecarSweep, UploaderFilter,
 };
 use self::sweep::{StoredObject, UploadType};
-use crate::rooms::timeline::bias_count;
+use crate::rooms::timeline::{THREAD_LINK_PDUIDS, THREAD_LINK_TYPE, bias_count};
 
 /// Rows a long scan reads between cooperative yields to the runtime.
 const SCAN_YIELD_INTERVAL: usize = 1024;
@@ -162,6 +162,7 @@ struct ReplaceCandidate {
 	sender: OwnedUserId,
 	/// The raw PduId bytes for deletion from pduid_pdu.
 	pdu_id_bytes: Vec<u8>,
+	is_thread_link: bool,
 	/// Room and timestamp for removal from roomid_tscount_pducount.
 	room_id: OwnedRoomId,
 	origin_server_ts_ms: u64,
@@ -357,6 +358,7 @@ impl Service {
 							event_id: pdu.event_id.clone(),
 							sender: pdu.sender.clone(),
 							pdu_id_bytes: key.to_vec(),
+							is_thread_link: pdu.kind.to_cow_str() == THREAD_LINK_TYPE,
 							room_id: pdu.room_id.clone(),
 							origin_server_ts_ms: ts,
 							sidecar_mxcs: extract_mindroom_long_text_sidecar_mxcs(&pdu),
@@ -547,11 +549,19 @@ impl Service {
 	/// Returns true only when all targeted row/index removals succeeded.
 	/// Returns false when purge should retry this candidate in a later cycle.
 	fn delete_event(&self, candidate: &ReplaceCandidate) -> bool {
-		// Remove from pduid_pdu (the main event storage)
-		if let Err(e) = self
-			.pduid_pdu
-			.remove_fallible(&candidate.pdu_id_bytes)
+		// Custom event types can also carry edits. Remove the sparse key atomically.
+		let key = &candidate.pdu_id_bytes;
+		let removed = if candidate.is_thread_link
+			&& let Ok(links) = self.services.db.get(THREAD_LINK_PDUIDS)
 		{
+			let mut txn = self.services.db.txn();
+			txn.del_raw(&self.pduid_pdu, key);
+			txn.del_raw(links, key);
+			txn.try_execute().map_err(Into::into)
+		} else {
+			self.pduid_pdu.remove_fallible(key)
+		};
+		if let Err(e) = removed {
 			warn!(
 				%e,
 				event_id = %candidate.event_id,
@@ -1723,7 +1733,7 @@ rocksdb_read_only = {}
 	}
 
 	#[tokio::test]
-	async fn purge_basic_keeps_only_latest_edit() {
+	async fn purge_thread_link_edits_keeps_only_latest_edit() {
 		let harness = make_harness(HarnessConfig::default()).await;
 		let service = &harness.service;
 
@@ -1760,6 +1770,20 @@ rocksdb_read_only = {}
 			Some("$target_basic:example.com"),
 		);
 
+		let links = &service.services.db[super::THREAD_LINK_PDUIDS];
+		for event in [&target, &edit1, &edit2, &edit3] {
+			let raw = service
+				.pduid_pdu
+				.get_blocking(&event.pdu_key)
+				.unwrap();
+			let mut pdu: PduEvent = serde_json::from_slice(&raw).unwrap();
+			pdu.kind = super::THREAD_LINK_TYPE.into();
+			service
+				.pduid_pdu
+				.insert(&event.pdu_key, serde_json::to_vec(&pdu).unwrap());
+			links.insert(&event.pdu_key, []);
+		}
+
 		service
 			.purge_cycle()
 			.await
@@ -1769,6 +1793,19 @@ rocksdb_read_only = {}
 		assert_event_absent(service, &edit1);
 		assert_event_absent(service, &edit2);
 		assert_event_present(service, &edit3);
+		assert!(
+			links
+				.get_blocking(&edit1.pdu_key)
+				.unwrap_err()
+				.is_not_found()
+		);
+		assert!(
+			links
+				.get_blocking(&edit2.pdu_key)
+				.unwrap_err()
+				.is_not_found()
+		);
+		assert_eq!(&*links.get_blocking(&edit3.pdu_key).unwrap(), b"");
 	}
 
 	#[tokio::test]

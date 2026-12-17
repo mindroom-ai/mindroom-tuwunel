@@ -1011,7 +1011,7 @@ async fn mark_refused(&self, room_id: &RoomId, event_id: &EventId) {
 }
 
 #[implement(super::Service)]
-fn prepend_backfill_pdu(
+pub(super) fn prepend_backfill_pdu(
 	&self,
 	pdu_id: &RawPduId,
 	room_id: &RoomId,
@@ -1022,6 +1022,7 @@ fn prepend_backfill_pdu(
 	let mut txn = self.db.db.txn();
 
 	txn.raw_put(&self.db.pduid_pdu, pdu_id, Json(json));
+	self.stage_thread_link(&mut txn, pdu_id, json);
 	txn.insert_raw(&self.db.eventid_pduid, event_id, pdu_id);
 	txn.del_raw(&self.db.eventid_outlierpdu, event_id);
 

@@ -7,13 +7,16 @@ use tuwunel_core::utils::BoolExt;
 use tuwunel_database::{Json, SEP, serialize_val};
 
 use self::Part::{Key, Value};
-use crate::{pusher::Notified, rooms::threads::TITLE_COUNTS};
+use crate::{
+	pusher::Notified,
+	rooms::{threads::TITLE_COUNTS, timeline::THREAD_LINK_PDUIDS},
+};
 
 type Spot = Option<(Part, usize)>;
 
 type Record = (Box<[u8]>, Box<[u8]>);
 
-pub(crate) const COLUMNS: [&str; 12] = [
+pub(crate) const COLUMNS: [&str; 13] = [
 	"pduid_pdu",
 	"eventid_pduid",
 	"tokenids",
@@ -26,10 +29,11 @@ pub(crate) const COLUMNS: [&str; 12] = [
 	"servercurrentevent_data",
 	"servershortroomid_park",
 	TITLE_COUNTS,
+	THREAD_LINK_PDUIDS,
 ];
 
 // Keys in these columns lead with the short room id, so a prefix scan finds a room's rows.
-pub(super) const SCANNED: [usize; 7] = [0, 2, 3, 4, 5, 6, 11];
+pub(super) const SCANNED: [usize; 8] = [0, 2, 3, 4, 5, 6, 11, 12];
 
 #[derive(Clone, Copy)]
 pub(crate) struct Decoded {
@@ -50,7 +54,8 @@ struct NotifiedRoom {
 
 pub(crate) fn decode(column: usize, key: &[u8], value: &[u8]) -> Option<Decoded> {
 	let spots = match column {
-		| 0 => {
+		| 12 if !value.is_empty() => return None,
+		| 0 | 12 => {
 			raw(key)?;
 			[Some((Key, 0)), None]
 		},
@@ -188,7 +193,7 @@ impl Part {
 	}
 }
 
-pub(super) fn raw(bytes: &[u8]) -> Option<u64> {
+pub(crate) fn raw(bytes: &[u8]) -> Option<u64> {
 	let room = short_at(bytes, 0)?;
 	let count = i64::from_be_bytes(*bytes.last_chunk()?);
 	let valid = match bytes.len() {

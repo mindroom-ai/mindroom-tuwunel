@@ -119,6 +119,7 @@ lettre.optional = true
 log.workspace = true
 loole.workspace = true
 lru-cache.workspace = true
+memchr = "2.8.3"
 object_store.workspace = true
 rand.workspace = true
 regex.workspace = true

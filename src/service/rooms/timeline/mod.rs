@@ -12,11 +12,15 @@ mod create;
 mod pdus;
 mod purge;
 mod redact;
+mod thread_links;
 
 #[cfg(test)]
 mod tests;
 
-use std::{fmt::Write, sync::Arc};
+use std::{
+	fmt::Write,
+	sync::{Arc, atomic::AtomicBool},
+};
 
 use async_trait::async_trait;
 use futures::{
@@ -29,6 +33,7 @@ use ruma::{
 	UserId, api::Direction, events::room::encrypted::Relation, signatures::Verified,
 };
 use serde::Deserialize;
+use tokio::sync::RwLock;
 use tuwunel_core::{
 	Err, Error, Result, at, err, implement,
 	utils::{
@@ -58,8 +63,9 @@ pub(crate) use self::{
 	append::Incoming,
 	checked::{Mapped, Position},
 	redact::Restoration,
+	thread_links::THREAD_LINK_PDUIDS,
 };
-pub use self::{backfill::Backfilled, build::Collision};
+pub use self::{backfill::Backfilled, build::Collision, thread_links::THREAD_LINK_TYPE};
 use crate::rooms::{
 	short::{ShortRoomId, ShortStateHash},
 	threads::RedactedRoot,
@@ -73,6 +79,8 @@ use crate::rooms::{
 pub struct Service {
 	services: Arc<crate::services::OnceServices>,
 	db: Data,
+	thread_link_index_ready: AtomicBool,
+	thread_link_rebuild: RwLock<()>,
 	/// Serializes client message sends in a room as the outermost per-room
 	/// operation.
 	///
@@ -92,6 +100,7 @@ struct Data {
 	eventid_outlierpdu: Arc<Map>,
 	eventid_pduid: Arc<Map>,
 	pduid_pdu: Arc<Map>,
+	mindroom_threadlink_pduids: Option<Arc<Map>>,
 	roomid_tscount_pducount: Arc<Map>,
 	db: Arc<Database>,
 }
@@ -144,9 +153,12 @@ impl crate::Service for Service {
 				eventid_outlierpdu: args.db["eventid_outlierpdu"].clone(),
 				eventid_pduid: args.db["eventid_pduid"].clone(),
 				pduid_pdu: args.db["pduid_pdu"].clone(),
+				mindroom_threadlink_pduids: args.db.get(THREAD_LINK_PDUIDS).ok().cloned(),
 				roomid_tscount_pducount: args.db["roomid_tscount_pducount"].clone(),
 				db: args.db.clone(),
 			},
+			thread_link_index_ready: AtomicBool::new(false),
+			thread_link_rebuild: RwLock::new(()),
 			mutex_send: RoomMutexMap::new(),
 			mutex_insert: RoomMutexMap::new(),
 		}))

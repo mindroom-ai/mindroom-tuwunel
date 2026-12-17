@@ -7,6 +7,7 @@ use futures::{
 	Stream, StreamExt, TryStreamExt,
 	future::{ready, try_join},
 };
+pub(crate) use rows::raw as raw_pdu_room;
 use rows::{COLUMNS, SCANNED, decode, hints, word};
 use ruma::RoomId;
 use serde_json::from_slice;
@@ -18,7 +19,10 @@ use tuwunel_database::{Database, Interfix};
 use tuwunel_matrix::PduEvent;
 
 use super::sweep;
-use crate::{Services, rooms::threads::TITLE_COUNTS};
+use crate::{
+	Services,
+	rooms::{threads::TITLE_COUNTS, timeline::THREAD_LINK_PDUIDS},
+};
 
 pub(crate) mod rows;
 
@@ -68,8 +72,10 @@ pub(crate) async fn census(services: &Services) -> Result<Census> {
 	COLUMNS
 		.into_iter()
 		.enumerate()
-		// Pre-upgrade read-only databases can lack the title index.
-		.filter(|&(_, name)| name != TITLE_COUNTS || services.db.get(name).is_ok())
+		// Pre-upgrade read-only databases can lack the fork indexes.
+		.filter(|&(_, name)| {
+			!matches!(name, TITLE_COUNTS | THREAD_LINK_PDUIDS) || services.db.get(name).is_ok()
+		})
 		.try_stream()
 		.try_fold(census, async |census, (column, name)| {
 			sweep(services, name, census, |census, key, value| {

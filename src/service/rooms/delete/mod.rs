@@ -243,6 +243,12 @@ impl Service {
 			.log_err()
 			.ok();
 
+		// Sweep any index residue even if the timeline row was already missing.
+		self.services
+			.timeline
+			.delete_room_thread_links(room_id)
+			.await?;
+
 		debug!("Deleting internal room ID from our database");
 		self.services
 			.short

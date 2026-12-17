@@ -109,6 +109,8 @@ const REBUILD_LIVE_THREAD_ACTIVITY: &str = "rebuild_live_thread_activity";
 
 pub(crate) const MINDROOM_REBUILD_THREAD_TITLES: &str = "mindroom_rebuild_thread_titles";
 
+pub(crate) const MINDROOM_REBUILD_THREAD_LINKS: &str = "mindroom_rebuild_thread_links";
+
 pub(crate) const ADOPT_ACCOUNT_STATUS: &str = "adopt_foreign_account_status";
 
 pub(crate) const ADOPT_EMAIL_BINDINGS: &str = "adopt_foreign_email_bindings";
@@ -162,7 +164,7 @@ enum Rerun {
 /// Stamped together on a fresh database, so this list is also what an integrity
 /// check of the schema expects to find. A step gated on a foreign source has no
 /// place here, because a native database never runs it.
-pub(crate) const MARKERS: [&str; 22] = [
+pub(crate) const MARKERS: [&str; 23] = [
 	SHA256_MEDIA,
 	FIX_PDU_MISSING_ROOM_ID,
 	"fix_bad_double_separator_in_state_cache",
@@ -185,6 +187,7 @@ pub(crate) const MARKERS: [&str; 22] = [
 	redactions::MARKER,
 	REBUILD_LIVE_THREAD_ACTIVITY,
 	MINDROOM_REBUILD_THREAD_TITLES,
+	MINDROOM_REBUILD_THREAD_LINKS,
 ];
 
 /// How the repair of each integrity check is scheduled, or why it cannot be.
@@ -274,6 +277,10 @@ pub(crate) async fn migrations(services: &Services) -> Result {
 				"Local state memo invalidation is pending. Enable database_migrations for one \
 				 startup, then this setting may be disabled again."
 			));
+		}
+
+		if marker_present(services, MINDROOM_REBUILD_THREAD_LINKS).await? {
+			services.timeline.mark_thread_link_index_ready();
 		}
 
 		warn!("Skipping database migrations due to configuration...");
@@ -409,6 +416,8 @@ pub(crate) async fn fresh(services: &Services) -> Result {
 	for marker in MARKERS {
 		db["global"].insert(marker, []);
 	}
+
+	services.timeline.mark_thread_link_index_ready();
 
 	// Older versions rebuild the thread index under this marker.
 	db["global"].insert("rebuild_thread_activity", []);
@@ -570,6 +579,15 @@ pub(crate) async fn migrate(services: &Services, foreign_lineage: bool) -> Resul
 
 	if pending(services, MINDROOM_REBUILD_THREAD_TITLES).await? {
 		services.threads.rebuild_thread_titles().await?;
+	}
+
+	if pending(services, MINDROOM_REBUILD_THREAD_LINKS).await? {
+		services
+			.timeline
+			.rebuild_thread_link_index()
+			.await?;
+	} else {
+		services.timeline.mark_thread_link_index_ready();
 	}
 
 	services.server.check_running()?;

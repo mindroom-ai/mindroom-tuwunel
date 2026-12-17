@@ -31,6 +31,7 @@ mod prev_walk_metrics;
 mod prev_walk_rooms;
 mod rebuild_relation_index;
 mod rebuild_thread_index;
+mod rebuild_thread_link_index;
 mod resolve_true_destination;
 mod resync_database;
 mod runtime_interval;
@@ -370,6 +371,9 @@ pub(super) enum DebugCommand {
 
 	/// - Rebuild the thread activity and title indexes from all thread roots
 	RebuildThreadIndex,
+
+	/// - Rebuild the sparse thread-link index from accepted timeline events
+	RebuildThreadLinkIndex,
 
 	/// - Retrieves the saved original PDU before it has been redacted
 	GetRetainedPdu {

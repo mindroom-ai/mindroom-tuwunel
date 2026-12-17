@@ -215,10 +215,7 @@ fn record(mut self, finding: &impl Report, limit: usize) -> Self {
 /// when no separator does. A release build ignores the rest, where a debug build
 /// asserts there is none.
 pub(crate) fn leading_record(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
-	let split = bytes
-		.iter()
-		.position(|&byte| byte == SEP)
-		.and_then(|at| bytes.split_at_checked(at));
+	let split = memchr::memchr(SEP, bytes).and_then(|at| bytes.split_at_checked(at));
 
 	split.map_or((bytes, None), |(leading, rest)| (leading, rest.get(1..)))
 }

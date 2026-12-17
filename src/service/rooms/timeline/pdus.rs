@@ -57,6 +57,7 @@ pub async fn delete_pdus(&self, room_id: &RoomId) -> Result {
 			let mut txn = self.db.db.txn();
 
 			txn.del_raw(&self.db.pduid_pdu, key);
+			self.stage_delete_thread_link(&mut txn, key, &pdu.kind);
 			txn.del_raw(&self.db.eventid_pduid, event_id);
 			txn.del_raw(&self.db.eventid_outlierpdu, event_id);
 
@@ -231,7 +232,10 @@ pub fn outlier_pdus_raw(&self) -> impl Stream<Item = Result<Val<'_>>> + Send {
 }
 
 #[implement(super::Service)]
-fn each_slice((pdu_id, pdu): KeyVal<'_>, user_id: Option<&UserId>) -> Result<PdusIterItem> {
+pub(super) fn each_slice(
+	(pdu_id, pdu): KeyVal<'_>,
+	user_id: Option<&UserId>,
+) -> Result<PdusIterItem> {
 	let pdu_id: RawPduId = pdu_id.into();
 	let pdu = serde_json::from_slice::<PduEvent>(pdu)?;
 

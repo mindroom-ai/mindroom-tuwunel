@@ -64,6 +64,7 @@ pub async fn purge_history(
 			let ts: u64 = pdu.origin_server_ts.into();
 
 			txn.del_raw(&self.db.pduid_pdu, key);
+			self.stage_delete_thread_link(&mut txn, key, &pdu.kind);
 			txn.del_raw(&self.db.eventid_pduid, &event_id);
 			txn.del_raw(&self.db.eventid_outlierpdu, &event_id);
 

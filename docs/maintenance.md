@@ -219,6 +219,20 @@ without the confirmation flag, on a database it cannot write, or for a
 check whose repair step is not safe to run twice. It gives the reason
 when it refuses.
 
+### Thread-link index
+
+The `mindroom_rebuild_thread_links` migration scans accepted timeline rows once
+on upgrade to populate `mindroom_threadlink_pduids`. Backward `/messages`
+queries for just `io.mindroom.thread.link` without `to` use this index when it
+is ready. With migrations disabled and no completion marker, or on a pre-upgrade
+read-only database without the column, queries use the normal timeline scan.
+
+Run `!admin debug rebuild-thread-link-index` to rebuild on a running writable
+server, for example after running an older writable version that did not
+maintain the index. Requests use the normal scan during the rebuild. If it is
+interrupted, the marker remains absent and the next startup with migrations
+enabled retries it.
+
 ### Backups
 
 Database backup, checkpoint, and restore procedures are documented on the

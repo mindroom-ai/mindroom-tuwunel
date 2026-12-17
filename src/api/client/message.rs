@@ -1,5 +1,5 @@
 use axum::extract::State;
-use futures::{FutureExt, StreamExt, TryFutureExt, pin_mut};
+use futures::{FutureExt, StreamExt, TryFutureExt, future::ready, pin_mut};
 use ruma::{
 	DeviceId, RoomId, UInt, UserId,
 	api::{
@@ -33,7 +33,7 @@ use tuwunel_service::{
 		lazy_loading,
 		lazy_loading::{Options, Witness},
 		short::ShortRoomId,
-		timeline::PdusIterItem,
+		timeline::{PdusIterItem, THREAD_LINK_TYPE},
 	},
 };
 
@@ -183,7 +183,7 @@ pub async fn get_messages(
 			.ok();
 	}
 
-	let it = match dir {
+	let timeline = || match dir {
 		| Direction::Forward => services
 			.timeline
 			.pdus(Some(sender_user), room_id, Some(from))
@@ -195,6 +195,28 @@ pub async fn get_messages(
 			.pdus_rev(Some(sender_user), room_id, Some(from))
 			.ignore_err()
 			.right_stream(),
+	};
+
+	let links = if matches!(dir, Direction::Backward)
+		&& to.is_none()
+		&& matches!(filter.types.as_deref(), Some([kind]) if kind == THREAD_LINK_TYPE)
+	{
+		services
+			.timeline
+			.thread_links_rev(sender_user, room_id, from)
+	} else {
+		None
+	};
+	let indexed = links.is_some();
+	let mut index_error = None;
+	let it = match links {
+		| Some(links) => links
+			.scan(&mut index_error, |failure, item| {
+				ready(item.map_err(|error| **failure = Some(error)).ok())
+			})
+			.boxed()
+			.left_stream(),
+		| None => timeline().right_stream(),
 	};
 
 	let encrypted = services
@@ -230,6 +252,10 @@ pub async fn get_messages(
 		.collect()
 		.await;
 
+	if let Some(error) = index_error {
+		return Err(error);
+	}
+
 	let lazy_loading_context = lazy_loading::Context {
 		user_id: sender_user,
 		device_id: sender_device,
@@ -260,10 +286,41 @@ pub async fn get_messages(
 	// from stream exhaustion.
 	let stopped_at_to = scanned.is_some_and(reached_to);
 	let exhausted = matches!(dir, Direction::Backward) && events.len() < limit && !stopped_at_to;
-	let edge = match exhausted {
-		| true => scanned,
-		| false => events.last().map(at!(0)),
-	};
+	let edge = if exhausted { scanned } else { events.last().map(at!(0)) };
+	let next_token = page_end(services, room_id, dir, from, edge, indexed && exhausted).await;
+
+	let chunk = events
+		.into_iter()
+		.map(at!(1))
+		.map(Event::into_format)
+		.collect();
+
+	Ok(get_message_events::v3::Response {
+		start: from.to_string(),
+		end: next_token.as_ref().map(ToString::to_string),
+		chunk,
+		state,
+	})
+}
+
+async fn page_end(
+	services: &Services,
+	room_id: &RoomId,
+	dir: Direction,
+	from: PduCount,
+	edge: Option<PduCount>,
+	indexed_exhausted: bool,
+) -> Option<PduCount> {
+	if indexed_exhausted {
+		// A full scan would reach the oldest row even if it did not match the filter.
+		return services
+			.timeline
+			.first_item_in_room(room_id)
+			.await
+			.ok()
+			.filter(|(oldest, pdu)| *oldest < from && !is_room_create(pdu))
+			.map(at!(0));
+	}
 
 	// Backfill assigns decreasing positions in insertion order. Creation can
 	// precede another historical insertion, so only the storage boundary can
@@ -279,20 +336,7 @@ pub async fn get_messages(
 	} else {
 		false
 	};
-	let next_token = edge.filter(|_| !reached_start);
-
-	let chunk = events
-		.into_iter()
-		.map(at!(1))
-		.map(Event::into_format)
-		.collect();
-
-	Ok(get_message_events::v3::Response {
-		start: from.to_string(),
-		end: next_token.as_ref().map(ToString::to_string),
-		chunk,
-		state,
-	})
+	edge.filter(|_| !reached_start)
 }
 
 pub(crate) async fn lazy_loading_witness<'a, I>(
