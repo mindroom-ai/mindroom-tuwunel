@@ -18,10 +18,15 @@ use tuwunel_matrix::{
 	event::{Event, Matches},
 };
 
+pub use self::cjk::highlight_terms;
+pub(crate) use self::cjk::{index_tokens, is_cjk, searchable_text};
+use self::cjk::{query_tokens, verify_runs};
 use crate::rooms::{
 	short::ShortRoomId,
 	timeline::{PduId, RawPduId},
 };
+
+mod cjk;
 
 #[cfg(test)]
 mod tests;
@@ -77,17 +82,17 @@ impl crate::Service for Service {
 
 #[implement(Service)]
 pub fn index_pdu(&self, shortroomid: ShortRoomId, pdu_id: &RawPduId, message_body: &str) {
-	let items = tokenize(message_body).map(|word| (make_tokenid(shortroomid, &word, pdu_id), []));
+	let items =
+		index_tokens(message_body).map(|word| (make_tokenid(shortroomid, &word, pdu_id), []));
+
 	Txn::insert(&self.db.tokenids, items).execute();
 }
 
 #[implement(Service)]
 pub fn deindex_pdu(&self, shortroomid: ShortRoomId, pdu_id: &RawPduId, message_body: &str) {
-	for word in tokenize(message_body) {
-		self.db
-			.tokenids
-			.remove(&make_tokenid(shortroomid, &word, pdu_id));
-	}
+	let mut txn = self.services.db.txn();
+	stage_deindex_pdu(&mut txn, &self.db.tokenids, shortroomid, pdu_id, message_body);
+	txn.execute();
 }
 
 /// Adds the message's posting deletions to the caller's PDU deletion batch.
@@ -98,15 +103,16 @@ pub(crate) fn stage_deindex_pdu(
 	pdu_id: &RawPduId,
 	message_body: &str,
 ) {
-	for word in tokenize(message_body) {
+	for word in index_tokens(message_body) {
 		txn.del_raw(tokenids, make_tokenid(shortroomid, &word, pdu_id));
 	}
 }
 
 /// Searches a room and returns its total hit count and a page of counted events.
 ///
-/// The total is computed before the cursor and event filters. The stream yields
-/// visible matches in descending count order, up to the requested room limit.
+/// The total is an upper bound computed before the cursor, event filters and
+/// CJK substring post-verification. The stream yields visible matches in
+/// descending count order, up to the requested room limit.
 #[implement(Service)]
 pub async fn search_pdus<'a>(
 	&'a self,
@@ -115,6 +121,7 @@ pub async fn search_pdus<'a>(
 	let pdu_ids = self.search_pdu_ids(query).await?;
 
 	let filter = &query.criteria.filter;
+	let verify: Vec<_> = verify_runs(&query.criteria.search_term).collect();
 	let count = pdu_ids.len();
 	let pdus = pdu_ids
 		.into_iter()
@@ -134,6 +141,11 @@ pub async fn search_pdus<'a>(
 		})
 		.ready_filter(|(_, pdu)| !pdu.is_redacted())
 		.ready_filter(move |(_, pdu)| filter.matches(pdu))
+		.ready_filter(move |(_, pdu)| {
+			verify.is_empty()
+				|| searchable_text(pdu)
+					.is_some_and(|text| verify.iter().all(|&run| text.contains(run)))
+		})
 		.wide_filter_map(async |(count, pdu)| {
 			self.services
 				.state_accessor
@@ -317,27 +329,12 @@ pub async fn delete_all_search_tokenids_for_room(&self, room_id: &RoomId) -> Res
 	Ok(())
 }
 
-/// The distinct words of a search term, in first-seen order.
-///
-/// A repeated word holds the same events as its first use, so its hit list is
-/// read once.
+/// The distinct lookup tokens of a search term, in first-seen order.
 fn query_words(search_term: &str) -> impl Iterator<Item = String> + Send + '_ {
-	let mut seen = HashSet::new();
-	tokenize(search_term).filter(move |word| seen.insert(word.clone()))
+	query_tokens(search_term)
 }
 
-/// Splits a string into tokens used as keys in the search inverted index
-///
-/// This may be used to tokenize both message bodies (for indexing) or search
-/// queries (for querying).
-fn tokenize(body: &str) -> impl Iterator<Item = String> + Send + '_ {
-	body.split_terminator(|c: char| !c.is_alphanumeric())
-		.filter(|s| !s.is_empty())
-		.filter(|word| word.len() <= WORD_MAX_LEN)
-		.map(str::to_lowercase)
-}
-
-fn make_tokenid(shortroomid: ShortRoomId, word: &str, pdu_id: &RawPduId) -> TokenId {
+pub(crate) fn make_tokenid(shortroomid: ShortRoomId, word: &str, pdu_id: &RawPduId) -> TokenId {
 	let mut key = make_prefix(shortroomid, word);
 	key.extend_from_slice(pdu_id.as_ref());
 	key

@@ -27,6 +27,7 @@ use crate::{
 	integrity::leading_json,
 	rooms::{
 		short::ShortRoomId,
+		state_accessor::plain_text_topic,
 		threads::{roots_once_redacted, thread_bundle_mut, thread_root},
 		timeline::RoomMutexGuard,
 	},
@@ -109,15 +110,29 @@ pub async fn redact_pdu<Pdu: Event + Send + Sync>(
 		.save_original_pdu(event_id, &pdu, state_lock)
 		.await;
 
-	let body = pdu["content"]
-		.as_object()
-		.and_then(|obj| obj.get("body"))
-		.and_then(|body| body.as_str());
+	let content = pdu.get("content");
+	let topic;
+	let indexed_text = match pdu
+		.get("type")
+		.and_then(CanonicalJsonValue::as_str)
+	{
+		| Some("m.room.message") => content
+			.and_then(CanonicalJsonValue::as_object)
+			.and_then(|obj| obj.get("body"))
+			.and_then(CanonicalJsonValue::as_str),
+		| Some("m.room.topic") => {
+			topic = content
+				.and_then(|content| serde_json::from_value(content.clone().into()).ok())
+				.and_then(plain_text_topic);
+			topic.as_deref()
+		},
+		| _ => None,
+	};
 
-	if let Some(body) = body {
+	if let Some(text) = indexed_text {
 		self.services
 			.search
-			.deindex_pdu(shortroomid, &pdu_id, body);
+			.deindex_pdu(shortroomid, &pdu_id, text);
 	}
 
 	let room_id: &RoomId = pdu.get("room_id").try_into()?;

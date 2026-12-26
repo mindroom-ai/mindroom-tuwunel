@@ -182,21 +182,15 @@ mod tests {
 			"compose-e1",
 			json!({
 				"msgtype": "m.text",
-				"body": "* obsoletepreview sharedneedle",
+				"body": "* obsoletepreview sharedneedle 雪灯工房 青空航路",
 				"m.new_content": {"msgtype": "m.text", "body": "nestedonly"},
 				"m.relates_to": {"rel_type": "m.replace", "event_id": original},
 			}),
 		)
 		.await;
-		let edit2 = send_edit(
-			router,
-			room_id,
-			ALICE_TOKEN,
-			"compose-e2",
-			&original,
-			"finalpreview sharedneedle",
-		)
-		.await;
+		let final_body = "finalpreview sharedneedle 青空航路";
+		let edit2 =
+			send_edit(router, room_id, ALICE_TOKEN, "compose-e2", &original, final_body).await;
 		let old_id = get_pdu_id(services, &edit1)
 			.await
 			.expect("superseded edit PDU ID");
@@ -207,36 +201,42 @@ mod tests {
 			.short
 			.get_shortroomid(room_id.try_into()?)
 			.await?;
-		let tokenids_present = || -> Result<Vec<bool>> {
-			[
-				("obsoletepreview", &old_id),
-				("sharedneedle", &old_id),
-				("sharedneedle", &new_id),
-				("finalpreview", &new_id),
-			]
-			.into_iter()
-			.map(|(word, id)| {
-				let key =
-					[shortroomid.to_be_bytes().as_slice(), word.as_bytes(), &[0xFF], id].concat();
-				Ok(services.db["tokenids"]
-					.get_blocking(&key)
-					.present()?
-					.is_some())
-			})
-			.collect()
+		let assert_postings = |purged: bool| -> Result {
+			for (id, words, expected) in [
+				(
+					&old_id,
+					&["obsoletepreview", "sharedneedle", "灯工", "灯", "空航", "空"][..],
+					!purged,
+				),
+				(&new_id, &["sharedneedle", "finalpreview", "空航", "空"], true),
+			] {
+				for word in words {
+					let key =
+						[shortroomid.to_be_bytes().as_slice(), word.as_bytes(), &[0xFF], id]
+							.concat();
+					let present = services.db["tokenids"]
+						.get_blocking(&key)
+						.present()?
+						.is_some();
+					assert_eq!(present, expected, "posting {word} for {id:?} (purged: {purged})");
+				}
+			}
+			Ok(())
 		};
-		for (word, count) in [("obsoletepreview", 1), ("nestedonly", 0), ("sharedneedle", 2)] {
+		for (word, count) in [
+			("obsoletepreview", 1),
+			("nestedonly", 0),
+			("sharedneedle", 2),
+			("灯工房", 1),
+			("空航路", 2),
+		] {
 			assert_eq!(search(router, room_id, word).await.0, count, "before purge: {word}");
 		}
-		assert_eq!(tokenids_present()?, [true; 4]);
+		assert_postings(false)?;
 
 		// Before the purge: the original bundles the newest edit.
 		let chunk = messages_chunk(router, &enc(room_id), ALICE_TOKEN).await;
-		assert_edit_bundle(
-			replace_bundle(find_event(&chunk, &original)),
-			&edit2,
-			"finalpreview sharedneedle",
-		);
+		assert_edit_bundle(replace_bundle(find_event(&chunk, &original)), &edit2, final_body);
 
 		// The repeat cycle must leave the same PDU rows, postings and results.
 		for _ in 0..2 {
@@ -245,33 +245,28 @@ mod tests {
 			assert!(pdus.get_blocking(&old_id).present()?.is_none());
 			assert!(pdus.get_blocking(&new_id).present()?.is_some());
 
-			let obsolete = search(router, room_id, "obsoletepreview").await;
-			let shared = search(router, room_id, "sharedneedle").await;
-			let final_preview = search(router, room_id, "finalpreview").await;
-			assert_eq!(
-				(
-					(obsolete.0, obsolete.1.len()),
-					(shared.0, shared.1.len()),
-					(final_preview.0, final_preview.1.len()),
-					tokenids_present()?
-				),
-				((0, 0), (1, 1), (1, 1), vec![false, false, true, true]),
-				"after purge: (count, results) for obsoletepreview, sharedneedle, finalpreview, \
-				 then raw postings"
-			);
-			assert_eq!(shared.1, [edit2.as_str()]);
-			assert_eq!(final_preview.1, [edit2.as_str()]);
+			for word in ["obsoletepreview", "灯工房"] {
+				assert_eq!(
+					search(router, room_id, word).await,
+					(0, vec![]),
+					"after purge: {word}"
+				);
+			}
+			for word in ["sharedneedle", "finalpreview", "空航路"] {
+				assert_eq!(
+					search(router, room_id, word).await,
+					(1, vec![edit2.clone()]),
+					"after purge: {word}"
+				);
+			}
+			assert_postings(true)?;
 		}
 
 		// After the purge: the original still bundles the surviving edit via the
 		// typed index. This is the whole point — the purge does not need to
 		// maintain relatesto_typed for history to stay correct.
 		let chunk = messages_chunk(router, &enc(room_id), ALICE_TOKEN).await;
-		assert_edit_bundle(
-			replace_bundle(find_event(&chunk, &original)),
-			&edit2,
-			"finalpreview sharedneedle",
-		);
+		assert_edit_bundle(replace_bundle(find_event(&chunk, &original)), &edit2, final_body);
 
 		Ok(())
 	}
