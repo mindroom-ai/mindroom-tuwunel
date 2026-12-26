@@ -9,7 +9,8 @@ use std::{
 use async_trait::async_trait;
 use futures::{StreamExt, stream::BoxStream};
 use ruma::{
-	EventId, Mxc, OwnedEventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId, ServerName, UserId,
+	EventId, Mxc, OwnedEventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId, ServerName,
+	UserId, events::TimelineEventType,
 };
 use serde_json::Value as JsonValue;
 use tokio::{
@@ -17,18 +18,21 @@ use tokio::{
 	task::yield_now,
 	time::{MissedTickBehavior, interval},
 };
-use tuwunel_core::{Result, Server, debug, info, utils, warn};
+use tuwunel_core::{Err, Result, Server, debug, info, result::NotFound, utils, warn};
 use tuwunel_database::{Database, Map, serialize_to_vec};
 use tuwunel_matrix::{
 	event::{Event, ExtractRelatesToInfo},
-	pdu::{PduEvent, RawPduId},
+	pdu::{PduEvent, PduId, RawPduId},
 };
 
 pub use self::sweep::{
 	ORPHANED_SIDECAR_AGE_MARGIN, OrphanedSidecarReport, OrphanedSidecarSweep, UploaderFilter,
 };
 use self::sweep::{StoredObject, UploadType};
-use crate::rooms::timeline::bias_count;
+use crate::rooms::{
+	search::stage_deindex_pdu,
+	timeline::{ExtractBody, bias_count},
+};
 
 /// Rows a long scan reads between cooperative yields to the runtime.
 const SCAN_YIELD_INTERVAL: usize = 1024;
@@ -37,6 +41,7 @@ pub struct Service {
 	interval: Duration,
 	interrupt: Notify,
 	pduid_pdu: Arc<Map>,
+	tokenids: Arc<Map>,
 	eventid_pduid: Arc<Map>,
 	eventid_shorteventid: Arc<Map>,
 	shorteventid_eventid: Arc<Map>,
@@ -194,6 +199,7 @@ impl crate::Service for Service {
 			),
 			interrupt: Notify::new(),
 			pduid_pdu: db["pduid_pdu"].clone(),
+			tokenids: db["tokenids"].clone(),
 			eventid_pduid: db["eventid_pduid"].clone(),
 			eventid_shorteventid: db["eventid_shorteventid"].clone(),
 			shorteventid_eventid: db["shorteventid_eventid"].clone(),
@@ -506,7 +512,7 @@ impl Service {
 	/// opaque, but its event metadata must satisfy the same constraints.
 	async fn is_valid_replacement(&self, pdu: &PduEvent, target_event_id: &EventId) -> bool {
 		if pdu.state_key.is_some()
-			|| (pdu.kind != ruma::events::TimelineEventType::RoomEncrypted
+			|| (pdu.kind != TimelineEventType::RoomEncrypted
 				&& !pdu
 					.get_content_as_value()
 					.get("m.new_content")
@@ -547,105 +553,69 @@ impl Service {
 	/// Returns true only when all targeted row/index removals succeeded.
 	/// Returns false when purge should retry this candidate in a later cycle.
 	fn delete_event(&self, candidate: &ReplaceCandidate) -> bool {
-		// Remove from pduid_pdu (the main event storage)
-		if let Err(e) = self
-			.pduid_pdu
-			.remove_fallible(&candidate.pdu_id_bytes)
-		{
-			warn!(
-				%e,
-				event_id = %candidate.event_id,
-				"Failed to remove superseded edit from pduid_pdu; will retry candidate"
-			);
-			return false;
-		}
+		let delete = || -> Result {
+			let mut txn = self.services.db.txn();
+			let event_id = &candidate.event_id;
+			let raw_pdu_id = RawPduId::from(candidate.pdu_id_bytes.as_slice());
+			if let Some(raw) = self
+				.pduid_pdu
+				.get_blocking(&candidate.pdu_id_bytes)
+				.present()?
+			{
+				let pdu: PduEvent = serde_json::from_slice(&raw)?;
+				if pdu.event_id != *event_id {
+					return Err!(Database("Superseded edit key points to PDU {}", pdu.event_id));
+				}
 
-		// Remove from eventid_pduid (event_id -> pdu_id index)
-		if let Err(e) = self
-			.eventid_pduid
-			.remove_fallible(candidate.event_id.as_bytes())
-		{
-			warn!(
-				%e,
-				event_id = %candidate.event_id,
-				"Failed to remove superseded edit from eventid_pduid; will retry candidate"
-			);
-			return false;
-		}
+				if pdu.kind == TimelineEventType::RoomMessage
+					&& let Ok(ExtractBody { body: Some(body) }) = pdu.get_content()
+				{
+					let shortroomid = PduId::from(raw_pdu_id).shortroomid;
+					stage_deindex_pdu(&mut txn, &self.tokenids, shortroomid, &raw_pdu_id, &body);
+				}
+			}
 
-		let pdu_count = RawPduId::from(candidate.pdu_id_bytes.as_slice()).count();
-		let room_id: &RoomId = candidate.room_id.as_ref();
-		let ts_index_key = match serialize_to_vec((
-			room_id,
-			candidate.origin_server_ts_ms,
-			bias_count(pdu_count),
-		)) {
-			| Ok(key) => key,
-			| Err(e) => {
-				warn!(
-					%e,
-					event_id = %candidate.event_id,
-					room_id = %candidate.room_id,
-					ts = candidate.origin_server_ts_ms,
-					"Failed to serialize room timestamp index key; will retry candidate"
-				);
-				return false;
-			},
+			// Clean up secondary indexes even if the PDU is already absent.
+			txn.del_raw(&self.pduid_pdu, &candidate.pdu_id_bytes);
+			txn.del_raw(&self.eventid_pduid, event_id.as_bytes());
+
+			let pdu_count = raw_pdu_id.count();
+			let room_id: &RoomId = candidate.room_id.as_ref();
+			let ts_index_key = serialize_to_vec((
+				room_id,
+				candidate.origin_server_ts_ms,
+				bias_count(pdu_count),
+			))?;
+			if self
+				.roomid_tscount_pducount
+				.get_blocking(&ts_index_key)
+				.present()?
+				.is_some_and(|indexed_count| &*indexed_count == pdu_count.as_slice())
+			{
+				txn.del_raw(&self.roomid_tscount_pducount, &ts_index_key);
+			}
+
+			if let Some(short_bytes) = self
+				.eventid_shorteventid
+				.get_blocking(event_id.as_bytes())
+				.present()?
+			{
+				txn.del_raw(&self.shorteventid_eventid, &*short_bytes);
+			}
+			txn.del_raw(&self.eventid_shorteventid, event_id.as_bytes());
+
+			// Note: we intentionally do NOT remove from tofrom_relation.
+			// The relation entry is tiny (16 bytes) and removing it could
+			// affect federation or relation queries. The PDU itself being
+			// gone is sufficient — lookups via the relation will simply
+			// fail to find the PDU and skip it.
+			// The enclosing cork_and_flush coalesces WAL syncs across edits.
+			txn.try_write()
 		};
 
-		if self
-			.roomid_tscount_pducount
-			.get_blocking(&ts_index_key)
-			.is_ok_and(|indexed_count| &*indexed_count == pdu_count.as_slice())
-			&& let Err(e) = self
-				.roomid_tscount_pducount
-				.remove_fallible(&ts_index_key)
-		{
-			warn!(
-				%e,
-				event_id = %candidate.event_id,
-				room_id = %candidate.room_id,
-				ts = candidate.origin_server_ts_ms,
-				"Failed to remove superseded edit from roomid_tscount_pducount; will retry candidate"
-			);
-			return false;
-		}
-
-		// Remove from eventid_shorteventid / shorteventid_eventid
-		// (short numeric ID mappings that would otherwise be orphaned)
-		if let Ok(short_bytes) = self
-			.eventid_shorteventid
-			.get_blocking(candidate.event_id.as_bytes())
-			&& let Err(e) = self
-				.shorteventid_eventid
-				.remove_fallible(&*short_bytes)
-		{
-			warn!(
-				%e,
-				event_id = %candidate.event_id,
-				"Failed to remove superseded edit from shorteventid_eventid; will retry candidate"
-			);
-			return false;
-		}
-
-		if let Err(e) = self
-			.eventid_shorteventid
-			.remove_fallible(candidate.event_id.as_bytes())
-		{
-			warn!(
-				%e,
-				event_id = %candidate.event_id,
-				"Failed to remove superseded edit from eventid_shorteventid; will retry candidate"
-			);
-			return false;
-		}
-
-		// Note: we intentionally do NOT remove from tofrom_relation.
-		// The relation entry is tiny (16 bytes) and removing it could
-		// affect federation or relation queries. The PDU itself being
-		// gone is sufficient — lookups via the relation will simply
-		// fail to find the PDU and skip it.
-		true
+		delete().inspect_err(|error| {
+			warn!(%error, event_id = %candidate.event_id, "Failed to purge superseded edit; will retry candidate");
+		}).is_ok()
 	}
 
 	async fn process_sidecar_media(
@@ -982,6 +952,7 @@ mod tests {
 		config::{Config, Sources},
 		log::{Logging, capture::State as CaptureState},
 		metrics::Metrics,
+		result::NotFound,
 		utils,
 	};
 	use tuwunel_database::{Database, serialize_to_vec};
@@ -1138,6 +1109,7 @@ mod tests {
 			interval: Duration::from_secs(server.config.mindroom_edit_purge_interval_secs),
 			interrupt: Notify::new(),
 			pduid_pdu: db["pduid_pdu"].clone(),
+			tokenids: db["tokenids"].clone(),
 			eventid_pduid: db["eventid_pduid"].clone(),
 			eventid_shorteventid: db["eventid_shorteventid"].clone(),
 			shorteventid_eventid: db["shorteventid_eventid"].clone(),
@@ -1452,6 +1424,19 @@ rocksdb_read_only = {}
 		}
 	}
 
+	fn seed_tokenid(service: &Service, event: &StoredEvent, word: &str) -> Vec<u8> {
+		let id = RawPduId::from(event.pdu_key.as_slice());
+		let key = [
+			id.shortroomid().as_slice(),
+			word.as_bytes(),
+			&[tuwunel_database::SEP],
+			id.as_bytes(),
+		]
+		.concat();
+		service.tokenids.insert(&key, []);
+		key
+	}
+
 	fn assert_event_present(service: &Service, event: &StoredEvent) {
 		assert!(
 			service
@@ -1735,13 +1720,18 @@ rocksdb_read_only = {}
 			100,
 			None,
 		);
-		let edit1 = insert_event(
+		let edit1 = insert_event_with_content(
 			service,
 			1,
 			"$edit_basic_1:example.com",
 			"@alice:example.com",
 			1_000,
-			Some("$target_basic:example.com"),
+			json!({
+				"body": "* obsoletepreview",
+				"m.new_content": {"body": "nestedonly"},
+				"m.relates_to": {"rel_type": "m.replace", "event_id": target.event_id},
+			})
+			.to_string(),
 		);
 		let edit2 = insert_event(
 			service,
@@ -1760,15 +1750,34 @@ rocksdb_read_only = {}
 			Some("$target_basic:example.com"),
 		);
 
-		service
-			.purge_cycle()
-			.await
-			.expect("purge cycle succeeds");
+		let postings = [
+			seed_tokenid(service, &target, "original"),
+			seed_tokenid(service, &edit1, "obsoletepreview"),
+			seed_tokenid(service, &edit2, "edited"),
+			seed_tokenid(service, &edit3, "edited"),
+		];
 
-		assert_event_present(service, &target);
-		assert_event_absent(service, &edit1);
-		assert_event_absent(service, &edit2);
-		assert_event_present(service, &edit3);
+		for _ in 0..2 {
+			service
+				.purge_cycle()
+				.await
+				.expect("purge cycle succeeds");
+			assert_event_present(service, &target);
+			assert_event_absent(service, &edit1);
+			assert_event_absent(service, &edit2);
+			assert_event_present(service, &edit3);
+			assert_eq!(
+				postings.each_ref().map(|key| {
+					service
+						.tokenids
+						.get_blocking(key)
+						.present()
+						.expect("read search posting")
+						.is_some()
+				}),
+				[true, false, false, true]
+			);
+		}
 	}
 
 	#[tokio::test]
@@ -2180,6 +2189,9 @@ rocksdb_read_only = {}
 					.into();
 			});
 		}
+		let unrelated =
+			insert_event(service, 3, "$plaintext:example.com", "@alice:example.com", 400, None);
+		let posting = seed_tokenid(service, &unrelated, "original");
 		service
 			.purge_cycle()
 			.await
@@ -2187,6 +2199,10 @@ rocksdb_read_only = {}
 		assert_event_present(service, &target);
 		assert_event_absent(service, &older);
 		assert_event_present(service, &newer);
+		service
+			.tokenids
+			.get_blocking(&posting)
+			.expect("unrelated search posting survives");
 	}
 
 	#[tokio::test]
@@ -2324,6 +2340,7 @@ rocksdb_read_only = {}
 			Some("$target_dry_run:example.com"),
 		);
 
+		let posting = seed_tokenid(service, &edit1, "content");
 		service
 			.purge_cycle()
 			.await
@@ -2331,6 +2348,10 @@ rocksdb_read_only = {}
 
 		assert_event_present(service, &target);
 		assert_event_present(service, &edit1);
+		service
+			.tokenids
+			.get_blocking(&posting)
+			.expect("dry run preserves search posting");
 		assert_event_present(service, &edit2);
 		assert_media_present(&harness, sidecar_mxc);
 	}

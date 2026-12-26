@@ -77,30 +77,29 @@ impl crate::Service for Service {
 
 #[implement(Service)]
 pub fn index_pdu(&self, shortroomid: ShortRoomId, pdu_id: &RawPduId, message_body: &str) {
-	let items = tokenize(message_body).map(|word| {
-		let mut key = shortroomid.to_be_bytes().to_vec();
-		key.extend_from_slice(word.as_bytes());
-		key.push(0xFF);
-		key.extend_from_slice(pdu_id.as_ref()); // TODO: currently we save the room id a second time here
-
-		(key, [])
-	});
-
+	let items = tokenize(message_body).map(|word| (make_tokenid(shortroomid, &word, pdu_id), []));
 	Txn::insert(&self.db.tokenids, items).execute();
 }
 
 #[implement(Service)]
 pub fn deindex_pdu(&self, shortroomid: ShortRoomId, pdu_id: &RawPduId, message_body: &str) {
-	let batch = tokenize(message_body).map(|word| {
-		let mut key = shortroomid.to_be_bytes().to_vec();
-		key.extend_from_slice(word.as_bytes());
-		key.push(0xFF);
-		key.extend_from_slice(pdu_id.as_ref()); // TODO: currently we save the room id a second time here
-		key
-	});
+	for word in tokenize(message_body) {
+		self.db
+			.tokenids
+			.remove(&make_tokenid(shortroomid, &word, pdu_id));
+	}
+}
 
-	for token in batch {
-		self.db.tokenids.remove(&token);
+/// Adds the message's posting deletions to the caller's PDU deletion batch.
+pub(crate) fn stage_deindex_pdu(
+	txn: &mut Txn,
+	tokenids: &Map,
+	shortroomid: ShortRoomId,
+	pdu_id: &RawPduId,
+	message_body: &str,
+) {
+	for word in tokenize(message_body) {
+		txn.del_raw(tokenids, make_tokenid(shortroomid, &word, pdu_id));
 	}
 }
 

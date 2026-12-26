@@ -117,8 +117,8 @@ struct ExtractRelatesToEventId {
 }
 
 #[derive(Deserialize)]
-struct ExtractBody {
-	body: Option<String>,
+pub(crate) struct ExtractBody {
+	pub(crate) body: Option<String>,
 }
 
 type RoomMutexMap = MutexMap<OwnedRoomId, ()>;
