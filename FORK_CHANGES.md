@@ -376,6 +376,13 @@ same bug. Files: `src/service/rooms/search/mod.rs`,
 thread CPU time, where the old code took 35 to 49 seconds) and
 `src/main/tests/search_multi_word.rs`.
 
+### Search finds substrings in Han and Kana text
+
+Message bodies and plain-text topics now index Han and Kana characters and adjacent pairs, including runs longer than the legacy 50-byte word limit.
+Search verifies contiguous matches for runs of three or more characters before paging, reports a candidate count upper bound, and highlights whole query segments.
+Other scripts retain lowercase word matching without Unicode normalization, and topic redactions remove their postings just as message redactions do.
+The one-time `mindroom_reindex_cjk_tokens` migration updates only unredacted accepted events with Han or Kana in their searchable text.
+
 ### Uploaded device and cross-signing keys are bounded in size
 
 Device keys a local client uploaded, and its master and self-signing keys,

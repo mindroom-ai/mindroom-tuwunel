@@ -34,7 +34,10 @@ use tuwunel_core::{
 use tuwunel_matrix::{Event, PduCount};
 use tuwunel_service::{
 	Services,
-	rooms::{search::RoomQuery, timeline::PdusIterItem},
+	rooms::{
+		search::{RoomQuery, highlight_terms},
+		timeline::PdusIterItem,
+	},
 };
 
 use super::visibility_filter;
@@ -188,11 +191,7 @@ async fn category_room_events(
 		.collect()
 		.await;
 
-	let highlights = criteria
-		.search_term
-		.split_terminator(|c: char| !c.is_alphanumeric())
-		.map(str::to_lowercase)
-		.collect();
+	let highlights = highlight_terms(&criteria.search_term);
 
 	Ok(ResultRoomEvents {
 		count: Some(total),

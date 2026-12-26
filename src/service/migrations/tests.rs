@@ -1,17 +1,20 @@
 use std::time::Duration;
 
 use futures::{Stream, TryStreamExt};
-use ruma::{MilliSecondsSinceUnixEpoch, owned_user_id, room_id, server_name, uint, user_id};
+use ruma::{
+	MilliSecondsSinceUnixEpoch, event_id, owned_user_id, room_id, server_name, uint, user_id,
+};
 use serde_json::{Value, json};
 use tuwunel_core::{Result, config::Figment, itertools::Itertools, result::NotFound};
 use tuwunel_database::{Json, serialize_key};
 use tuwunel_matrix::pdu::PduCount;
 
 use super::{
-	MARKERS, MINDROOM_REBUILD_THREAD_TITLES, REBUILD_LIVE_THREAD_ACTIVITY,
-	REBUILD_THREAD_SUMMARIES, RERUNS, Stamp, fresh, local_user_id, marker_present, migrate,
-	migrate_profile_keys::repair as repair_profile_value, moderation::copy as copy_moderation,
-	rerun, rerun_markers, tally::Outcome,
+	MARKERS, MINDROOM_REBUILD_THREAD_TITLES, MINDROOM_REINDEX_CJK_TOKENS,
+	REBUILD_LIVE_THREAD_ACTIVITY, REBUILD_THREAD_SUMMARIES, RERUNS, Stamp, fresh, local_user_id,
+	marker_present, migrate, migrate_profile_keys::repair as repair_profile_value,
+	mindroom_reindex_cjk_tokens::reindex_cjk_tokens, moderation::copy as copy_moderation, rerun,
+	rerun_markers, tally::Outcome,
 };
 use crate::{
 	Services,
@@ -20,12 +23,141 @@ use crate::{
 		moderation::{Source, scan as moderation},
 		useridprofilekey_value::Finding,
 	},
-	rooms::threads::TITLE_COUNTS,
-	test_utils::{fixture, pdu_id},
+	rooms::{search::make_tokenid, threads::TITLE_COUNTS},
+	test_utils::{fixture, pdu_id, pdu_json, with_state_key},
 	users::Moderation,
 };
 
 mod adoption;
+
+#[tokio::test]
+async fn cjk_reindex_updates_only_live_cjk_rows_and_is_idempotent() -> Result {
+	let config = Figment::new().merge(("admin.room.create", false));
+	let Some(fixture) = fixture(config).await? else {
+		return Ok(());
+	};
+	let services = &fixture.services;
+	let global = &services.db["global"];
+	let tokens = &services.db["tokenids"];
+	let pdus = &services.db["pduid_pdu"];
+	let key = |count, word| make_tokenid(1, word, &pdu_id(count));
+	let marker = MINDROOM_REINDEX_CJK_TOKENS;
+	fresh(services).await?;
+	assert!(marker_present(services, marker).await?);
+	global.remove(marker);
+
+	let live = search_message("修复BUG了");
+	let mut redacted = live.clone();
+	redacted["unsigned"] = json!({ "redacted_because": {} });
+	pdus.raw_put(pdu_id(1), Json(live));
+	pdus.raw_put(pdu_id(2), Json(redacted));
+	pdus.insert(
+		pdu_id(3).as_bytes(),
+		serde_json::to_string(&search_message("ESCAPED"))?
+			.replace("ESCAPED", r"\u4eca\u5929\u597d"),
+	);
+	pdus.raw_put(pdu_id(4), Json(search_message("PLAIN 한국어")));
+	// A single topic crosses the batch boundary; the old tokenizer dropped it.
+	let long: String = ('\u{3400}'..='\u{3C01}').collect();
+	let topic = pdu_json(
+		event_id!("$topic:localhost"),
+		room_id!("!search:localhost"),
+		user_id!("@alice:localhost"),
+		"m.room.topic",
+		&json!({ "topic": long }),
+	);
+	pdus.raw_put(pdu_id(5), Json(with_state_key(topic, "")));
+	pdus.insert(b"bad-key", "损坏");
+	for count in [1, 2] {
+		tokens.insert(&key(count, "修复bug了"), []);
+	}
+	tokens.insert(&key(3, "今天好"), []);
+	tokens.insert(&key(4, "plain"), b"untouched");
+
+	for _ in 0..2 {
+		// Replay the pass from the beginning, as after a crash before the stamp.
+		global.remove(marker);
+		migrate(services, false).await?;
+		assert!(marker_present(services, marker).await?);
+		for (count, old, words) in [
+			(1, "修复bug了", &["修", "复", "修复", "bug", "了"][..]),
+			(3, "今天好", &["今", "天", "好", "今天", "天好"][..]),
+		] {
+			assert!(
+				tokens
+					.exists(&key(count, old))
+					.await
+					.is_not_found()
+			);
+			for word in words {
+				tokens.exists(&key(count, word)).await?;
+			}
+		}
+		tokens.exists(&key(2, "修复bug了")).await?;
+		assert!(
+			tokens
+				.exists(&key(2, "修复"))
+				.await
+				.is_not_found()
+		);
+		assert_eq!(&*tokens.get(&key(4, "plain")).await?, b"untouched");
+		assert!(
+			tokens
+				.exists(&key(4, "한국어"))
+				.await
+				.is_not_found()
+		);
+		tokens.exists(&key(5, "\u{3400}\u{3401}")).await?;
+		tokens.exists(&key(5, "\u{3C00}\u{3C01}")).await?;
+	}
+
+	tokens.remove(&key(1, "修复"));
+	migrate(services, false).await?;
+	assert!(
+		tokens
+			.exists(&key(1, "修复"))
+			.await
+			.is_not_found(),
+		"the marker prevents a third pass"
+	);
+	Ok(())
+}
+
+#[tokio::test]
+async fn cjk_reindex_does_not_write_or_stamp_a_read_only_database() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+	let id = pdu_id(1);
+	let legacy = make_tokenid(1, "修复了", &id);
+	let db = &fixture.services.db;
+	db["pduid_pdu"].raw_put(id, Json(search_message("修复了")));
+	db["tokenids"].insert(&legacy, []);
+	let read_only = fixture.read_only_checkpoint().await?;
+	let services = &read_only.services;
+	assert!(services.db.is_read_only());
+	reindex_cjk_tokens(services).await?;
+	assert!(!marker_present(services, MINDROOM_REINDEX_CJK_TOKENS).await?);
+	let tokens = &services.db["tokenids"];
+	tokens.exists(&legacy).await?;
+	assert!(
+		tokens
+			.exists(&make_tokenid(1, "修复", &id))
+			.await
+			.is_not_found()
+	);
+	Ok(())
+}
+
+fn search_message(body: &str) -> Value {
+	pdu_json(
+		event_id!("$search:localhost"),
+		room_id!("!search:localhost"),
+		user_id!("@alice:localhost"),
+		"m.room.message",
+		&json!({ "msgtype": "m.text", "body": body }),
+	)
+}
 
 #[test]
 fn localpart_becomes_a_local_user_id() {

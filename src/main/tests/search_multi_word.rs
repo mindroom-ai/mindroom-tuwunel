@@ -16,8 +16,11 @@ mod fixture;
 #[path = "client/put.rs"]
 mod put;
 
-#[path = "client/message.rs"]
-mod message;
+#[path = "client/event.rs"]
+mod event;
+
+#[path = "client/redact.rs"]
+mod redact;
 
 const TOKEN: &str = "search-multi-word-user-access-token";
 
@@ -107,6 +110,67 @@ fn multi_word_search_finds_messages_with_every_word() -> Result {
 	boot("search-multi-word", [], exercise)
 }
 
+/// Checks CJK substrings, whole-run highlights, and topic deindexing in their own room.
+async fn search_cjk(client: &Client<'_>) -> Result {
+	let room = client
+		.create_room(&json!({"preset": "private_chat"}))
+		.await?;
+	let mixed = client
+		.send_text(&room, "mixed", "修复bug了")
+		.await?;
+	let contiguous = client
+		.send_text(&room, "contiguous", "修复了")
+		.await?;
+	let scattered = client
+		.send_text(&room, "scattered", "修复并复了")
+		.await?;
+	let long = client
+		.send_text(&room, "long", "今天我们一起研究如何改进中文全文搜索体验")
+		.await?;
+	let kana = client
+		.send_text(&room, "kana", "サーバー起動")
+		.await?;
+	let supplementary = client
+		.send_text(&room, "supplementary", "字\u{20000}\u{2EBF0}\u{31350}字")
+		.await?;
+	for (term, expected) in [
+		("bug", &mixed),
+		("修复BUG", &mixed),
+		("中文全文", &long),
+		("文", &long),
+		("サーバー", &kana),
+		("\u{2EBF0}\u{31350}", &supplementary),
+	] {
+		assert_eq!(search(client, term, 1, 1).await?, [expected.as_str()], "{term:?}");
+	}
+	assert_eq!(search(client, "修复", 2, 3).await?, [
+		scattered.as_str(),
+		contiguous.as_str(),
+		mixed.as_str()
+	]);
+	// The newest candidate only has scattered bigrams; it must not consume the page limit.
+	assert_eq!(search(client, "修复了", 1, 2).await?, [contiguous.as_str()]);
+	let events = search_page(client, "!修复BUG、サーバー", 1, None).await?;
+	assert_eq!(events["highlights"], json!(["修复", "bug", "サーバー"]));
+
+	let topic = client
+		.put_event(
+			&format!("rooms/{room}/state/m.room.topic"),
+			&json!({
+				"topic": "legacy fallback", "m.topic": { "m.text": [{ "body": "今週の議題" }] }
+			}),
+		)
+		.await?;
+	assert_eq!(search(client, "週の議", 1, 1).await?, [topic.as_str()]);
+	assert_eq!(search(client, "fallback", 1, 0).await?, Vec::<String>::new());
+	client
+		.redact(&room, &topic, "redact-topic")
+		.await?;
+	// Count is computed from postings, so it must drop even before the redaction filter.
+	assert_eq!(search(client, "週の議", 1, 0).await?, Vec::<String>::new());
+	Ok(())
+}
+
 async fn exercise(services: &Services, base: &str) -> Result {
 	register(services, "multiwordsearcher", TOKEN).await?;
 
@@ -136,7 +200,8 @@ async fn exercise(services: &Services, base: &str) -> Result {
 		}
 	}
 
-	search_skewed_lists(&client).await
+	search_skewed_lists(&client).await?;
+	search_cjk(&client).await
 }
 
 /// Searches a second room, whose words' lists differ widely in length.
@@ -220,29 +285,10 @@ async fn search(
 	limit: usize,
 	total: usize,
 ) -> Result<Vec<String>> {
-	let body = json!({"search_categories": {"room_events": {
-		"search_term": term, "filter": {"limit": limit}
-	}}});
-
 	let mut hits = Vec::new();
 	let mut cursor: Option<String> = None;
 	for _ in 0..=total {
-		let response: Value = client
-			.services
-			.client
-			.clients
-			.default
-			.post(client.url("search"))
-			.bearer_auth(client.token)
-			.query(&[("next_batch", cursor.as_deref())])
-			.json(&body)
-			.send()
-			.await?
-			.error_for_status()?
-			.json()
-			.await?;
-
-		let events = &response["search_categories"]["room_events"];
+		let events = search_page(client, term, limit, cursor.as_deref()).await?;
 		assert_eq!(events["count"], json!(total), "count of {term:?}");
 
 		let page = events["results"]
@@ -262,4 +308,30 @@ async fn search(
 	}
 
 	Err(err!("search for {term:?} did not end"))
+}
+
+async fn search_page(
+	client: &Client<'_>,
+	term: &str,
+	limit: usize,
+	cursor: Option<&str>,
+) -> Result<Value> {
+	let body = json!({"search_categories": {"room_events": {
+		"search_term": term, "filter": {"limit": limit}
+	}}});
+	let mut response: Value = client
+		.services
+		.client
+		.clients
+		.default
+		.post(client.url("search"))
+		.bearer_auth(client.token)
+		.query(&[("next_batch", cursor)])
+		.json(&body)
+		.send()
+		.await?
+		.error_for_status()?
+		.json()
+		.await?;
+	Ok(response["search_categories"]["room_events"].take())
 }
