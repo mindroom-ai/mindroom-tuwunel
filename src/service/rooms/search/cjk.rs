@@ -21,18 +21,18 @@ pub(crate) fn is_cjk(c: char) -> bool {
 
 /// Nonempty token runs, split at punctuation and at changes of script class.
 pub(super) fn segments(text: &str) -> impl Iterator<Item = (&str, bool)> {
+	let class = |c: char| {
+		if is_cjk(c) {
+			Some(true)
+		} else {
+			c.is_alphanumeric().then_some(false)
+		}
+	};
 	let mut chars = text.char_indices().peekable();
 	from_fn(move || {
-		let (start, first) = chars.find(|&(_, c)| is_cjk(c) || c.is_alphanumeric())?;
-		let cjk = is_cjk(first);
+		let (start, cjk) = chars.find_map(|(i, c)| class(c).map(|cjk| (i, cjk)))?;
 		while chars
-			.next_if(|&(_, c)| {
-				if cjk {
-					is_cjk(c)
-				} else {
-					!is_cjk(c) && c.is_alphanumeric()
-				}
-			})
+			.next_if(|&(_, c)| class(c) == Some(cjk))
 			.is_some()
 		{}
 		let end = chars.peek().map_or(text.len(), |&(end, _)| end);
@@ -62,20 +62,12 @@ fn tokens(text: &str, index: bool) -> impl Iterator<Item = String> + Send + '_ {
 				);
 			}
 
-			let chars = seg.char_indices();
+			let chars = seg.chars();
 			let unigrams = index || chars.clone().nth(1).is_none();
-			Left(chars.flat_map(move |(start, c)| {
-				let tail = seg.get(start..).expect("character boundary");
-				let (first, rest) = tail.split_at(c.len_utf8());
-				let unigram = unigrams.then(|| first.to_owned());
-				let bigram = rest
-					.chars()
-					.next()
-					.and_then(|next| {
-						let len = first.len().saturating_add(next.len_utf8());
-						tail.get(..len)
-					})
-					.map(str::to_owned);
+			let nexts = chars.clone().skip(1).map(Some).chain([None]);
+			Left(chars.zip(nexts).flat_map(move |(c, next)| {
+				let unigram = unigrams.then(|| String::from(c));
+				let bigram = next.map(|next| [c, next].into_iter().collect::<String>());
 				unigram.into_iter().chain(bigram)
 			}))
 		})
