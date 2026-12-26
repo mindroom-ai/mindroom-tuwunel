@@ -1865,6 +1865,7 @@ Behavior:
   and not themselves be edits. Plaintext replacements need an `m.new_content`
   object; encrypted replacement content remains opaque. Invalid or unverifiable
   relationships are preserved rather than used to supersede another event.
+  Purging a superseded edit atomically removes its `tokenids` search postings alongside the PDU.
 - Deletes the MindRoom long-text sidecar media of each purged edit. A sidecar
   is recognized by its `io.mindroom.long_text` marker (version 2,
   `matrix_event_content_json` encoding) with `url` or `file.url`, at the top

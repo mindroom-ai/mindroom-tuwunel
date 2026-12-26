@@ -18,7 +18,8 @@
 //! The pre-purge assertions also pin the fork default `bundle_edit_relations =
 //! true`: if that default were reverted these tests would fail with no bundle.
 //!
-//! The same purge also deletes the MindRoom long-text sidecar media of the
+//! The same purge removes superseded edits from the room search index.
+//! It also deletes the MindRoom long-text sidecar media of the
 //! superseded in-progress streaming previews it removes, through the real
 //! media service, while the surviving preview's sidecar is kept.
 
@@ -34,6 +35,7 @@ mod tests {
 	use tuwunel_core::{
 		Result,
 		http::{Request, StatusCode, header},
+		result::NotFound,
 		ruma::{Mxc, user_id},
 	};
 	use tuwunel_service::Services;
@@ -173,32 +175,98 @@ mod tests {
 		room_id: &str,
 	) -> Result {
 		let original = send_text(router, room_id, ALICE_TOKEN, "compose-m1", "thinking…").await;
-		let edit1 =
-			send_edit(router, room_id, ALICE_TOKEN, "compose-e1", &original, "first answer")
-				.await;
+		let edit1 = send_message(
+			router,
+			room_id,
+			ALICE_TOKEN,
+			"compose-e1",
+			json!({
+				"msgtype": "m.text",
+				"body": "* obsoletepreview sharedneedle 雪灯工房 青空航路",
+				"m.new_content": {"msgtype": "m.text", "body": "nestedonly"},
+				"m.relates_to": {"rel_type": "m.replace", "event_id": original},
+			}),
+		)
+		.await;
+		let final_body = "finalpreview sharedneedle 青空航路";
 		let edit2 =
-			send_edit(router, room_id, ALICE_TOKEN, "compose-e2", &original, "final answer")
-				.await;
+			send_edit(router, room_id, ALICE_TOKEN, "compose-e2", &original, final_body).await;
+		let old_id = get_pdu_id(services, &edit1)
+			.await
+			.expect("superseded edit PDU ID");
+		let new_id = get_pdu_id(services, &edit2)
+			.await
+			.expect("surviving edit PDU ID");
+		let shortroomid = services
+			.short
+			.get_shortroomid(room_id.try_into()?)
+			.await?;
+		let assert_postings = |purged: bool| -> Result {
+			for (id, words, expected) in [
+				(
+					&old_id,
+					&["obsoletepreview", "sharedneedle", "灯工", "灯", "空航", "空"][..],
+					!purged,
+				),
+				(&new_id, &["sharedneedle", "finalpreview", "空航", "空"], true),
+			] {
+				for word in words {
+					let key =
+						[shortroomid.to_be_bytes().as_slice(), word.as_bytes(), &[0xFF], id]
+							.concat();
+					let present = services.db["tokenids"]
+						.get_blocking(&key)
+						.present()?
+						.is_some();
+					assert_eq!(present, expected, "posting {word} for {id:?} (purged: {purged})");
+				}
+			}
+			Ok(())
+		};
+		for (word, count) in [
+			("obsoletepreview", 1),
+			("nestedonly", 0),
+			("sharedneedle", 2),
+			("灯工房", 1),
+			("空航路", 2),
+		] {
+			assert_eq!(search(router, room_id, word).await.0, count, "before purge: {word}");
+		}
+		assert_postings(false)?;
 
 		// Before the purge: the original bundles the newest edit.
 		let chunk = messages_chunk(router, &enc(room_id), ALICE_TOKEN).await;
-		assert_edit_bundle(replace_bundle(find_event(&chunk, &original)), &edit2, "final answer");
+		assert_edit_bundle(replace_bundle(find_event(&chunk, &original)), &edit2, final_body);
 
-		// Run one real purge cycle. It keeps edit2 and deletes edit1, leaving
-		// edit1's relatesto_typed / tofrom_relation rows dangling.
-		services.edit_purge.purge_cycle().await?;
+		// The repeat cycle must leave the same PDU rows, postings and results.
+		for _ in 0..2 {
+			services.edit_purge.purge_cycle().await?;
+			let pdus = &services.db["pduid_pdu"];
+			assert!(pdus.get_blocking(&old_id).present()?.is_none());
+			assert!(pdus.get_blocking(&new_id).present()?.is_some());
 
-		assert!(
-			get_pdu_id(services, &edit1).await.is_none(),
-			"purge must delete the superseded edit"
-		);
-		assert!(get_pdu_id(services, &edit2).await.is_some(), "purge must keep the newest edit");
+			for word in ["obsoletepreview", "灯工房"] {
+				assert_eq!(
+					search(router, room_id, word).await,
+					(0, vec![]),
+					"after purge: {word}"
+				);
+			}
+			for word in ["sharedneedle", "finalpreview", "空航路"] {
+				assert_eq!(
+					search(router, room_id, word).await,
+					(1, vec![edit2.clone()]),
+					"after purge: {word}"
+				);
+			}
+			assert_postings(true)?;
+		}
 
 		// After the purge: the original still bundles the surviving edit via the
 		// typed index. This is the whole point — the purge does not need to
 		// maintain relatesto_typed for history to stay correct.
 		let chunk = messages_chunk(router, &enc(room_id), ALICE_TOKEN).await;
-		assert_edit_bundle(replace_bundle(find_event(&chunk, &original)), &edit2, "final answer");
+		assert_edit_bundle(replace_bundle(find_event(&chunk, &original)), &edit2, final_body);
 
 		Ok(())
 	}
@@ -394,6 +462,33 @@ mod tests {
 		services.db["eventid_pduid"].remove(event_id.as_bytes());
 
 		Ok(())
+	}
+
+	async fn search(router: &Router, room_id: &str, word: &str) -> (u64, Vec<String>) {
+		let response = request(
+			router,
+			"POST",
+			"/_matrix/client/v3/search",
+			ALICE_TOKEN,
+			Some(json!({"search_categories": {"room_events": {
+				"search_term": word, "filter": {"rooms": [room_id]},
+			}}})),
+		)
+		.await;
+		let events = &response["search_categories"]["room_events"];
+		let count = events["count"].as_u64().expect("search count");
+		let ids = events["results"]
+			.as_array()
+			.expect("search results")
+			.iter()
+			.map(|hit| {
+				hit["result"]["event_id"]
+					.as_str()
+					.expect("result event ID")
+					.to_owned()
+			})
+			.collect();
+		(count, ids)
 	}
 
 	async fn messages_chunk(router: &Router, room: &str, token: &str) -> Vec<JsonValue> {

@@ -91,10 +91,21 @@ pub fn index_pdu(&self, shortroomid: ShortRoomId, pdu_id: &RawPduId, message_bod
 #[implement(Service)]
 pub fn deindex_pdu(&self, shortroomid: ShortRoomId, pdu_id: &RawPduId, message_body: &str) {
 	let mut txn = self.services.db.txn();
-	for word in index_tokens(message_body) {
-		txn.del_raw(&self.db.tokenids, make_tokenid(shortroomid, &word, pdu_id));
-	}
+	stage_deindex_pdu(&mut txn, &self.db.tokenids, shortroomid, pdu_id, message_body);
 	txn.execute();
+}
+
+/// Adds the message's posting deletions to the caller's PDU deletion batch.
+pub(crate) fn stage_deindex_pdu(
+	txn: &mut Txn,
+	tokenids: &Map,
+	shortroomid: ShortRoomId,
+	pdu_id: &RawPduId,
+	message_body: &str,
+) {
+	for word in index_tokens(message_body) {
+		txn.del_raw(tokenids, make_tokenid(shortroomid, &word, pdu_id));
+	}
 }
 
 /// Searches a room and returns its total hit count and a page of counted events.
