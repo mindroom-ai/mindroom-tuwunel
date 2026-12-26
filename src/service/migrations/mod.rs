@@ -36,6 +36,7 @@ use self::{
 	injectivity::{fix as fix_injectivity, mark_clean as mark_clean_injectivity},
 	migrate_media::migrate_media,
 	migrate_profile_keys::migrate_profile_keys,
+	mindroom_reindex_cjk_tokens::reindex_cjk_tokens,
 	moderation::migrate as migrate_moderation,
 	rebuild_roomid_tscount_pducount::rebuild_roomid_tscount_pducount,
 	redactions::restore_redactions,
@@ -70,6 +71,7 @@ mod import_conduit_knocks;
 pub(crate) mod injectivity;
 mod migrate_media;
 mod migrate_profile_keys;
+mod mindroom_reindex_cjk_tokens;
 mod moderation;
 mod rebuild_roomid_tscount_pducount;
 mod redactions;
@@ -108,6 +110,8 @@ const CLEAR_STATE_LOCAL_ERROR_MEMOS: &str = "clear_state_local_error_memos";
 const REBUILD_LIVE_THREAD_ACTIVITY: &str = "rebuild_live_thread_activity";
 
 pub(crate) const MINDROOM_REBUILD_THREAD_TITLES: &str = "mindroom_rebuild_thread_titles";
+
+pub(crate) const MINDROOM_REINDEX_CJK_TOKENS: &str = "mindroom_reindex_cjk_tokens";
 
 pub(crate) const ADOPT_ACCOUNT_STATUS: &str = "adopt_foreign_account_status";
 
@@ -162,7 +166,7 @@ enum Rerun {
 /// Stamped together on a fresh database, so this list is also what an integrity
 /// check of the schema expects to find. A step gated on a foreign source has no
 /// place here, because a native database never runs it.
-pub(crate) const MARKERS: [&str; 22] = [
+pub(crate) const MARKERS: [&str; 23] = [
 	SHA256_MEDIA,
 	FIX_PDU_MISSING_ROOM_ID,
 	"fix_bad_double_separator_in_state_cache",
@@ -183,6 +187,7 @@ pub(crate) const MARKERS: [&str; 22] = [
 	token_expiry::RESTORE_MARKER,
 	token_expiry::ADOPT_MARKER,
 	redactions::MARKER,
+	MINDROOM_REINDEX_CJK_TOKENS,
 	REBUILD_LIVE_THREAD_ACTIVITY,
 	MINDROOM_REBUILD_THREAD_TITLES,
 ];
@@ -561,6 +566,7 @@ pub(crate) async fn migrate(services: &Services, foreign_lineage: bool) -> Resul
 	until_finished(services, token_expiry::ADOPT_MARKER, migrate_token_expiry).await?;
 
 	run_once(services, redactions::MARKER, restore_redactions).await?;
+	reindex_cjk_tokens(services).await?;
 
 	// Runs after the summary and redaction passes, which can empty a thread.
 	run_once(services, REBUILD_LIVE_THREAD_ACTIVITY, async |services: &Services| {
