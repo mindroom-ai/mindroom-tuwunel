@@ -30,8 +30,8 @@ pub use self::sweep::{
 };
 use self::sweep::{StoredObject, UploadType};
 use crate::rooms::{
-	search::stage_deindex_pdu,
-	timeline::{ExtractBody, bias_count},
+	search::{searchable_text, stage_deindex_pdu},
+	timeline::bias_count,
 };
 
 /// Rows a long scan reads between cooperative yields to the runtime.
@@ -567,9 +567,7 @@ impl Service {
 					return Err!(Database("Superseded edit key points to PDU {}", pdu.event_id));
 				}
 
-				if pdu.kind == TimelineEventType::RoomMessage
-					&& let Ok(ExtractBody { body: Some(body) }) = pdu.get_content()
-				{
+				if let Some(body) = searchable_text(&pdu) {
 					let shortroomid = PduId::from(raw_pdu_id).shortroomid;
 					stage_deindex_pdu(&mut txn, &self.tokenids, shortroomid, &raw_pdu_id, &body);
 				}
@@ -609,7 +607,7 @@ impl Service {
 			// affect federation or relation queries. The PDU itself being
 			// gone is sufficient — lookups via the relation will simply
 			// fail to find the PDU and skip it.
-			// The enclosing cork_and_flush coalesces WAL syncs across edits.
+			// The enclosing cork_and_flush coalesces WAL flushes across edits.
 			txn.try_write()
 		};
 
