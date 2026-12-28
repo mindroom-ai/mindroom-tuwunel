@@ -992,6 +992,7 @@ fn state_event(
 }
 
 fn tool_approval_event(
+	notice: bool,
 	status: Option<&str>,
 	approver: Option<&str>,
 	relates_to: Option<JsonValue>,
@@ -1004,13 +1005,30 @@ fn tool_approval_event(
 	if let Some(approver) = approver {
 		obj.insert("approver_user_id".into(), json!(approver));
 	}
+	let event_type = if notice {
+		content["msgtype"] = json!("m.notice");
+		content["body"] = json!("Tool approval requested");
+		content["io.mindroom.tool_approval"] = json!(true);
+		if relates_to
+			.as_ref()
+			.is_some_and(|relation| relation["rel_type"] == "m.replace")
+		{
+			content = json!({
+				"msgtype": "m.notice", "body": "* Tool approval requested",
+				"m.new_content": content,
+			});
+		}
+		"m.room.message"
+	} else {
+		"io.mindroom.tool_approval"
+	};
 	if let Some(relates_to) = relates_to {
-		obj.insert("m.relates_to".into(), relates_to);
+		content["m.relates_to"] = relates_to;
 	}
 	raw_event(json!({
 		"content": content, "event_id": "$approval", "origin_server_ts": 42,
 		"room_id": ROOM, "sender": "@mindroom_helper:example.com",
-		"type": "io.mindroom.tool_approval",
+		"type": event_type,
 	}))
 }
 
@@ -1238,7 +1256,48 @@ async fn suppress_push_flag_suppresses_clear_and_encrypted_messages_and_terminal
 }
 
 #[tokio::test]
-async fn pending_tool_approval_notifies_addressed_approver_and_respects_rules() {
+async fn legacy_tool_approval_push_rules() {
+	check_tool_approval_push_rules(false).await;
+	check_tool_approval_thread_mute(false).await;
+}
+
+#[tokio::test]
+async fn notice_tool_approval_push_rules() {
+	check_tool_approval_push_rules(true).await;
+	check_tool_approval_thread_mute(true).await;
+}
+
+#[tokio::test]
+async fn ordinary_notices_keep_their_default_push_behavior() {
+	let recipient = owned_user_id!("@user:example.com");
+	let ruleset = ring_rules::server_default(&recipient);
+	let ctx = PushConditionRoomCtx::new(room().to_owned(), uint!(3), recipient, "User".into());
+	for marker in [None, Some(json!(false)), Some(json!("true"))] {
+		let mut content = json!({
+			"msgtype": "m.notice", "body": "Routine update",
+			"status": "pending", "approver_user_id": ctx.user_id,
+		});
+		if let Some(marker) = marker {
+			content["io.mindroom.tool_approval"] = marker;
+		}
+		let event = raw_event(json!({
+			"content": content, "event_id": "$notice", "origin_server_ts": 1,
+			"sender": "@alice:example.com", "type": "m.room.message",
+		}));
+		assert!(matches!(
+			mindroom_push_evaluation(&event, &ctx.user_id),
+			MindroomPushEvaluation::Unchanged
+		));
+		assert!(
+			!evaluate_mindroom_actions(&ruleset, &event, &ctx)
+				.await
+				.iter()
+				.any(Action::should_notify)
+		);
+	}
+}
+
+async fn check_tool_approval_push_rules(notice: bool) {
 	let approver = owned_user_id!("@user:example.com");
 	let other = owned_user_id!("@carol:example.com");
 	let room_id = owned_room_id!("!room:example.com");
@@ -1247,8 +1306,12 @@ async fn pending_tool_approval_notifies_addressed_approver_and_respects_rules() 
 	let other_ctx =
 		PushConditionRoomCtx::new(room_id.clone(), uint!(3), other.clone(), "Carol".into());
 	let thread_rel = json!({"rel_type": "m.thread", "event_id": THREAD_ROOT_A});
-	let addressed =
-		tool_approval_event(Some("pending"), Some(approver.as_str()), Some(thread_rel.clone()));
+	let addressed = tool_approval_event(
+		notice,
+		Some("pending"),
+		Some(approver.as_str()),
+		Some(thread_rel.clone()),
+	);
 
 	let normalized =
 		mindroom_terminal_push_event(&addressed, &approver).expect("normalized approval");
@@ -1270,7 +1333,7 @@ async fn pending_tool_approval_notifies_addressed_approver_and_respects_rules() 
 	let raw_json: JsonValue = serde_json::from_str(addressed.json().get()).expect("raw json");
 	assert!(
 		mindroom_terminal_push_content(
-			&TimelineEventType::from("io.mindroom.tool_approval"),
+			&TimelineEventType::from(raw_json["type"].as_str().expect("event type")),
 			&raw_json["content"],
 		)
 		.is_none()
@@ -1315,8 +1378,8 @@ async fn pending_tool_approval_notifies_addressed_approver_and_respects_rules() 
 	);
 
 	for unaddressed in [
-		tool_approval_event(Some("pending"), None, Some(thread_rel.clone())),
-		tool_approval_event(Some("pending"), Some(""), Some(thread_rel)),
+		tool_approval_event(notice, Some("pending"), None, Some(thread_rel.clone())),
+		tool_approval_event(notice, Some("pending"), Some(""), Some(thread_rel)),
 	] {
 		let actions = evaluate_mindroom_actions(&default_rules, &unaddressed, &ctx).await;
 		assert!(actions.iter().any(Action::should_notify));
@@ -1335,16 +1398,30 @@ async fn pending_tool_approval_notifies_addressed_approver_and_respects_rules() 
 
 	let replace = json!({"rel_type": "m.replace", "event_id": "$approval"});
 	for (label, event) in [
-		("approved", tool_approval_event(Some("approved"), Some(approver.as_str()), None)),
-		("denied", tool_approval_event(Some("denied"), Some(approver.as_str()), None)),
-		("missing status", tool_approval_event(None, Some(approver.as_str()), None)),
+		(
+			"approved",
+			tool_approval_event(notice, Some("approved"), Some(approver.as_str()), None),
+		),
+		(
+			"denied",
+			tool_approval_event(notice, Some("denied"), Some(approver.as_str()), None),
+		),
+		(
+			"missing status",
+			tool_approval_event(notice, None, Some(approver.as_str()), None),
+		),
 		(
 			"replace approved",
-			tool_approval_event(Some("approved"), Some(approver.as_str()), Some(replace.clone())),
+			tool_approval_event(
+				notice,
+				Some("approved"),
+				Some(approver.as_str()),
+				Some(replace.clone()),
+			),
 		),
 		(
 			"replace pending",
-			tool_approval_event(Some("pending"), Some(approver.as_str()), Some(replace)),
+			tool_approval_event(notice, Some("pending"), Some(approver.as_str()), Some(replace)),
 		),
 	] {
 		assert!(mindroom_push_suppressed(&event, &approver), "{label}");
@@ -1357,8 +1434,7 @@ async fn pending_tool_approval_notifies_addressed_approver_and_respects_rules() 
 	}
 }
 
-#[tokio::test]
-async fn pending_tool_approval_respects_thread_mute_override() {
+async fn check_tool_approval_thread_mute(notice: bool) {
 	let approver = owned_user_id!("@user:example.com");
 	let room_id = owned_room_id!("!room:example.com");
 	let ctx = PushConditionRoomCtx::new(room_id, uint!(3), approver.clone(), "User".into());
@@ -1381,11 +1457,13 @@ async fn pending_tool_approval_respects_thread_mute_override() {
 		.expect("insert thread mute override");
 
 	let muted_thread = tool_approval_event(
+		notice,
 		Some("pending"),
 		Some(approver.as_str()),
 		Some(json!({"rel_type": "m.thread", "event_id": THREAD_ROOT_A})),
 	);
 	let active_thread = tool_approval_event(
+		notice,
 		Some("pending"),
 		Some(approver.as_str()),
 		Some(json!({"rel_type": "m.thread", "event_id": THREAD_ROOT_B})),

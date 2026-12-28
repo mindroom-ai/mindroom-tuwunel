@@ -304,6 +304,13 @@ fn mindroom_push_evaluation(
 	let Some(content) = event.get("content") else {
 		return MindroomPushEvaluation::Unchanged;
 	};
+	if event_type == "m.room.message"
+		&& (content[MINDROOM_TOOL_APPROVAL_EVENT_TYPE] == JsonValue::Bool(true)
+			|| content["m.new_content"][MINDROOM_TOOL_APPROVAL_EVENT_TYPE]
+				== JsonValue::Bool(true))
+	{
+		return mindroom_tool_approval_push_evaluation(event, user);
+	}
 	if is_mindroom_push_suppressed_message(event_type, content) {
 		return MindroomPushEvaluation::Suppress;
 	}

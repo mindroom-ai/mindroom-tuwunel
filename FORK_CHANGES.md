@@ -2066,13 +2066,15 @@ Behavior:
   `content` or `m.new_content`) and `m.room.encrypted`, suppressing both push
   delivery and unread counts for intermediate agent turns and handoff relays
   (including terminal `m.replace` edits).
-- Evaluates initial pending `io.mindroom.tool_approval` timeline events
-  (`status == "pending"`, not `m.replace`) against push rules via a synthetic
-  `m.room.message` (`msgtype: "m.text"`, `body: ""`, plus `m.mentions` for the
-  recipient when `approver_user_id` matches them) while suppressing
-  non-matching approvers, non-pending statuses, and replacement edits. The push
-  gateway still receives the real `io.mindroom.tool_approval` event and
-  content, and threaded approvals increment the thread's unread counts.
+- Evaluates initial pending tool approvals in legacy `io.mindroom.tool_approval`
+  timeline events and in `m.room.message` notices with the boolean marker
+  `io.mindroom.tool_approval: true` at the top level of `content` or in
+  `m.new_content`. Push rules see a synthetic `m.room.message` (`msgtype:
+  "m.text"`, `body: ""`, plus `m.mentions` when `approver_user_id` matches the
+  recipient) only for pending non-edits; non-matching approvers, non-pending
+  statuses, and replacement edits are suppressed. The push gateway still
+  receives the real event and content, and threaded approvals increment the
+  thread's unread counts. The server cannot identify encrypted approvals.
 - The `push.everything` debug mode honors all of the same suppressions.
 - Keeps upstream's recipient-based membership-notification target flag. The
   real gateway fixture checks an invite addressed to someone other than its
