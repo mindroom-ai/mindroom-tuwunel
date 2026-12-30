@@ -51,6 +51,48 @@
 python3 scripts/fork_release_tag.py
 ```
 
+### Standalone Linux binaries
+
+Download `tuwunel-<tag>-linux-<arch>.tar.gz` and its matching `.sha256` file from [MindRoom releases](https://github.com/mindroom-ai/mindroom-tuwunel/releases).
+Run `uname -m` to choose `x86_64` (amd64) or `aarch64` (arm64).
+These are dynamically linked GNU/Linux builds, not the upstream static binaries.
+
+The [MindRoom release image](./docker/Dockerfile.release-binary) runs the same binary with `libstdc++6` and `liburing2` on top of Debian's glibc and `libgcc-s1`.
+On Debian 13, install the runtime libraries and the system CA bundle for outbound HTTPS:
+
+```sh
+sudo apt-get update
+sudo apt-get install ca-certificates libstdc++6 liburing2
+```
+
+`liburing2` provides `liburing.so.2`, which the binary needs even for `--version`.
+
+Save both downloads in a new directory and, from that directory, run the following commands with the archive filename you downloaded:
+
+```sh
+archive=tuwunel-v2.1.0-mindroom.19-linux-x86_64.tar.gz
+sha256sum --check "$archive.sha256" && tar -xzf "$archive" && ./tuwunel --version
+```
+
+For a local smoke test, save this as `tuwunel.toml` in that directory to use a fresh database and listen only on loopback with federation disabled:
+
+```toml
+[global]
+server_name = "tuwunel.example"
+database_path = "./tuwunel-data"
+
+[global.http.listen]
+address = "127.0.0.1"
+port = 8008
+
+[global.federation]
+enable = false
+```
+
+Start the server with `./tuwunel --config tuwunel.toml`.
+Once it is listening, run `./tuwunel --config tuwunel.toml --health-check` from a second terminal in the same directory to probe the running listener.
+Press `Ctrl+\` in the server terminal or send the process `SIGTERM` to stop it gracefully.
+
 ![License](https://img.shields.io/badge/license-Apache--2.0-8A2BE2?style=flat-square)
 ![GitHub Created At](https://img.shields.io/github/created-at/matrix-construct/tuwunel?style=flat%2Dsquare&color=%238A2BE2)
 ![GitHub Commit Activity](https://img.shields.io/github/commit-activity/m/matrix-construct/tuwunel?style=flat%2Dsquare&link=https%3A%2F%2Fgithub.com%2Fmatrix-construct%2Ftuwunel%2Fpulse%2Fmonthly&color=%238A2BE2)
@@ -84,6 +126,8 @@ development by full-time staff. It is primarily sponsored by the government of
 Switzerland 🇨🇭 where it is currently deployed for citizens.
 
 ### Getting Started
+
+The downloads below are for upstream Tuwunel.
 
 - [GitHub Releases](https://github.com/matrix-construct/tuwunel/releases)
 - [Sourcecode](https://github.com/matrix-construct/tuwunel/) `git clone https://github.com/matrix-construct/tuwunel.git`
